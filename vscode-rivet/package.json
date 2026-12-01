@@ -129,7 +129,7 @@
     }
   },
   "dependencies": {
-    "vscode-languageclient": "^11.0.0"
+    "vscode-languageclient": "^11.0.1"
   },
   "devDependencies": {
     "@types/vscode": "~1.91.0",
