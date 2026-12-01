@@ -223,7 +223,7 @@ dependencies = [
  "bitflags 2.11.1",
  "cexpr",
  "clang-sys",
- "itertools 0.12.1",
+ "itertools 0.10.5",
  "log",
  "prettyplease",
  "proc-macro2",
@@ -3459,14 +3459,14 @@ dependencies = [
 
 [[package]]
 name = "spar-analysis"
-version = "0.48.1"
-source = "git+https://github.com/pulseengine/spar.git?tag=v0.48.1#cd3a5206098cf3b1cdfef0b394750a08aba43148"
+version = "0.49.0"
+source = "git+https://github.com/pulseengine/spar.git?tag=v0.49.0#1a137206cd50b8792ec0a5a9e6d0d3eabb389130"
 dependencies = [
  "la-arena",
  "rustc-hash 2.1.2",
  "serde",
- "spar-annex",
- "spar-hir-def",
+ "spar-annex 0.49.0",
+ "spar-hir-def 0.49.0",
  "spar-network",
 ]
 
@@ -3476,7 +3476,16 @@ version = "0.48.1"
 source = "git+https://github.com/pulseengine/spar.git?tag=v0.48.1#cd3a5206098cf3b1cdfef0b394750a08aba43148"
 dependencies = [
  "rowan 0.16.1",
- "spar-syntax",
+ "spar-syntax 0.48.1",
+]
+
+[[package]]
+name = "spar-annex"
+version = "0.49.0"
+source = "git+https://github.com/pulseengine/spar.git?tag=v0.49.0#1a137206cd50b8792ec0a5a9e6d0d3eabb389130"
+dependencies = [
+ "rowan 0.16.1",
+ "spar-syntax 0.49.0",
 ]
 
 [[package]]
@@ -3486,8 +3495,19 @@ source = "git+https://github.com/pulseengine/spar.git?tag=v0.48.1#cd3a5206098cf3
 dependencies = [
  "rowan 0.16.1",
  "salsa",
- "spar-annex",
- "spar-syntax",
+ "spar-annex 0.48.1",
+ "spar-syntax 0.48.1",
+]
+
+[[package]]
+name = "spar-base-db"
+version = "0.49.0"
+source = "git+https://github.com/pulseengine/spar.git?tag=v0.49.0#1a137206cd50b8792ec0a5a9e6d0d3eabb389130"
+dependencies = [
+ "rowan 0.16.1",
+ "salsa",
+ "spar-annex 0.49.0",
+ "spar-syntax 0.49.0",
 ]
 
 [[package]]
@@ -3498,9 +3518,9 @@ dependencies = [
  "salsa",
  "serde",
  "smol_str",
- "spar-base-db",
- "spar-hir-def",
- "spar-syntax",
+ "spar-base-db 0.48.1",
+ "spar-hir-def 0.48.1",
+ "spar-syntax 0.48.1",
 ]
 
 [[package]]
@@ -3514,18 +3534,34 @@ dependencies = [
  "salsa",
  "serde",
  "smol_str",
- "spar-annex",
- "spar-base-db",
- "spar-syntax",
+ "spar-annex 0.48.1",
+ "spar-base-db 0.48.1",
+ "spar-syntax 0.48.1",
+]
+
+[[package]]
+name = "spar-hir-def"
+version = "0.49.0"
+source = "git+https://github.com/pulseengine/spar.git?tag=v0.49.0#1a137206cd50b8792ec0a5a9e6d0d3eabb389130"
+dependencies = [
+ "la-arena",
+ "rowan 0.16.1",
+ "rustc-hash 2.1.2",
+ "salsa",
+ "serde",
+ "smol_str",
+ "spar-annex 0.49.0",
+ "spar-base-db 0.49.0",
+ "spar-syntax 0.49.0",
 ]
 
 [[package]]
 name = "spar-network"
-version = "0.48.1"
-source = "git+https://github.com/pulseengine/spar.git?tag=v0.48.1#cd3a5206098cf3b1cdfef0b394750a08aba43148"
+version = "0.49.0"
+source = "git+https://github.com/pulseengine/spar.git?tag=v0.49.0#1a137206cd50b8792ec0a5a9e6d0d3eabb389130"
 dependencies = [
  "good_lp",
- "spar-hir-def",
+ "spar-hir-def 0.49.0",
 ]
 
 [[package]]
@@ -3537,12 +3573,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "spar-parser"
+version = "0.49.0"
+source = "git+https://github.com/pulseengine/spar.git?tag=v0.49.0#1a137206cd50b8792ec0a5a9e6d0d3eabb389130"
+dependencies = [
+ "rowan 0.16.1",
+]
+
+[[package]]
 name = "spar-syntax"
 version = "0.48.1"
 source = "git+https://github.com/pulseengine/spar.git?tag=v0.48.1#cd3a5206098cf3b1cdfef0b394750a08aba43148"
 dependencies = [
  "rowan 0.16.1",
- "spar-parser",
+ "spar-parser 0.48.1",
+]
+
+[[package]]
+name = "spar-syntax"
+version = "0.49.0"
+source = "git+https://github.com/pulseengine/spar.git?tag=v0.49.0#1a137206cd50b8792ec0a5a9e6d0d3eabb389130"
+dependencies = [
+ "rowan 0.16.1",
+ "spar-parser 0.49.0",
 ]
 
 [[package]]
