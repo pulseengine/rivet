@@ -570,7 +570,7 @@ jobs:
       # JUnit XML could produce none, lose the flake protection #494 added,
       # and still go green.
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         with:
           tool: cargo-nextest
       # REQ-346: rivet parses YAML itself, and yaml-test-suite is the oracle
@@ -973,7 +973,7 @@ jobs:
           toolchain: nightly-2026-07-11
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         with:
           tool: cargo-llvm-cov
       - name: Generate coverage (LCOV + HTML)
@@ -1020,7 +1020,7 @@ jobs:
           toolchain: nightly-2026-07-11
           components: miri
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         with:
           tool: cargo-nextest
       - name: Run Miri over the unsafe/CST surface
@@ -1075,7 +1075,7 @@ jobs:
           toolchain: nightly-2026-07-11
           components: miri
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         with:
           tool: cargo-nextest
       - name: Run full Miri sweep
@@ -1131,7 +1131,7 @@ jobs:
       # this job to the property tests is the better long-term shape and is
       # left as follow-up rather than bundled in.
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         with:
           tool: cargo-nextest
       # REQ-346: rivet parses YAML itself, and yaml-test-suite is the oracle
@@ -1291,7 +1291,7 @@ jobs:
           # repository's cache quota. The first shard to finish saves it.
           key: mutants-${{ matrix.crate }}
       - name: Install cargo-mutants
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         with:
           tool: cargo-mutants
       # Prevent ENOSPC during artifact upload — cargo-mutants writes a
@@ -1414,7 +1414,7 @@ jobs:
         with:
           key: mutants-rivet-cli-0-of-1
       - name: Install cargo-mutants
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         with:
           tool: cargo-mutants
       - name: Prune stale mutants artefacts
@@ -1565,7 +1565,7 @@ jobs:
         with:
           key: mutants-rivet-core-pr-0-of-1
       - name: Install cargo-mutants
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         with:
           tool: cargo-mutants
       - name: Prune stale mutants artefacts
@@ -1658,7 +1658,7 @@ jobs:
           toolchain: nightly-2026-07-11
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install cargo-fuzz
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         with:
           tool: cargo-fuzz
       - name: Run fuzz targets (30s each)
@@ -1714,7 +1714,7 @@ jobs:
         with:
           toolchain: 1.100.0
       - name: Install cargo-vet
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         with:
           # Pinned to the version that wrote supply-chain/ (`version = "0.10"`
           # in its config.toml): a newer cargo-vet reading the store under
@@ -1885,7 +1885,7 @@ jobs:
       # self-hosted NoNewPrivileges runner, and an installer version bump broke
       # its no-sudo path (it escalated to sudo and failed at install); #509.
       - name: Install Nix
-        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
         with:
           nix_path: nixpkgs=channel:nixos-unstable
       - name: Verify Verus specs
@@ -1940,7 +1940,7 @@ jobs:
       # that constraint was copied from the self-hosted verus job (which
       # IS NoNewPrivileges) and never applied to this `ubuntu-latest` job.
       - name: Install Nix
-        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
         with:
           nix_path: nixpkgs=channel:nixos-unstable
       - name: Verify Rocq proofs
@@ -2029,7 +2029,7 @@ jobs:
           toolchain: 1.100.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install cargo-llvm-cov and cargo-nextest
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         with:
           tool: cargo-llvm-cov,cargo-nextest
       - name: Build release binary
