@@ -137,7 +137,7 @@ wasmtime = { version = "50.0.3", default-features = false, features = [
     "component-model", "component-model-async", "threads", "stack-switching",
     "std", "debug", "compile-time-builtins", "wit-parser",
 ] }
-wasmtime-wasi = "50.0.3"
+wasmtime-wasi = "51.0.0"
 
 # Lossless syntax trees — pinned to our fork's Miri-soundness branch v3.
 # Upstream closed #210/#211/#212 UNMERGED. The reason is NOT disagreement about
