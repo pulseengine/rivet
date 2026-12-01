@@ -43,6 +43,16 @@ YAML 1.2:
 Refusal is deliberate: an input the parser cannot represent faithfully is an
 error, never a quietly different value.
 
+### Scalars read into a `String` field
+
+A `String` target takes a scalar's text, whatever type the scalar would have
+on its own: `name: 1` reads as `"1"`, `name: true` as `"true"`, and a null
+(`name: ~`, `name: null`, `name:`) as `"~"`, `"null"` or `""`. This is what
+`serde_yaml` 0.9.34 does as well (#1354). A field that must tell null from
+text should be `Option<String>`: the three null forms read as `None`, and a
+quoted `'~'` reads as `Some("~")`. Typed targets (`bool`, integers, floats)
+refuse a scalar of another type with a line and column.
+
 The emitter (`to_string`) follows libyaml's scalar-style rules with
 `serde_yaml`'s settings, so the files rivet writes are unchanged by the
 migration.
