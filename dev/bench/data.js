@@ -1,200 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796228539723,
+  "lastUpdate": 1796239054113,
   "repoUrl": "https://github.com/pulseengine/rivet",
   "entries": {
     "Rivet Criterion Benchmarks": [
-      {
-        "commit": {
-          "author": {
-            "email": "ralf_beier@me.com",
-            "name": "Ralf Anton Beier",
-            "username": "avrabe"
-          },
-          "committer": {
-            "email": "noreply@github.com",
-            "name": "GitHub",
-            "username": "web-flow"
-          },
-          "distinct": false,
-          "id": "eb63a5d6e37d4ae09d069d0ef3a3c68e1b65e466",
-          "message": "fix(results): keep the latest result per environment; import-results --environment (#1285)\n\nResultStore::latest_for kept one result per artifact across every run,\nand evidence_for, trace-results and the results view classified from\nit. TEST-1 failing on rpi5 at 10:00 and passing on macos-arm64 at 11:00\nread as Passing, so under release.require: results a requirement that\nnever passed on the Pi counted as ready.\n\n- ResultStore::latest_per_environment returns the newest result per\n  run.environment; a run without one is one more environment, so\n  existing results files read as before. evidence_for takes one hit\n  per (artifact, environment).\n- ResultStore::status_across_environments gives the views that show\n  one status per artifact (trace-results, the results page) the newest\n  failing per-environment result if there is one.\n- rivet import-results --format junit --environment <name> sets\n  run.environment and appends it to the run id, so importing one JUnit\n  file for two environments writes two files. --environment with\n  needs-json or reqif is refused.\n\nDeclaring where a requirement must pass (a verify-on field or variant\nbindings) is #1241's open design choice and is not in this change.\n\nConfirmed with negative controls on both result_trace call sites and on\nthe CLI wiring (each reddens its test on the named assertion), and the\ntraceability ratchet against main (0 new findings).\n\nImplements: REQ-417\nVerifies: REQ-417\nRefs: REQ-413, FEAT-071\n\nClaude-Session: https://claude.ai/code/session_015HMQUV3u86jN2hmCtXNTc9\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
-          "timestamp": "2026-11-18T13:32:23Z",
-          "tree_id": "f43a239a1e21d2d16e4e2db5a8e6ecf8cc55c64a",
-          "url": "https://github.com/pulseengine/rivet/commit/eb63a5d6e37d4ae09d069d0ef3a3c68e1b65e466"
-        },
-        "date": 1795033996362,
-        "tool": "cargo",
-        "benches": [
-          {
-            "name": "store_insert/100",
-            "value": 61711,
-            "range": "± 698",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_insert/1000",
-            "value": 722796,
-            "range": "± 2263",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_insert/10000",
-            "value": 9752251,
-            "range": "± 313886",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_lookup/100",
-            "value": 1201,
-            "range": "± 3",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_lookup/1000",
-            "value": 14491,
-            "range": "± 117",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_lookup/10000",
-            "value": 363993,
-            "range": "± 1088",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_by_type/100",
-            "value": 54,
-            "range": "± 0",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_by_type/1000",
-            "value": 54,
-            "range": "± 0",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_by_type/10000",
-            "value": 54,
-            "range": "± 0",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "schema_load_and_merge",
-            "value": 1983984,
-            "range": "± 22360",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "link_graph_build/100",
-            "value": 124109,
-            "range": "± 530",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "link_graph_build/1000",
-            "value": 1488715,
-            "range": "± 12061",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "link_graph_build/10000",
-            "value": 27835456,
-            "range": "± 650981",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "validate/100",
-            "value": 554436,
-            "range": "± 1456",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "validate/1000",
-            "value": 12543512,
-            "range": "± 212052",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "validate/10000",
-            "value": 765518703,
-            "range": "± 4760056",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "traceability_matrix/100",
-            "value": 2864,
-            "range": "± 15",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "traceability_matrix/1000",
-            "value": 31096,
-            "range": "± 147",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "traceability_matrix/10000",
-            "value": 767525,
-            "range": "± 2219",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "diff/100",
-            "value": 41258,
-            "range": "± 138",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "diff/1000",
-            "value": 454814,
-            "range": "± 1758",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "diff/10000",
-            "value": 5790753,
-            "range": "± 138624",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "query/100",
-            "value": 601,
-            "range": "± 5",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "query/1000",
-            "value": 9670,
-            "range": "± 47",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "query/10000",
-            "value": 264842,
-            "range": "± 4284",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "document_parse/10",
-            "value": 21950,
-            "range": "± 116",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "document_parse/100",
-            "value": 126134,
-            "range": "± 597",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "document_parse/1000",
-            "value": 1110065,
-            "range": "± 7949",
-            "unit": "ns/iter"
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -5759,6 +5567,198 @@ window.BENCHMARK_DATA = {
             "name": "document_parse/1000",
             "value": 1534861,
             "range": "± 12186",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "ralf_beier@me.com",
+            "name": "Ralf Anton Beier",
+            "username": "avrabe"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c24b5d6a032824dec162bf62b1a2bb4241ff2910",
+          "message": "fix(yaml): refuse an explicit key (? a) in a flow collection (#1381)\n\n* fix(yaml): refuse an explicit key in a flow collection\n\n`?` followed by white space is the explicit-key indicator (YAML 1.2\n§6.9.2), never text. rivet-yaml refuses explicit keys in block context,\nbut in a flow collection the lexer handed `? a` back as a plain scalar,\nso `{? a : b}` read as `{\"? a\": \"b\"}` and `[? a]` as `[\"? a\"]` (#1254).\n`refuse_unsupported`, which already catches tags, now refuses a plain\nscalar that is `?` or starts with `? `/`?\\t`, wherever it sits, with\nline and column. `?x` and a quoted `'? a'` read as before.\n\nyaml-test-suite at 6e6c296a: 162 matched, 94 refused (unchanged, so no\nvalid case moved), 0 wrong; invalid rejected 69 -> 71, invalid\naccepted 25 -> 23. The ratchets, README counts and the subset table\nrow move with it.\n\nFixes: REQ-346\nRefs: #1254\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_015HMQUV3u86jN2hmCtXNTc9\n\n* test(cli): yaml to-json reports an explicit key at its `?`\n\n#1254 refuses an explicit key when the scalar starts with `? `, so the\nblock form `? [a]\\n: 1` is now refused at 1:1 (the indicator) instead of\n2:1 (the `:` line). The CLI test pinned 2:1 for all three refusals; it\nnow names each case's position. Confirmed with the full cli_commands\nsuite: 275 passed.\n\nVerifies: REQ-408\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_015HMQUV3u86jN2hmCtXNTc9\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-02T18:32:55Z",
+          "tree_id": "7db55e89c177e8aee86d555959d17eb82bf7afbe",
+          "url": "https://github.com/pulseengine/rivet/commit/c24b5d6a032824dec162bf62b1a2bb4241ff2910"
+        },
+        "date": 1796239051000,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "store_insert/100",
+            "value": 68420,
+            "range": "± 1176",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_insert/1000",
+            "value": 727775,
+            "range": "± 11516",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_insert/10000",
+            "value": 17114162,
+            "range": "± 1610058",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_lookup/100",
+            "value": 1485,
+            "range": "± 7",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_lookup/1000",
+            "value": 17401,
+            "range": "± 150",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_lookup/10000",
+            "value": 273346,
+            "range": "± 2767",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_by_type/100",
+            "value": 75,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_by_type/1000",
+            "value": 75,
+            "range": "± 6",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_by_type/10000",
+            "value": 76,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "schema_load_and_merge",
+            "value": 2045820,
+            "range": "± 16038",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "link_graph_build/100",
+            "value": 130416,
+            "range": "± 3721",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "link_graph_build/1000",
+            "value": 1533049,
+            "range": "± 28197",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "link_graph_build/10000",
+            "value": 34059129,
+            "range": "± 2679356",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "validate/100",
+            "value": 576237,
+            "range": "± 1374",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "validate/1000",
+            "value": 12937209,
+            "range": "± 322534",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "validate/10000",
+            "value": 827359627,
+            "range": "± 11521519",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traceability_matrix/100",
+            "value": 3388,
+            "range": "± 74",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traceability_matrix/1000",
+            "value": 35756,
+            "range": "± 323",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traceability_matrix/10000",
+            "value": 668985,
+            "range": "± 58363",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "diff/100",
+            "value": 46588,
+            "range": "± 540",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "diff/1000",
+            "value": 522784,
+            "range": "± 32032",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "diff/10000",
+            "value": 9509361,
+            "range": "± 1206281",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "query/100",
+            "value": 854,
+            "range": "± 6",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "query/1000",
+            "value": 11132,
+            "range": "± 199",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "query/10000",
+            "value": 201946,
+            "range": "± 2944",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "document_parse/10",
+            "value": 20736,
+            "range": "± 507",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "document_parse/100",
+            "value": 123847,
+            "range": "± 2644",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "document_parse/1000",
+            "value": 1122346,
+            "range": "± 31633",
             "unit": "ns/iter"
           }
         ]
