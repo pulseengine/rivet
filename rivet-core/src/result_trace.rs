@@ -302,10 +302,6 @@ pub struct Evidence {
     pub state: EvidenceState,
     /// Every latest result read: the root's first, then in trace order.
     pub hits: Vec<EvidenceHit>,
-    /// Environments the artifact must pass on (its `verify-on` field) that
-    /// have no passing latest result; set by [`Evidence::require_environments`].
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub not_exercised_on: Vec<String>,
 }
 
 impl Evidence {
@@ -314,14 +310,14 @@ impl Evidence {
         self.hits.iter().filter(|h| h.status.is_pass())
     }
 
-    /// Require a passing latest result in each of `required` (#1241). A
-    /// required environment with no pass goes to `not_exercised_on`, and a
+    /// Require a passing latest result in each of `required` (#1241) and
+    /// return the environments that have none. When one is missing, a
     /// `Passing` state becomes `NotExercised`: a pass on `macos-arm64` says
     /// nothing about `rpi5`. A pass recorded with no environment matches no
     /// required one. `Failing` and `NoResults` keep their state, since they
     /// already withhold the artifact. An empty `required` changes nothing.
-    pub fn require_environments(mut self, required: &[String]) -> Self {
-        self.not_exercised_on = required
+    pub fn require_environments(&mut self, required: &[String]) -> Vec<String> {
+        let missing: Vec<String> = required
             .iter()
             .filter(|env| {
                 !self
@@ -330,10 +326,10 @@ impl Evidence {
             })
             .cloned()
             .collect();
-        if self.state == EvidenceState::Passing && !self.not_exercised_on.is_empty() {
+        if self.state == EvidenceState::Passing && !missing.is_empty() {
             self.state = EvidenceState::NotExercised;
         }
-        self
+        missing
     }
 }
 
@@ -410,11 +406,7 @@ pub fn evidence_for(
     } else {
         EvidenceState::NotExercised
     };
-    Evidence {
-        state,
-        hits,
-        not_exercised_on: Vec::new(),
-    }
+    Evidence { state, hits }
 }
 
 #[cfg(test)]
@@ -839,6 +831,13 @@ mod tests {
         assert_eq!(ev.hits.len(), 2, "hits: {:?}", ev.hits);
     }
 
+    /// `ev` after [`Evidence::require_environments`], with what it found
+    /// missing.
+    fn with_envs(mut ev: Evidence, required: &[String]) -> (Evidence, Vec<String>) {
+        let missing = ev.require_environments(required);
+        (ev, missing)
+    }
+
     /// A requirement that declares `verify-on` needs a pass in each listed
     /// environment; one with no pass reads "not exercised on" it (#1241).
     // rivet: verifies REQ-429
@@ -855,9 +854,9 @@ mod tests {
         ));
         let ev = evidence_for("REQ-1", &two_verifiers(), &rs, EVIDENCE_DEPTH);
         assert_eq!(ev.state, EvidenceState::Passing);
-        let ev = ev.require_environments(&required);
+        let (ev, missing) = with_envs(ev, &required);
         assert_eq!(ev.state, EvidenceState::NotExercised);
-        assert_eq!(ev.not_exercised_on, envs(&["rpi5"]));
+        assert_eq!(missing, envs(&["rpi5"]));
 
         // A pass with no environment is not a pass on rpi5.
         rs.insert(run_at(
@@ -866,10 +865,12 @@ mod tests {
             None,
             &[("TEST-2", TestStatus::Pass)],
         ));
-        let ev = evidence_for("REQ-1", &two_verifiers(), &rs, EVIDENCE_DEPTH)
-            .require_environments(&required);
+        let (ev, missing) = with_envs(
+            evidence_for("REQ-1", &two_verifiers(), &rs, EVIDENCE_DEPTH),
+            &required,
+        );
         assert_eq!(ev.state, EvidenceState::NotExercised);
-        assert_eq!(ev.not_exercised_on, envs(&["rpi5"]));
+        assert_eq!(missing, envs(&["rpi5"]));
 
         // A skip on rpi5 does not exercise it either.
         rs.insert(run_at(
@@ -878,9 +879,12 @@ mod tests {
             Some("rpi5"),
             &[("TEST-1", TestStatus::Skip)],
         ));
-        let ev = evidence_for("REQ-1", &two_verifiers(), &rs, EVIDENCE_DEPTH)
-            .require_environments(&required);
-        assert_eq!(ev.not_exercised_on, envs(&["rpi5"]));
+        let (ev, missing) = with_envs(
+            evidence_for("REQ-1", &two_verifiers(), &rs, EVIDENCE_DEPTH),
+            &required,
+        );
+        assert_eq!(ev.state, EvidenceState::NotExercised);
+        assert_eq!(missing, envs(&["rpi5"]));
 
         // A pass on rpi5, through either verifier, completes it.
         rs.insert(run_at(
@@ -889,16 +893,20 @@ mod tests {
             Some("rpi5"),
             &[("TEST-2", TestStatus::Pass)],
         ));
-        let ev = evidence_for("REQ-1", &two_verifiers(), &rs, EVIDENCE_DEPTH)
-            .require_environments(&required);
+        let (ev, missing) = with_envs(
+            evidence_for("REQ-1", &two_verifiers(), &rs, EVIDENCE_DEPTH),
+            &required,
+        );
         assert_eq!(ev.state, EvidenceState::Passing, "hits: {:?}", ev.hits);
-        assert!(ev.not_exercised_on.is_empty());
+        assert!(missing.is_empty());
 
         // An environment nobody ran on is still missing.
-        let ev = evidence_for("REQ-1", &two_verifiers(), &rs, EVIDENCE_DEPTH)
-            .require_environments(&envs(&["rpi5", "renode-stm32f4"]));
+        let (ev, missing) = with_envs(
+            evidence_for("REQ-1", &two_verifiers(), &rs, EVIDENCE_DEPTH),
+            &envs(&["rpi5", "renode-stm32f4"]),
+        );
         assert_eq!(ev.state, EvidenceState::NotExercised);
-        assert_eq!(ev.not_exercised_on, envs(&["renode-stm32f4"]));
+        assert_eq!(missing, envs(&["renode-stm32f4"]));
         // Failing stays failing, and still names what is missing.
         let mut fail = ResultStore::new();
         fail.insert(run_at(
@@ -907,24 +915,30 @@ mod tests {
             Some("rpi5"),
             &[("TEST-1", TestStatus::Fail)],
         ));
-        let ev = evidence_for("REQ-1", &two_verifiers(), &fail, EVIDENCE_DEPTH)
-            .require_environments(&required);
+        let (ev, missing) = with_envs(
+            evidence_for("REQ-1", &two_verifiers(), &fail, EVIDENCE_DEPTH),
+            &required,
+        );
         assert_eq!(ev.state, EvidenceState::Failing);
-        assert_eq!(ev.not_exercised_on, required);
+        assert_eq!(missing, required);
         // No results stays no results; nothing declared changes nothing.
-        let ev = evidence_for(
-            "REQ-1",
-            &two_verifiers(),
-            &ResultStore::new(),
-            EVIDENCE_DEPTH,
-        )
-        .require_environments(&required);
+        let (ev, missing) = with_envs(
+            evidence_for(
+                "REQ-1",
+                &two_verifiers(),
+                &ResultStore::new(),
+                EVIDENCE_DEPTH,
+            ),
+            &required,
+        );
         assert_eq!(ev.state, EvidenceState::NoResults);
-        assert_eq!(ev.not_exercised_on, required);
-        let ev =
-            evidence_for("REQ-1", &two_verifiers(), &rs, EVIDENCE_DEPTH).require_environments(&[]);
+        assert_eq!(missing, required);
+        let (ev, missing) = with_envs(
+            evidence_for("REQ-1", &two_verifiers(), &rs, EVIDENCE_DEPTH),
+            &[],
+        );
         assert_eq!(ev.state, EvidenceState::Passing);
-        assert!(ev.not_exercised_on.is_empty());
+        assert!(missing.is_empty());
     }
 
     /// `verify-on` reads a list or one name; a non-text entry is kept as
