@@ -36,7 +36,7 @@ YAML 1.2:
 | Block scalars (`\|` and `>`, with chomping and indent indicators) | read |
 | Anchors and aliases (`&a`, `*a`) | expanded in place, under a copy cap of 1,000,000 nodes; a document that would expand past it is an error |
 | Tags (`!t`, `!!str`) | refused with a line and column |
-| Complex keys (`? [a]`) | refused |
+| Explicit and complex keys (`? a`, `? [a]`), in block and flow collections | refused |
 | Multi-document streams (`---` after content) | refused, not silently truncated |
 | Integers | read as i64 or u64 into an untyped `Value`; one outside -2^63 to 2^64-1 is an error naming the limit (a typed `i128`/`u128` field reads up to its own range). Quote it to keep it as text |
 | Merge keys (`<<: *base`) | not expanded: `<<` is read as an ordinary key. `Value::apply_merge` does the YAML 1.1 merge when a caller wants it |
@@ -70,7 +70,7 @@ below):
 * 89 valid cases are refused (the table above);
 * 0 read silently wrong, which is the gate: a case the parser accepts must
   read as the suite says;
-* of the cases that are invalid YAML, 71 are rejected and 23 are still
+* of the cases that are invalid YAML, 73 are rejected and 21 are still
   accepted (a recorded ratchet that may only fall);
 * 23 are multi-document (or empty) streams, none of which is ever read as one
   document.

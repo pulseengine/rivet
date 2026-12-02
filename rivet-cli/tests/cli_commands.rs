@@ -14606,12 +14606,17 @@ fn yaml_to_json_refuses_a_tag_with_line_and_column() {
 // rivet: verifies REQ-408
 #[test]
 fn yaml_to_json_refuses_complex_keys_and_multi_document() {
-    for src in ["? [a]\n: 1\n", "a: 1\n---\nb: 2\n", "a: [\n"] {
+    // An explicit key is refused at its `?` indicator (#1254).
+    for (src, at) in [
+        ("? [a]\n: 1\n", "in.yaml:1:1: "),
+        ("a: 1\n---\nb: 2\n", "in.yaml:2:1: "),
+        ("a: [\n", "in.yaml:2:1: "),
+    ] {
         let (_d, path) = yaml_file(src);
         let (ok, stdout, stderr) = yaml_to_json(&[&path], None);
         assert!(!ok, "{src:?} must be refused");
         assert_eq!(stdout, "");
-        assert!(stderr.contains("in.yaml:2:1: "), "{src:?}: {stderr}");
+        assert!(stderr.contains(at), "{src:?}: {stderr}");
     }
 }
 
