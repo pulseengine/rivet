@@ -14,6 +14,7 @@
 
 ### Fixed
 - **YAML integers follow the YAML 1.2 core schema** (REQ-346, #1257). `0b101`, and a sign before `0x` or `0o` (`-0x1F`, `+0o7`), were read as integers, a YAML 1.1 convention; they now read as text, so `rivet yaml to-json` prints `"0b101"` and an integer field refuses them with a line and column. `0o17`, `0x1F`, `-5` and `+5` read as before. Strings of those forms are still written quoted.
+- **YAML refuses a plain scalar that starts with `@` or `` ` ``, and a block mapping key that spans lines** (REQ-346, #1258). Both are reserved indicators (YAML 1.2 §5.3), so `a: [@x]` read as the text `@x`; it is now an error with a line and column, and `"@x"` still reads. A quoted key split over two lines (`"multi\n  key": 2`) was read with the break folded; an implicit key in block context must be on one line (§7.4.2). A flow mapping's quoted key may still span lines. yaml-test-suite now rejects 71 invalid cases and accepts 23 (was 69 and 25).
 - **`rivet export --format html` no longer panics on a multi-byte character in a document title** (REQ-400, #1360). The doc-linkage view shortened a document's label (`title (N refs)`) by cutting it at byte 28. When that byte fell inside a multi-byte character such as an em-dash, the export panicked and exited 101, so the compliance action produced no evidence bundle. The label is now cut after 28 characters.
 
 ## [0.43.0] - 2026-11-19

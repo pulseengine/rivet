@@ -273,6 +273,20 @@ impl Builder<'_> {
                 offset,
             ));
         }
+        // `@` and `` ` `` are reserved indicators (YAML 1.2 §5.3, c-reserved):
+        // no plain scalar may start with one, so `[@x]` is an error, not the
+        // text `@x` (#1258). Quote such a value. Inside a scalar (`x@y`) they
+        // are ordinary characters.
+        if let Some(c) = text.chars().next().filter(|c| matches!(c, '@' | '`')) {
+            return Err(syntax_error(
+                self.lines,
+                format!(
+                    "'{c}' is a reserved indicator and cannot start a plain scalar; \
+                     quote the value"
+                ),
+                offset,
+            ));
+        }
         Ok(())
     }
 
@@ -1324,5 +1338,43 @@ mod tests {
             crate::to_string(&Value::from("0b101")).unwrap(),
             "'0b101'\n"
         );
+    }
+
+    /// `@` and `` ` `` cannot start a plain scalar, and a block mapping's
+    /// implicit key is on one line (#1258).
+    // rivet: verifies REQ-346
+    #[test]
+    fn reserved_indicators_and_multi_line_implicit_keys_are_refused() {
+        let err = |src: &str| from_str::<Value>(src).unwrap_err().to_string();
+        let reserved = "is a reserved indicator and cannot start a plain scalar";
+        for (src, at) in [
+            ("a: [@x]\n", "line 1 column 5"),
+            ("a: @x\n", "line 1 column 4"),
+            ("a: `x\n", "line 1 column 4"),
+            ("@x: 1\n", "line 1 column 1"),
+            ("- @x\n", "line 1 column 3"),
+            ("{@x: 1}\n", "line 1 column 2"),
+        ] {
+            let e = err(src);
+            assert!(e.contains(reserved) && e.ends_with(at), "{src:?}: {e}");
+        }
+        let v = |src: &str| from_str::<Value>(src).unwrap();
+        assert_eq!(v("a: x@y\n")["a"], Value::from("x@y"));
+        assert_eq!(v("a: \"@x\"\n")["a"], Value::from("@x"));
+        assert_eq!(v("a: |\n  `x\n")["a"], Value::from("`x\n"));
+
+        let one_line = "an implicit mapping key must be on a single line";
+        for src in [
+            "\"multi\n  key\": 2\n",
+            "'multi\n  key': 2\n",
+            "- \"a\n  b\": 1\n",
+        ] {
+            let e = err(src);
+            assert!(e.contains(one_line), "{src:?}: {e}");
+        }
+        // A flow mapping's JSON-like key may span lines (§7.4.2 applies to
+        // block keys and single-pair flow entries only).
+        assert_eq!(v("{\"multi\n  key\": 2}\n")["multi key"], Value::from(2u64));
+        assert_eq!(v("\"one line\": 2\n")["one line"], Value::from(2u64));
     }
 }
