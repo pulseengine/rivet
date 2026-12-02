@@ -287,6 +287,17 @@ impl Builder<'_> {
                 offset,
             ));
         }
+        // `?` followed by white space is the explicit-key indicator (YAML 1.2
+        // §6.9.2 c-mapping-key), never text. Explicit keys are refused in
+        // block context; in a flow collection `{? a}` used to read as the key
+        // `"? a"` (#1254). `?x` is ordinary text.
+        if text == "?" || text.starts_with("? ") || text.starts_with("?\t") {
+            return Err(syntax_error(
+                self.lines,
+                "explicit keys (`? key`) are not supported; write `key: value`",
+                offset,
+            ));
+        }
         Ok(())
     }
 
@@ -1481,5 +1492,26 @@ mod tests {
         // Such a string is written quoted, so it reads back as text.
         let big = Value::from("0x1FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF");
         assert_eq!(v(&crate::to_string(&big).unwrap()), big);
+    }
+
+    /// An explicit key (`? a`) in a flow collection is refused like the
+    /// block form, not read as the text `? a` (#1254).
+    // rivet: verifies REQ-346
+    #[test]
+    fn explicit_keys_in_flow_collections_are_refused() {
+        let msg = "explicit keys (`? key`) are not supported";
+        for (src, at) in [
+            ("{? a}\n", "line 1 column 2"),
+            ("{? a : b}\n", "line 1 column 2"),
+            ("[? a]\n", "line 1 column 2"),
+            ("k: {x: 1, ? a}\n", "line 1 column 11"),
+        ] {
+            let e = from_str::<Value>(src).unwrap_err().to_string();
+            assert!(e.contains(msg) && e.ends_with(at), "{src:?}: {e}");
+        }
+        let v = |src: &str| from_str::<Value>(src).unwrap();
+        assert_eq!(v("{?a: 1}\n")["?a"], Value::from(1u64));
+        assert_eq!(v("k: ?x\n")["k"], Value::from("?x"));
+        assert_eq!(v("k: '? a'\n")["k"], Value::from("? a"));
     }
 }
