@@ -1,200 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796206977638,
+  "lastUpdate": 1796212418967,
   "repoUrl": "https://github.com/pulseengine/rivet",
   "entries": {
     "Rivet Criterion Benchmarks": [
-      {
-        "commit": {
-          "author": {
-            "email": "ralf_beier@me.com",
-            "name": "Ralf Anton Beier",
-            "username": "avrabe"
-          },
-          "committer": {
-            "email": "noreply@github.com",
-            "name": "GitHub",
-            "username": "web-flow"
-          },
-          "distinct": false,
-          "id": "2f11728fec195892735972183c7090379029381e",
-          "message": "fix(yaml): report a tab that indents a block entry (#1277)\n\n* fix(yaml): report a tab that indents a block entry\n\n#1248: rivet accepted tab indentation and counted the tab as one column,\nso `\\ta: 1` and `a:` / `\\tb: 1` built structure an editor may show\ndifferently. YAML 1.2 §6.1 indents with spaces only.\n\nbump_line_indent consumes a line's leading whitespace and reports a tab\nin it when the line starts a block entry (`- ` or `key:`). A tab before\na flow collection or a next-line scalar is separation and stays allowed\n(yaml-test-suite 6CA3, Q5MG, DK95/00 caught a first, broader version).\nThe check runs where indentation is consumed: block mappings, block\nsequences, the root, and the \"value on the next line\" branches.\neat_trivia now treats whitespace at offset 0 as indentation too, as it\nalready did after a newline.\n\nThe suite rejects one more invalid case, so the ratchets move:\nINVALID_REJECTED 63 -> 64, INVALID_ACCEPTED 31 -> 30; MATCHED 134,\nwrong 0.\n\nConfirmed with: new tests a_tab_in_indentation_is_an_error (fails with\nthe check disabled) and tabs_outside_indentation_still_parse;\nYAML_TEST_SUITE at 6e6c296a with cargo nextest run --all --profile ci:\n2752 passed, exit 0; cargo +1.100.0 clippy --all-targets -D warnings\nexit 0; cargo fmt --check. rivet validate over 58 local pulseengine\ncheckouts: no tab-indentation errors, and the same files load as before.\n\nFixes: REQ-346\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_015HMQUV3u86jN2hmCtXNTc9\n\n* test(yaml): kill the tab-indentation PR-diff mutants\n\nPR-diff mutation testing left 4 mutants alive in code #1277 touched:\nthe Whitespace arm of eat_trivia, the Newline|Comment arm of\nparse_block_sequence, and `j += 1` in block_entry_at (as -= and *=).\n\nNew cases: a tab-indented `b : 1` (spaces before the colon) and a\ntab-indented key under a bare `-` must both be errors; a sequence item\nwhose mapping starts on the next line, a key with spaces and a comment\nbefore its nested mapping, and `... # end` after a document must parse\nwith their values intact.\n\nConfirmed with cargo mutants --in-diff -- --lib (the previous run:\n1 missed, 25 caught, 4 timeouts) and a hand-applied negative control on\nthe eat_trivia arm, which fails values_after_trivia_keep_their_nesting.\nnextest --profile ci with YAML_TEST_SUITE set: 2753 passed.\n\nVerifies: REQ-346\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_015HMQUV3u86jN2hmCtXNTc9\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
-          "timestamp": "2026-11-18T02:31:55Z",
-          "tree_id": "547afbefbc598adfa39cd2c594ea10fa87ca0cac",
-          "url": "https://github.com/pulseengine/rivet/commit/2f11728fec195892735972183c7090379029381e"
-        },
-        "date": 1794982515533,
-        "tool": "cargo",
-        "benches": [
-          {
-            "name": "store_insert/100",
-            "value": 82710,
-            "range": "± 1443",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_insert/1000",
-            "value": 990114,
-            "range": "± 12681",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_insert/10000",
-            "value": 12006439,
-            "range": "± 649900",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_lookup/100",
-            "value": 1603,
-            "range": "± 19",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_lookup/1000",
-            "value": 19687,
-            "range": "± 267",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_lookup/10000",
-            "value": 438241,
-            "range": "± 8401",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_by_type/100",
-            "value": 78,
-            "range": "± 0",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_by_type/1000",
-            "value": 78,
-            "range": "± 0",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_by_type/10000",
-            "value": 78,
-            "range": "± 0",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "schema_load_and_merge",
-            "value": 2150746,
-            "range": "± 14644",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "link_graph_build/100",
-            "value": 179567,
-            "range": "± 2955",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "link_graph_build/1000",
-            "value": 2085551,
-            "range": "± 19611",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "link_graph_build/10000",
-            "value": 27928877,
-            "range": "± 1087908",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "validate/100",
-            "value": 758287,
-            "range": "± 10054",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "validate/1000",
-            "value": 17713812,
-            "range": "± 196432",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "validate/10000",
-            "value": 1106049734,
-            "range": "± 17740619",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "traceability_matrix/100",
-            "value": 4066,
-            "range": "± 40",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "traceability_matrix/1000",
-            "value": 47998,
-            "range": "± 2684",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "traceability_matrix/10000",
-            "value": 991058,
-            "range": "± 14338",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "diff/100",
-            "value": 53039,
-            "range": "± 373",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "diff/1000",
-            "value": 594884,
-            "range": "± 8043",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "diff/10000",
-            "value": 7580609,
-            "range": "± 118403",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "query/100",
-            "value": 966,
-            "range": "± 11",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "query/1000",
-            "value": 12103,
-            "range": "± 112",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "query/10000",
-            "value": 351087,
-            "range": "± 7323",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "document_parse/10",
-            "value": 25598,
-            "range": "± 265",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "document_parse/100",
-            "value": 181047,
-            "range": "± 3864",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "document_parse/1000",
-            "value": 1720101,
-            "range": "± 46749",
-            "unit": "ns/iter"
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -5759,6 +5567,198 @@ window.BENCHMARK_DATA = {
             "name": "document_parse/1000",
             "value": 1189711,
             "range": "± 24661",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "ralf_beier@me.com",
+            "name": "Ralf Anton Beier",
+            "username": "avrabe"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3ceaf349c021931a79dc5779af6ac18cf6fb0e04",
+          "message": "fix(yaml): refuse reserved @ and ` at a scalar's start, and multi-line block keys (#1376)\n\nThe rest of #1258 after #1282:\n\n- `@` and `` ` `` are c-reserved (YAML 1.2 §5.3) and cannot start a plain\n  scalar. `a: [@x]` read as the text `@x`; it is now refused where tags\n  are refused (`refuse_unsupported`), so block values, keys, sequence\n  items and flow items all report line and column. `x@y`, `\"@x\"` and a\n  block scalar body starting with `` ` `` read as before.\n- An implicit key in block context is on one line (§7.4.2). A quoted\n  key spanning lines (`\"multi\\n  key\": 2`) was read with its break\n  folded; `parse_mapping_entry` now reports it. Flow mappings use their\n  own entry parser, so `{\"multi\\n  key\": 2}` still reads, as the spec\n  allows there.\n\nyaml-test-suite at 6e6c296a: 162 matched, 0 wrong, invalid rejected\n69 -> 71, invalid accepted 25 -> 23; the ratchet constants and the\nREADME counts (which still showed 134/122/53/41) move with it. The\npre-fix binary accepted every refused input in the new test.\n\nFixes: REQ-346\nRefs: #1258\n\n\nClaude-Session: https://claude.ai/code/session_015HMQUV3u86jN2hmCtXNTc9\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-02T10:32:30Z",
+          "tree_id": "10ab947e143c7f29e82864f5d6493e38d182ecca",
+          "url": "https://github.com/pulseengine/rivet/commit/3ceaf349c021931a79dc5779af6ac18cf6fb0e04"
+        },
+        "date": 1796212417731,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "store_insert/100",
+            "value": 61234,
+            "range": "± 511",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_insert/1000",
+            "value": 749250,
+            "range": "± 15577",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_insert/10000",
+            "value": 10181739,
+            "range": "± 332392",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_lookup/100",
+            "value": 1197,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_lookup/1000",
+            "value": 14505,
+            "range": "± 62",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_lookup/10000",
+            "value": 361714,
+            "range": "± 19825",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_by_type/100",
+            "value": 58,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_by_type/1000",
+            "value": 59,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_by_type/10000",
+            "value": 60,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "schema_load_and_merge",
+            "value": 2017373,
+            "range": "± 8868",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "link_graph_build/100",
+            "value": 127730,
+            "range": "± 575",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "link_graph_build/1000",
+            "value": 1547644,
+            "range": "± 20117",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "link_graph_build/10000",
+            "value": 25420625,
+            "range": "± 1837221",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "validate/100",
+            "value": 553779,
+            "range": "± 3337",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "validate/1000",
+            "value": 12851130,
+            "range": "± 57679",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "validate/10000",
+            "value": 776044571,
+            "range": "± 3438461",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traceability_matrix/100",
+            "value": 2872,
+            "range": "± 12",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traceability_matrix/1000",
+            "value": 31962,
+            "range": "± 534",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traceability_matrix/10000",
+            "value": 828583,
+            "range": "± 6675",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "diff/100",
+            "value": 41463,
+            "range": "± 148",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "diff/1000",
+            "value": 466358,
+            "range": "± 2611",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "diff/10000",
+            "value": 6013146,
+            "range": "± 27717",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "query/100",
+            "value": 703,
+            "range": "± 7",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "query/1000",
+            "value": 8562,
+            "range": "± 45",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "query/10000",
+            "value": 279729,
+            "range": "± 3113",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "document_parse/10",
+            "value": 21197,
+            "range": "± 122",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "document_parse/100",
+            "value": 122102,
+            "range": "± 615",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "document_parse/1000",
+            "value": 1090071,
+            "range": "± 8641",
             "unit": "ns/iter"
           }
         ]
