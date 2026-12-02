@@ -14920,6 +14920,53 @@ fn release_status_default_mode_ignores_recorded_results() {
     }
 }
 
+/// #1241: a requirement that declares `verify-on` is ready under
+/// `require: results` only with a pass in every listed environment; a
+/// missing one is named, in the text and in the JSON row.
+// rivet: verifies REQ-429
+#[test]
+fn release_status_require_results_needs_a_pass_on_each_verify_on_environment() {
+    let tmp = recorded_results_project("results: results\nrelease:\n  require: results\n");
+    let dir = tmp.path();
+    std::fs::write(
+        dir.join("artifacts/reqs.yaml"),
+        "artifacts:\n  - id: REQ-PIX-001\n    type: requirement\n    title: on two boards\n    \
+         status: verified\n    release: v1\n    fields:\n      verify-on: [hitl-pixhawk-6x, rpi5]\n",
+    )
+    .unwrap();
+    let (ok, v) = rivet_json(dir, &["release", "status", "v1", "--format", "json"]);
+    assert!(!ok, "a missing environment must withhold: {v:#}");
+    let row = &v["not_verified"][0];
+    assert_eq!(row["id"], "REQ-PIX-001", "{v:#}");
+    assert_eq!(row["result_evidence"], "not-exercised");
+    assert_eq!(row["not_exercised_on"], serde_json::json!(["rpi5"]));
+    let out = Command::new(rivet_bin())
+        .args([
+            "--project",
+            dir.to_str().unwrap(),
+            "release",
+            "status",
+            "v1",
+        ])
+        .output()
+        .expect("run rivet");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("not exercised on rpi5 (verify-on)"),
+        "{stdout}"
+    );
+
+    std::fs::write(
+        dir.join("results/rpi5.yaml"),
+        "run:\n  id: rpi5-2026-10-28\n  timestamp: \"2026-10-28T10:00:00Z\"\n  \
+         environment: rpi5\nresults:\n  - artifact: REQ-PIX-001\n    status: pass\n",
+    )
+    .unwrap();
+    let (ok, v) = rivet_json(dir, &["release", "status", "v1", "--format", "json"]);
+    assert!(ok, "a pass on each listed environment is ready: {v:#}");
+    assert_eq!(v["cuttable"], true);
+}
+
 /// #1146: `rivet link --help` / `rivet unlink --help` must name `verifies`
 /// in the link-type examples (it is the link type most-commonly needed to
 /// record that a test verifies a requirement) and point to the schema-list

@@ -172,10 +172,17 @@ Each withheld artifact names why:
 | `latest recorded result FAILS` | a latest result is `fail` or `error`; a failure outweighs any pass |
 | `recorded results are only skipped/blocked (not exercised)` | results exist, none passed or failed |
 | `no recorded result` | nothing recorded for it or anything tracing to it |
+| `not exercised on rpi5 (verify-on)` | the artifact's `fields: { verify-on: [...] }` lists an environment with no passing latest result (#1241) |
+
+An artifact that declares `verify-on` needs a pass in every environment it
+lists, matched exactly against the run's `environment`; see `rivet docs
+recorded-results`. A missing environment is appended to the other reasons
+too (`no recorded result; not exercised on rpi5 (verify-on)`).
 
 The JSON row carries the same as `result_evidence`
-(`failing` / `not-exercised` / `no-results`). The key appears only in this
-mode. A skip does not count as a failure, but it does not make an artifact
+(`failing` / `not-exercised` / `no-results`), plus `not_exercised_on` (the
+missing `verify-on` environments) when there are any. Both keys appear only in
+this mode. A skip does not count as a failure, but it does not make an artifact
 ready either.
 
 The mode refuses to run when `rivet.yaml` declares no `results:`, rather
@@ -208,6 +215,8 @@ untouched.
   by each type's schema rules, and the `require: evidence` mode.
 - [REQ-413](../artifacts/requirements.yaml) — the `require: results` mode
   ([#1129](https://github.com/pulseengine/rivet/issues/1129)).
+- [REQ-429](../artifacts/requirements.yaml) — `verify-on`: a pass in every
+  listed environment ([#1241](https://github.com/pulseengine/rivet/issues/1241)).
 - [#612](https://github.com/pulseengine/rivet/issues/612) — the original
   friction report against a link-verification project (gale).
 

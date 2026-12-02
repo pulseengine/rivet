@@ -125,8 +125,9 @@ struct ReadinessCtx {
     outcomes: std::collections::BTreeMap<String, Vec<rivet_core::coverage::RuleOutcome>>,
     markers: Vec<rivet_core::test_scanner::TestMarker>,
     /// Recorded-result evidence per artifact id; filled only under
-    /// `require: results` (#1129).
-    evidence: std::collections::BTreeMap<String, rivet_core::result_trace::EvidenceState>,
+    /// `require: results` (#1129), with the `verify-on` environments that
+    /// have no pass (#1241).
+    evidence: std::collections::BTreeMap<String, (rivet_core::result_trace::Evidence, Vec<String>)>,
 }
 
 impl ReadinessCtx {
@@ -191,13 +192,16 @@ impl ReadinessCtx {
             ctx.store
                 .iter()
                 .map(|a| {
-                    let ev = rivet_core::result_trace::evidence_for(
+                    // #1241: an artifact that declares `verify-on` needs a
+                    // pass in each environment it lists.
+                    let mut ev = rivet_core::result_trace::evidence_for(
                         &a.id,
                         &ctx.graph,
                         &results,
                         rivet_core::result_trace::EVIDENCE_DEPTH,
                     );
-                    (a.id.clone(), ev.state)
+                    let missing = ev.require_environments(&rivet_core::result_trace::verify_on(a));
+                    (a.id.clone(), (ev, missing))
                 })
                 .collect()
         } else {
@@ -268,24 +272,43 @@ impl ReadinessCtx {
         if self.mode != ReadinessMode::Results {
             return None;
         }
-        Some(
-            self.evidence
-                .get(&a.id)
-                .copied()
-                .unwrap_or(rivet_core::result_trace::EvidenceState::NoResults),
-        )
+        Some(self.evidence.get(&a.id).map_or(
+            rivet_core::result_trace::EvidenceState::NoResults,
+            |(e, _)| e.state,
+        ))
+    }
+
+    /// The `verify-on` environments with no passing result, under
+    /// `require: results` only (#1241).
+    fn not_exercised_on(&self, a: &rivet_core::model::Artifact) -> &[String] {
+        self.evidence
+            .get(&a.id)
+            .map_or(&[], |(_, missing)| missing.as_slice())
     }
 
     /// Why recorded results withhold `a`, for the not-ready listing; `None`
     /// outside `require: results` or when a passing result exists.
-    fn result_withholds(&self, a: &rivet_core::model::Artifact) -> Option<&'static str> {
+    fn result_withholds(&self, a: &rivet_core::model::Artifact) -> Option<String> {
         use rivet_core::result_trace::EvidenceState::*;
-        match self.result_state(a)? {
-            Passing => None,
-            Failing => Some("latest recorded result FAILS"),
-            NotExercised => Some("recorded results are only skipped/blocked (not exercised)"),
-            NoResults => Some("no recorded result"),
-        }
+        let missing = self.not_exercised_on(a);
+        let on = (!missing.is_empty())
+            .then(|| format!("not exercised on {} (verify-on)", missing.join(", ")));
+        let passes = self
+            .evidence
+            .get(&a.id)
+            .is_some_and(|(e, _)| e.passing().next().is_some());
+        let base = match self.result_state(a)? {
+            Passing => return None,
+            Failing => "latest recorded result FAILS",
+            // Passing elsewhere; only the listed environments are missing.
+            NotExercised if passes && on.is_some() => return on,
+            NotExercised => "recorded results are only skipped/blocked (not exercised)",
+            NoResults => "no recorded result",
+        };
+        Some(match on {
+            Some(on) => format!("{base}; {on}"),
+            None => base.to_string(),
+        })
     }
 
     /// Add `result_evidence` to a not-ready JSON row under `require: results`
@@ -297,6 +320,10 @@ impl ReadinessCtx {
     ) -> serde_json::Value {
         if let Some(state) = self.result_state(a) {
             row["result_evidence"] = serde_json::to_value(state).unwrap_or_default();
+            let missing = self.not_exercised_on(a);
+            if !missing.is_empty() {
+                row["not_exercised_on"] = serde_json::json!(missing);
+            }
         }
         row
     }
