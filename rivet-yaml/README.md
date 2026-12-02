@@ -65,11 +65,11 @@ The parser is checked against the official
 out and `tests/yaml_test_suite.rs` runs it. Of its 402 cases (a case with no expected JSON is in none of the counts
 below):
 
-* 134 read exactly as the suite says;
-* 122 valid cases are refused (the table above);
+* 162 read exactly as the suite says;
+* 94 valid cases are refused (the table above);
 * 0 read silently wrong, which is the gate: a case the parser accepts must
   read as the suite says;
-* of the cases that are invalid YAML, 53 are rejected and 41 are still
+* of the cases that are invalid YAML, 71 are rejected and 23 are still
   accepted (a recorded ratchet that may only fall);
 * 23 are multi-document (or empty) streams, none of which is ever read as one
   document.

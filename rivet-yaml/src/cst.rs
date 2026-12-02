@@ -1260,7 +1260,19 @@ impl<'src> Parser<'src> {
     fn parse_mapping_entry(&mut self, entry_indent: usize) {
         self.builder.start_node(SyntaxKind::MappingEntry.into());
 
-        // Key
+        // Key. An implicit key in block context is on one line (YAML 1.2
+        // §7.4.2, ns-s-implicit-yaml-key / c-s-implicit-json-key): a quoted
+        // key that spans lines was read with its break folded (#1258). In a
+        // flow mapping a JSON-like key may span lines; that parser is separate.
+        if let Some(t) = self.tokens.get(self.pos) {
+            if t.text.contains(['\n', '\r']) {
+                self.errors.push(ParseError {
+                    offset: self.byte_offset,
+                    message: "an implicit mapping key must be on a single line (YAML 1.2 §7.4.2)"
+                        .into(),
+                });
+            }
+        }
         self.builder.start_node(SyntaxKind::Key.into());
         self.bump(); // consume the key scalar
         self.builder.finish_node();
