@@ -1664,12 +1664,22 @@ impl<'src> Parser<'src> {
         self.builder.finish_node(); // Key
         self.eat_spaces();
         self.bump(); // `:`
-        self.eat_spaces();
+        // In a flow collection the value may start on a later line, after
+        // comments (s-separate, §6.7): `[a:\n  c]` is `[{a: c}]`.
+        while self.at(SyntaxKind::Whitespace)
+            || self.at(SyntaxKind::Newline)
+            || self.at(SyntaxKind::Comment)
+        {
+            self.bump();
+        }
         self.builder.start_node(SyntaxKind::Value.into());
         self.eat_anchor();
         match self.current_kind() {
             Some(SyntaxKind::LBrace) => self.parse_flow_mapping(),
             Some(SyntaxKind::LBracket) => self.parse_flow_sequence(),
+            // A quoted value ends at its closing quote: text after it is the
+            // sequence's to judge, never silently part of this value.
+            Some(SyntaxKind::SingleQuotedScalar | SyntaxKind::DoubleQuotedScalar) => self.bump(),
             _ => {
                 let plain = self.at(SyntaxKind::PlainScalar);
                 loop {

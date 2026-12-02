@@ -1428,6 +1428,24 @@ mod tests {
         assert_eq!(v("[\"a\":1]\n")[0], pair("a", Value::from(1u64)));
         assert_eq!(v("[a: ]\n")[0], pair("a", Value::Null));
         assert_eq!(v("[a: x\n  y]\n")[0], pair("a", Value::from("x y")));
+        // Spaces before the `:`, and a flow mapping as the value.
+        assert_eq!(v("[a : 1]\n")[0], pair("a", Value::from(1u64)));
+        assert_eq!(v("[a: {b: 1, c: 2}]\n")[0], pair("a", v("{b: 1, c: 2}\n")));
+        // A quoted value ends at its closing quote, so the text after it is
+        // never dropped; only a plain value folds onto the next line.
+        let s = v("[a: \"q\"\n  b]\n");
+        assert_eq!(
+            (s[0].clone(), s[1].clone()),
+            (pair("a", Value::from("q")), Value::from("b"))
+        );
+        assert_eq!(v("[a: 'q' b]\n")[1], Value::from("b"));
+        // The value may start on a later line, after a comment (§6.7);
+        // libyaml reads these the same way.
+        assert_eq!(v("[a:\n  c]\n")[0], pair("a", Value::from("c")));
+        assert_eq!(v("[a: # note\n  c]\n")[0], pair("a", Value::from("c")));
+        assert_eq!(v("[a:\n  , b]\n")[0], pair("a", Value::Null));
+        // An alias value does not fold the next line into itself.
+        assert_eq!(v("[&x a, b: *x\n  c]\n")[2], Value::from("c"));
         assert_eq!(v("[a:1]\n")[0], Value::from("a:1"));
         assert_eq!(v("[http://x.y]\n")[0], Value::from("http://x.y"));
         // The key is implicit, so it is on one line (§7.4.2).
