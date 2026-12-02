@@ -40,7 +40,9 @@ results:
 
 For a requirement, rivet reads the **latest** result (newest `timestamp`) of
 the requirement itself and of every artifact that traces to it (the same walk
-as `rivet trace-results`, up to 4 hops), then classifies:
+as `rivet trace-results`, up to 4 hops), one per `environment`: a newer pass on
+one environment does not replace a failure on another, and a run with no
+environment is one more environment. Then it classifies:
 
 | State | When |
 |---|---|
@@ -52,6 +54,27 @@ as `rivet trace-results`, up to 4 hops), then classifies:
 A skip did not exercise the requirement, so it reads like having no result,
 not like a failure. Only **passing** counts as evidence.
 
+## Where it must pass: `verify-on`
+
+A requirement verified on several targets can list them:
+
+```yaml
+- id: REQ-PIX-001
+  type: requirement
+  fields:
+    verify-on: [hitl-pixhawk-6x, rpi5]   # or one name: verify-on: rpi5
+```
+
+Each name is matched exactly against a run's `environment`. A pass on
+`hitl-pixhawk-6x` then says nothing about `rpi5`: the requirement reads **not
+exercised** until a latest result on `rpi5` passes too, and the release gate
+names what is missing ("not exercised on rpi5"). A pass recorded with no
+environment matches no listed name. A failure still reads **failing**. A
+non-text entry matches nothing, so a malformed list withholds the requirement
+instead of being ignored. Without `verify-on`, a pass in any environment
+counts, as before. `rivet import-results --format junit --environment <name>`
+records where a JUnit run happened.
+
 ## Used by
 
 - `rivet coverage --tests`: a requirement with no source marker but a passing
@@ -61,8 +84,8 @@ not like a failure. Only **passing** counts as evidence.
   `uncovered_evidence`, both omitted when empty.
 - `rivet release status` / `release check` under `release: { require:
   results }`: a release-scoped artifact is ready only with a passing recorded
-  result, on top of everything `require: evidence` checks. See `rivet docs
-  release-status`.
+  result, and with one in each `verify-on` environment, on top of everything
+  `require: evidence` checks. See `rivet docs release-status`.
 
 `rivet trace-results <ID>` shows the same results as a tree. Its exit code
 still treats a skip as failing.

@@ -10786,3 +10786,28 @@ artifacts:
       created-by: ai-assisted
       model: claude-opus-5-5
       timestamp: 2026-11-28T15:45:00Z
+
+  - id: REQ-429
+    type: requirement
+    title: "a requirement declares where it must pass (verify-on), and require: results needs a pass in each (#1241)"
+    status: implemented
+    description: |-
+      REQ-417 keeps the latest result per environment, so a failure on one target is no longer hidden by a newer pass on another. A requirement still could not say where it must pass: a pass on macos-arm64 alone made it ready under release.require: results (REQ-413) although it never ran on rpi5. The owner chose a declared field over deriving the list from variant bindings (#1241; gale's semaphore variants share a feature but do not all run on every lane).
+
+      ACCEPTANCE: an artifact's `fields: { verify-on: [a, b] }` (or one name as a string) lists environments, matched exactly against a results file's run.environment. Under release.require: results such an artifact is ready only when each listed environment has a passing latest result in its evidence; a missing one makes a Passing state not-exercised, and the not-ready listing says "not exercised on <env> (verify-on)" (appended to the failing / no-result reasons when those apply). The JSON row gains `not_exercised_on` with the missing names, only in that mode and only when non-empty. A pass with no environment matches no listed name. A non-text entry is kept as its YAML text, so it matches nothing and withholds the artifact. An artifact without verify-on reads exactly as before. Out of scope: structured environments (variant / board / executor), binding results to a commit or toolchain pin, and applying verify-on in coverage --tests.
+    tags: [results, release, gate, environment]
+    fields:
+      category: functional
+      priority: must
+      effect: behaviour
+      verification-criteria: "rivet-core unit tests in result_trace.rs: verify_on_needs_a_pass_in_every_listed_environment (a pass on one of two listed environments is not-exercised naming the other; a no-environment pass and a skip do not count; a pass through another verifier completes it; failing and no-results keep their state and list what is missing; an empty list changes nothing) and verify_on_reads_a_list_or_one_name_and_fails_closed. CLI test release_status_require_results_needs_a_pass_on_each_verify_on_environment in rivet-cli/tests/cli_commands.rs: not cuttable with result_evidence not-exercised, not_exercised_on [rpi5] and the text reason, then cuttable once an rpi5 pass is recorded. Negative control: without the require_environments call in release.rs that test fails at its first assertion."
+    links:
+      - type: refines
+        target: REQ-417
+      - type: traces-to
+        target: REQ-413
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-02T03:00:00Z
+    release: v0.44.0

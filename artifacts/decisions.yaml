@@ -1992,3 +1992,22 @@ artifacts:
       created-by: ai-assisted
       model: claude-opus-5-5
       timestamp: 2026-11-05T06:45:38Z
+
+  - id: DD-085
+    type: design-decision
+    title: Where a requirement must pass is declared per requirement (verify-on), not derived from variant bindings
+    status: accepted
+    release: v0.44.0
+    description: "How a requirement says which environments its recorded results must cover under release.require: results (#1241, step 2). The maintainer chose the declared field on 2026-12-01."
+    tags: [results, release, environment]
+    fields:
+      alternatives: "Derive the list from the variant bindings `rivet variant` reads (ties what is built for a board to where its requirements are tested, but gale's feature `sem` is in four variants, two of which differ only in build config, so a derived list would demand every lane for every semaphore requirement); a structured environment {variant, target, executor} (more expressive, but no results file records it yet); a project-wide list in rivet.yaml (cannot say that one requirement is board-only)."
+      decision: "An artifact lists environments in `fields: { verify-on: [...] }` (or one name). They are matched exactly against run.environment. Under require: results, each listed environment needs a passing latest result; a missing one turns passing into not-exercised and is named. A pass with no environment matches no name, and a non-text entry matches nothing, so a malformed list withholds rather than being ignored. Without the field nothing changes."
+      rationale: "Environment stays a free string (gale's lanes outnumber its variants), the requirement author decides where it must pass, and the change is opt-in per requirement, so no existing release changes verdict. Failing closed on a malformed list is the conservative side for a gate that only adds conditions."
+    links:
+      - type: satisfies
+        target: REQ-429
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-02T03:00:00Z
