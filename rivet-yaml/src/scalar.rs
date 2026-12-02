@@ -196,10 +196,26 @@ pub(crate) fn digits_but_not_number(scalar: &str) -> bool {
     scalar.len() > 1 && scalar.starts_with('0') && scalar[1..].bytes().all(|b| b.is_ascii_digit())
 }
 
+/// RIVET: whether `scalar` has an integer form of the YAML 1.2 core schema
+/// (10.3.2): `[-+]?[0-9]+`, `0o[0-7]+` or `0x[0-9a-fA-F]+`. The parsers above
+/// also take `0b` and a sign before `0x`/`0o`, which are YAML 1.1; reading
+/// checks this first so those stay text (#1257). The parsers keep the wider
+/// set because the emitter quotes by them (`visit_hint`), so a string like
+/// `0b101` is still written quoted and a YAML 1.1 reader sees text too.
+pub(crate) fn core_int_form(scalar: &str) -> bool {
+    match scalar.strip_prefix(['-', '+']) {
+        Some(body) => !["0x", "0o", "0b"].iter().any(|p| body.starts_with(p)),
+        None => !scalar.starts_with("0b"),
+    }
+}
+
 pub(crate) fn visit_int<'de, V>(visitor: V, v: &str) -> Result<Result<V::Value>, V>
 where
     V: Visitor<'de>,
 {
+    if !core_int_form(v) {
+        return Err(visitor);
+    }
     if let Some(int) = parse_unsigned_int(v, u64::from_str_radix) {
         return Ok(visitor.visit_u64(int));
     }

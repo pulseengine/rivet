@@ -21,8 +21,8 @@ use crate::cst::{self, SyntaxKind, SyntaxNode};
 use crate::cst_text;
 use crate::error::{self, ErrorImpl, Pos};
 use crate::scalar::{
-    digits_but_not_number, parse_bool, parse_f64, parse_negative_int, parse_null, parse_signed_int,
-    parse_unsigned_int, visit_int,
+    core_int_form, digits_but_not_number, parse_bool, parse_f64, parse_negative_int, parse_null,
+    parse_signed_int, parse_unsigned_int, visit_int,
 };
 use crate::{Error, Result};
 
@@ -643,22 +643,30 @@ impl<'de> de::Deserializer<'de> for NodeDe<'_, '_> {
     typed_scalar!(deserialize_bool, parse_bool, visit_bool);
     typed_scalar!(
         deserialize_i64,
-        |t| parse_signed_int(t, i64::from_str_radix),
+        |t| core_int_form(t)
+            .then(|| parse_signed_int(t, i64::from_str_radix))
+            .flatten(),
         visit_i64
     );
     typed_scalar!(
         deserialize_i128,
-        |t| parse_signed_int(t, i128::from_str_radix),
+        |t| core_int_form(t)
+            .then(|| parse_signed_int(t, i128::from_str_radix))
+            .flatten(),
         visit_i128
     );
     typed_scalar!(
         deserialize_u64,
-        |t| parse_unsigned_int(t, u64::from_str_radix),
+        |t| core_int_form(t)
+            .then(|| parse_unsigned_int(t, u64::from_str_radix))
+            .flatten(),
         visit_u64
     );
     typed_scalar!(
         deserialize_u128,
-        |t| parse_unsigned_int(t, u128::from_str_radix),
+        |t| core_int_form(t)
+            .then(|| parse_unsigned_int(t, u128::from_str_radix))
+            .flatten(),
         visit_u128
     );
     typed_scalar!(deserialize_f64, parse_f64, visit_f64);
@@ -1284,5 +1292,37 @@ mod tests {
         assert_eq!(v("{a: b\n c : d}\n")["c"], Value::from("d"));
         // A quoted value does not take the next line in.
         assert_eq!(v("{a: \"q\",\n  b: 1}\n")["a"], Value::from("q"));
+    }
+
+    /// The core schema (YAML 1.2.2 10.3.2) has no `0b` form and no sign
+    /// before `0x` or `0o`; those read as text, as `0o17` and `-5` stay
+    /// integers (#1257).
+    // rivet: verifies REQ-346
+    #[test]
+    fn integers_follow_the_core_schema() {
+        let v = |src: &str| from_str::<Value>(src).unwrap();
+        let s = v("[0b101, -0x1F, +0o7, +0x1F, -0o7, -0b1]\n");
+        for (i, text) in ["0b101", "-0x1F", "+0o7", "+0x1F", "-0o7", "-0b1"]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(s[i], Value::from(text), "item {i}");
+        }
+        let s = v("[0o17, 0x1F, -5, +5, 0]\n");
+        assert_eq!(s[0], Value::from(15u64));
+        assert_eq!(s[1], Value::from(31u64));
+        assert_eq!(s[2], Value::from(-5i64));
+        assert_eq!(s[3], Value::from(5u64));
+        assert_eq!(s[4], Value::from(0u64));
+        // A typed target refuses the YAML 1.1 forms instead of reading them.
+        assert!(from_str::<u64>("0b101\n").is_err());
+        assert!(from_str::<i64>("-0x1F\n").is_err());
+        assert_eq!(from_str::<u64>("0x1F\n").unwrap(), 31);
+        assert!("0b101".parse::<crate::Number>().is_err());
+        // The emitter still quotes them, so a YAML 1.1 reader sees text too.
+        assert_eq!(
+            crate::to_string(&Value::from("0b101")).unwrap(),
+            "'0b101'\n"
+        );
     }
 }
