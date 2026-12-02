@@ -1,200 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796239054113,
+  "lastUpdate": 1796244319200,
   "repoUrl": "https://github.com/pulseengine/rivet",
   "entries": {
     "Rivet Criterion Benchmarks": [
-      {
-        "commit": {
-          "author": {
-            "email": "ralf_beier@me.com",
-            "name": "Ralf Anton Beier",
-            "username": "avrabe"
-          },
-          "committer": {
-            "email": "noreply@github.com",
-            "name": "GitHub",
-            "username": "web-flow"
-          },
-          "distinct": false,
-          "id": "7164bd3d4032b1438f5e26e8ab7b758196c1b25a",
-          "message": "ci: fail-closed fork guard on every self-hosted job, enforced by a checker (#1287)\n\n* ci: benchmarks' change detector on light; fail-closed fork guard; say why the rest stay hosted\n\nOwner decision (2026-11-18, relayed by pulseengine.eu): move every job\nthat does not need a GitHub-hosted image onto the self-hosted light pool,\nbehind the fail-closed fork guard. In rivet the light-shaped jobs (fmt,\nYAML lint, deny, audit, cargo-vet, trust ledger, CI Gate, the ci.yml\nchange detector) were already on light; the one left was benchmarks.yml's\nchange detector, which runs the same script.\n\ngate-probe and fix-hotspot switch from `head.repo.fork && hosted ||\nlight` to the same-repository form. A pull request reaches light only\nwhen its head repository is this one; a missing head repository (a\ndeleted fork) now routes to hosted instead of to light.\n\nEvery remaining ubuntu-24.04 job now carries the smithy playbook's\nkeep-on-hosted reason above its runs-on: sudo/Nix/Bazel (Kani, Verus,\nRocq), a browser (Playwright, VS Code, mermaid-cli in rivet-delta),\ncompile-heavy builds beyond light's 4 G, the deliberate hosted\ntraceability floor, and release jobs that build, attest or publish on\nephemeral hosted runners. actionlint reports the same 5 non-label\nfindings before and after.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_015HMQUV3u86jN2hmCtXNTc9\n\n* ci: fail-closed fork guard on every self-hosted job, enforced by a checker\n\nOwner decision (2026-11-18, relayed by pulseengine.eu), opened as a\nsecurity fix: the 25 self-hosted runs-on sites in ci.yml named plain\nlabels, so a fork pull request a maintainer approved ran on the smithy\npool. Each now uses the same-repository guard; a fork PR, or one whose\nfork was deleted, runs on ubuntu-24.04 instead.\n\ntools/ci/check-selfhosted-fork-guard.rs is relay's checker (relay#689),\nwith rivet's pinned ubuntu-24.04 fallback (an unpinned ubuntu-latest\nfallback is rejected), an explicit exemption for runner-liveness.yml that\nholds only while that workflow runs on schedule and workflow_dispatch\nalone, and an optional workflows-dir argument. It runs in YAML Lint with\nplain rustc. Its tests include the negative control the owner asked for:\nthe real ci.yml with one guarded site planted back to a plain label list\nfails with exactly one violation. On origin/main's workflows the checker\nreports 27 violations (the 25 plain sites and the two fail-open forms);\non this branch it passes over 29 self-hosted lines in 10 workflows.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_015HMQUV3u86jN2hmCtXNTc9\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
-          "timestamp": "2026-11-18T21:36:37Z",
-          "tree_id": "44d362d04ee23057fea6fb6add93a53b748899bc",
-          "url": "https://github.com/pulseengine/rivet/commit/7164bd3d4032b1438f5e26e8ab7b758196c1b25a"
-        },
-        "date": 1795058127251,
-        "tool": "cargo",
-        "benches": [
-          {
-            "name": "store_insert/100",
-            "value": 68296,
-            "range": "± 1165",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_insert/1000",
-            "value": 734482,
-            "range": "± 48098",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_insert/10000",
-            "value": 13023123,
-            "range": "± 463768",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_lookup/100",
-            "value": 1515,
-            "range": "± 16",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_lookup/1000",
-            "value": 17852,
-            "range": "± 63",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_lookup/10000",
-            "value": 287356,
-            "range": "± 7053",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_by_type/100",
-            "value": 75,
-            "range": "± 0",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_by_type/1000",
-            "value": 75,
-            "range": "± 0",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_by_type/10000",
-            "value": 75,
-            "range": "± 2",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "schema_load_and_merge",
-            "value": 2022616,
-            "range": "± 127346",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "link_graph_build/100",
-            "value": 132540,
-            "range": "± 8427",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "link_graph_build/1000",
-            "value": 1501164,
-            "range": "± 18351",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "link_graph_build/10000",
-            "value": 23500771,
-            "range": "± 1404687",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "validate/100",
-            "value": 586038,
-            "range": "± 2441",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "validate/1000",
-            "value": 13261342,
-            "range": "± 165917",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "validate/10000",
-            "value": 890855546,
-            "range": "± 12106775",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "traceability_matrix/100",
-            "value": 3297,
-            "range": "± 142",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "traceability_matrix/1000",
-            "value": 35920,
-            "range": "± 1219",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "traceability_matrix/10000",
-            "value": 647042,
-            "range": "± 5859",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "diff/100",
-            "value": 46255,
-            "range": "± 458",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "diff/1000",
-            "value": 534974,
-            "range": "± 5459",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "diff/10000",
-            "value": 6775653,
-            "range": "± 388589",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "query/100",
-            "value": 789,
-            "range": "± 9",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "query/1000",
-            "value": 11154,
-            "range": "± 97",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "query/10000",
-            "value": 199405,
-            "range": "± 11750",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "document_parse/10",
-            "value": 21321,
-            "range": "± 1112",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "document_parse/100",
-            "value": 130206,
-            "range": "± 748",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "document_parse/1000",
-            "value": 1199217,
-            "range": "± 16436",
-            "unit": "ns/iter"
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -5759,6 +5567,198 @@ window.BENCHMARK_DATA = {
             "name": "document_parse/1000",
             "value": 1122346,
             "range": "± 31633",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "ralf_beier@me.com",
+            "name": "Ralf Anton Beier",
+            "username": "avrabe"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "be9f522f6d577b305ebc53862dd5813aea4ee206",
+          "message": "feat(release): verify-on lists where a requirement must pass under require: results (#1382)\n\n* feat(release): verify-on lists where a requirement must pass; require: results needs each\n\nStep 2 of #1241, with the design the maintainer chose: a declared field\nrather than a list derived from variant bindings (DD-085).\n\n`fields: { verify-on: [macos-arm64, rpi5] }` (or one name) lists\nenvironments, matched exactly against a results file's\n`run.environment`. `Evidence::require_environments` records each listed\nenvironment with no passing latest result in `not_exercised_on` and\nturns Passing into NotExercised; Failing and NoResults keep their state.\nA pass with no environment matches no name. `verify_on` keeps a\nnon-text entry as its YAML text, so a malformed list matches nothing\nand withholds rather than being dropped.\n\n`rivet release status` under `require: results` applies it per\nartifact. The not-ready listing says \"not exercised on rpi5\n(verify-on)\", appended to the failing / no-result reasons when those\napply, and the JSON row gains `not_exercised_on`, only in that mode and\nonly when non-empty. Artifacts without the field read as before.\n\nThe recorded-results topic documents the field and now says that the\nlatest result is kept per environment (REQ-417); release-status lists\nthe new reason. docs/reference is regenerated.\n\nConfirmed with the two new result_trace unit tests and the CLI test\nrelease_status_require_results_needs_a_pass_on_each_verify_on_environment\n(not cuttable naming rpi5, then cuttable once an rpi5 pass is\nrecorded). Negative control: without the require_environments call in\nrelease.rs the CLI test fails at its first assertion. cli_commands\n(276) and rivet-core --lib (1444) pass; clippy --all-targets, fmt,\nvalidate, docs check and the traceability ratchet are clean.\n\nImplements: REQ-429\nRefs: REQ-417, REQ-413, DD-085, #1241\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_015HMQUV3u86jN2hmCtXNTc9\n\n* fix(release): keep Evidence's public shape; require_environments returns what is missing\n\nSemver Checks failed on #1382: Evidence is exhaustively constructible\nthrough rivet-core's public API, so the added `not_exercised_on` field is\na major change (constructible_struct_adds_field). The field is gone.\n`Evidence::require_environments(&mut self, required)` now updates the\nstate as before and returns the environments with no pass; release.rs\nkeeps them beside the evidence. Text, JSON and readiness are unchanged.\n\nConfirmed with result_trace unit tests (17 passed), the cli_commands\nsuite (276 passed) and clippy --all-targets -D warnings.\n\nImplements: REQ-429\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_015HMQUV3u86jN2hmCtXNTc9\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-02T20:16:07Z",
+          "tree_id": "35d753fffb1249a2236c3ddf3964baf2b68bf380",
+          "url": "https://github.com/pulseengine/rivet/commit/be9f522f6d577b305ebc53862dd5813aea4ee206"
+        },
+        "date": 1796244317746,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "store_insert/100",
+            "value": 58524,
+            "range": "± 4103",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_insert/1000",
+            "value": 679735,
+            "range": "± 3806",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_insert/10000",
+            "value": 9605256,
+            "range": "± 565171",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_lookup/100",
+            "value": 1148,
+            "range": "± 86",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_lookup/1000",
+            "value": 13684,
+            "range": "± 509",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_lookup/10000",
+            "value": 307472,
+            "range": "± 28379",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_by_type/100",
+            "value": 56,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_by_type/1000",
+            "value": 56,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_by_type/10000",
+            "value": 55,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "schema_load_and_merge",
+            "value": 1907958,
+            "range": "± 93986",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "link_graph_build/100",
+            "value": 133669,
+            "range": "± 6490",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "link_graph_build/1000",
+            "value": 1530491,
+            "range": "± 72667",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "link_graph_build/10000",
+            "value": 21121990,
+            "range": "± 1420694",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "validate/100",
+            "value": 520773,
+            "range": "± 27510",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "validate/1000",
+            "value": 12388273,
+            "range": "± 598100",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "validate/10000",
+            "value": 747028417,
+            "range": "± 29770006",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traceability_matrix/100",
+            "value": 2711,
+            "range": "± 39",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traceability_matrix/1000",
+            "value": 29715,
+            "range": "± 903",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traceability_matrix/10000",
+            "value": 772001,
+            "range": "± 22726",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "diff/100",
+            "value": 38593,
+            "range": "± 2550",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "diff/1000",
+            "value": 429892,
+            "range": "± 5896",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "diff/10000",
+            "value": 5534280,
+            "range": "± 247322",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "query/100",
+            "value": 612,
+            "range": "± 30",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "query/1000",
+            "value": 8953,
+            "range": "± 587",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "query/10000",
+            "value": 258762,
+            "range": "± 11099",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "document_parse/10",
+            "value": 19539,
+            "range": "± 1061",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "document_parse/100",
+            "value": 116063,
+            "range": "± 6888",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "document_parse/1000",
+            "value": 1038264,
+            "range": "± 37925",
             "unit": "ns/iter"
           }
         ]
