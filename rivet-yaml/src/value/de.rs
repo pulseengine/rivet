@@ -57,6 +57,22 @@ impl<'de> Deserialize<'de> for Value {
                 Ok(Value::Number(u.into()))
             }
 
+            // RIVET: an integer outside i64/u64 is an error that says so,
+            // not serde's "invalid type: integer as u128" (#1259).
+            fn visit_i128<E>(self, i: i128) -> Result<Value, E>
+            where
+                E: de::Error,
+            {
+                Err(E::custom(crate::de::out_of_range(&i.to_string())))
+            }
+
+            fn visit_u128<E>(self, u: u128) -> Result<Value, E>
+            where
+                E: de::Error,
+            {
+                Err(E::custom(crate::de::out_of_range(&u.to_string())))
+            }
+
             fn visit_f64<E>(self, f: f64) -> Result<Value, E>
             where
                 E: de::Error,

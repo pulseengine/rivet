@@ -592,6 +592,12 @@ fn visit_scalar<'de, V: Visitor<'de>>(visitor: V, v: &str) -> Result<V::Value> {
         Ok(result) => return result,
         Err(visitor) => visitor,
     };
+    // An integer too large for u128 or i128 fell through to the float parse
+    // and read as `1e39`, or as text when hex (#1259). It is an integer by
+    // the core schema; an untyped value holds i64 or u64, so say so.
+    if int_syntax(v) {
+        return Err(de::Error::custom(out_of_range(v)));
+    }
     if !digits_but_not_number(v) {
         if let Some(float) = parse_f64(v) {
             return visitor.visit_f64(float);
@@ -610,7 +616,31 @@ pub(crate) fn visit_hint(v: &str) -> bool {
         || parse_unsigned_int(v, u128::from_str_radix).is_some()
         || parse_negative_int(v, i128::from_str_radix).is_some()
         || digits_but_not_number(v)
+        || int_syntax(v)
         || parse_f64(v).is_some()
+}
+
+/// Whether `v` is a core-schema integer (YAML 1.2.2 10.3.2), whatever its
+/// size: `[-+]?[0-9]+` without a leading zero, `0x[0-9a-fA-F]+` or
+/// `0o[0-7]+`. The emitter quotes such a string, and reading one too large
+/// for any integer type is an error instead of a float.
+pub(crate) fn int_syntax(v: &str) -> bool {
+    let digits = |s: &str, radix: u32| !s.is_empty() && s.chars().all(|c| c.is_digit(radix));
+    if let Some(hex) = v.strip_prefix("0x") {
+        return digits(hex, 16);
+    }
+    if let Some(oct) = v.strip_prefix("0o") {
+        return digits(oct, 8);
+    }
+    digits(v.strip_prefix(['-', '+']).unwrap_or(v), 10) && !digits_but_not_number(v)
+}
+
+/// The error for an integer outside what an untyped YAML value holds.
+pub(crate) fn out_of_range(v: &str) -> String {
+    format!(
+        "integer `{v}` is out of range: a YAML value holds -2^63 to 2^64-1; \
+         quote it to read it as text"
+    )
 }
 
 /// A visitor that accepts nothing, used to phrase an invalid-type error the
@@ -1376,5 +1406,80 @@ mod tests {
         // block keys and single-pair flow entries only).
         assert_eq!(v("{\"multi\n  key\": 2}\n")["multi key"], Value::from(2u64));
         assert_eq!(v("\"one line\": 2\n")["one line"], Value::from(2u64));
+    }
+
+    /// A single-pair flow sequence entry is a one-entry mapping, and an
+    /// integer outside i64/u64 is an error that says so (#1259).
+    // rivet: verifies REQ-346
+    #[test]
+    fn flow_pairs_read_and_big_integers_are_out_of_range() {
+        let v = |src: &str| from_str::<Value>(src).unwrap();
+        let err = |src: &str| from_str::<Value>(src).unwrap_err().to_string();
+        let pair = |k: &str, val: Value| {
+            let mut m = crate::Mapping::new();
+            m.insert(Value::from(k), val);
+            Value::Mapping(m)
+        };
+        assert_eq!(v("- [ a: 1 ]\n")[0][0], pair("a", Value::from(1u64)));
+        let s = v("[a: 1, b, c: [x]]\n");
+        assert_eq!(s[0], pair("a", Value::from(1u64)));
+        assert_eq!(s[1], Value::from("b"));
+        assert_eq!(s[2], pair("c", v("[x]\n")));
+        assert_eq!(v("[\"a\":1]\n")[0], pair("a", Value::from(1u64)));
+        assert_eq!(v("[a: ]\n")[0], pair("a", Value::Null));
+        assert_eq!(v("[a: x\n  y]\n")[0], pair("a", Value::from("x y")));
+        // Spaces before the `:`, and a flow mapping as the value.
+        assert_eq!(v("[a : 1]\n")[0], pair("a", Value::from(1u64)));
+        assert_eq!(v("[a: {b: 1, c: 2}]\n")[0], pair("a", v("{b: 1, c: 2}\n")));
+        // A quoted value ends at its closing quote, so the text after it is
+        // never dropped; only a plain value folds onto the next line.
+        let s = v("[a: \"q\"\n  b]\n");
+        assert_eq!(
+            (s[0].clone(), s[1].clone()),
+            (pair("a", Value::from("q")), Value::from("b"))
+        );
+        assert_eq!(v("[a: 'q' b]\n")[1], Value::from("b"));
+        // The value may start on a later line, after a comment (§6.7);
+        // libyaml reads these the same way.
+        assert_eq!(v("[a:\n  c]\n")[0], pair("a", Value::from("c")));
+        assert_eq!(v("[a: # note\n  c]\n")[0], pair("a", Value::from("c")));
+        assert_eq!(v("[a:\n  , b]\n")[0], pair("a", Value::Null));
+        // An alias value does not fold the next line into itself.
+        assert_eq!(v("[&x a, b: *x\n  c]\n")[2], Value::from("c"));
+        assert_eq!(v("[a:1]\n")[0], Value::from("a:1"));
+        assert_eq!(v("[http://x.y]\n")[0], Value::from("http://x.y"));
+        // The key is implicit, so it is on one line (§7.4.2).
+        for src in ["[a\n b: 1]\n", "[a, b\n c: 1]\n"] {
+            let e = err(src);
+            assert!(e.contains("must be on a single line"), "{src:?}: {e}");
+        }
+
+        let range = "is out of range: a YAML value holds -2^63 to 2^64-1";
+        for (src, at) in [
+            ("big: 18446744073709551616\n", "line 1 column 6"),
+            ("big: -9223372036854775809\n", "line 1 column 6"),
+            (
+                "big: 1000000000000000000000000000000000000000\n",
+                "line 1 column 6",
+            ),
+            (
+                "big: 0x1FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\n",
+                "line 1 column 6",
+            ),
+        ] {
+            let e = err(src);
+            assert!(e.contains(range) && e.ends_with(at), "{src:?}: {e}");
+        }
+        assert_eq!(v("18446744073709551615\n"), Value::from(u64::MAX));
+        assert_eq!(v("-9223372036854775808\n"), Value::from(i64::MIN));
+        assert_eq!(v("1.0e39\n"), Value::from(1.0e39));
+        // A typed 128-bit target still reads what fits it.
+        assert_eq!(
+            from_str::<u128>("18446744073709551616\n").unwrap(),
+            1u128 << 64
+        );
+        // Such a string is written quoted, so it reads back as text.
+        let big = Value::from("0x1FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF");
+        assert_eq!(v(&crate::to_string(&big).unwrap()), big);
     }
 }

@@ -1556,20 +1556,28 @@ impl<'src> Parser<'src> {
         self.builder.start_node(SyntaxKind::FlowSequence.into());
         self.bump(); // consume `[`
 
+        // Whether the current item (since `[` or the last `,`) already has a
+        // node: a plain scalar folds across lines, so `[a\n b: 1]` would make
+        // the multi-line `a b` an implicit key, which YAML forbids.
+        let mut item_started = false;
         loop {
             self.eat_flow_trivia();
             if self.at_eof() || self.at(SyntaxKind::RBracket) {
                 break;
             }
+            let checkpoint = self.builder.checkpoint();
+            let (key_offset, earlier) = (self.byte_offset, item_started);
             // Consume a value
-            match self.current_kind() {
+            let node = match self.current_kind() {
                 Some(
                     SyntaxKind::PlainScalar
                     | SyntaxKind::SingleQuotedScalar
                     | SyntaxKind::DoubleQuotedScalar
                     | SyntaxKind::Alias,
                 ) => {
+                    let multi_line = self.tokens[self.pos].text.contains(['\n', '\r']);
                     self.bump();
+                    Some(multi_line)
                 }
                 // `[&a x, *a]`: the anchor names the item that follows it.
                 Some(SyntaxKind::Anchor) => {
@@ -1578,9 +1586,11 @@ impl<'src> Parser<'src> {
                 }
                 Some(SyntaxKind::LBracket) => {
                     self.parse_flow_sequence(); // nested
+                    Some(false)
                 }
                 Some(SyntaxKind::LBrace) => {
                     self.parse_flow_mapping(); // `[a, {b: c}, d]`
+                    Some(false)
                 }
                 _ => {
                     // Error: unexpected token in flow sequence
@@ -1591,11 +1601,19 @@ impl<'src> Parser<'src> {
                     });
                     self.bump();
                     self.builder.finish_node();
+                    None
+                }
+            };
+            if let Some(multi_line) = node {
+                item_started = true;
+                if self.colon_follows() {
+                    self.parse_flow_pair(checkpoint, key_offset, earlier || multi_line);
                 }
             }
             self.eat_flow_trivia();
             if self.at(SyntaxKind::Comma) {
                 self.bump();
+                item_started = false;
             }
         }
 
@@ -1608,6 +1626,83 @@ impl<'src> Parser<'src> {
             });
         }
         self.builder.finish_node();
+    }
+
+    /// A `:` after the current node on the same line, spaces between allowed.
+    fn colon_follows(&self) -> bool {
+        let mut la = self.pos;
+        while self
+            .tokens
+            .get(la)
+            .is_some_and(|t| t.kind == SyntaxKind::Whitespace)
+        {
+            la += 1;
+        }
+        self.tokens.get(la).map(|t| t.kind) == Some(SyntaxKind::Colon)
+    }
+
+    /// A single-pair entry of a flow sequence, `[a: 1]`, which YAML reads as
+    /// a one-entry mapping (§7.4.1, ns-flow-pair). The key, already consumed
+    /// from `checkpoint`, is wrapped in the same `Mapping` / `MappingEntry` /
+    /// `Key` nodes a flow mapping builds, so readers need nothing new. The
+    /// key is implicit and must be on one line (§7.4.2). `[a: 1]` used to be
+    /// refused with "unexpected token in flow sequence" (#1259).
+    fn parse_flow_pair(&mut self, checkpoint: rowan::Checkpoint, key_offset: usize, multi: bool) {
+        if multi {
+            self.errors.push(ParseError {
+                offset: key_offset,
+                message: "an implicit mapping key must be on a single line (YAML 1.2 §7.4.2)"
+                    .into(),
+            });
+        }
+        self.builder
+            .start_node_at(checkpoint, SyntaxKind::Mapping.into());
+        self.builder
+            .start_node_at(checkpoint, SyntaxKind::MappingEntry.into());
+        self.builder
+            .start_node_at(checkpoint, SyntaxKind::Key.into());
+        self.builder.finish_node(); // Key
+        self.eat_spaces();
+        self.bump(); // `:`
+        // In a flow collection the value may start on a later line, after
+        // comments (s-separate, §6.7): `[a:\n  c]` is `[{a: c}]`.
+        while self.at(SyntaxKind::Whitespace)
+            || self.at(SyntaxKind::Newline)
+            || self.at(SyntaxKind::Comment)
+        {
+            self.bump();
+        }
+        self.builder.start_node(SyntaxKind::Value.into());
+        self.eat_anchor();
+        match self.current_kind() {
+            Some(SyntaxKind::LBrace) => self.parse_flow_mapping(),
+            Some(SyntaxKind::LBracket) => self.parse_flow_sequence(),
+            // A quoted value ends at its closing quote: text after it is the
+            // sequence's to judge, never silently part of this value.
+            Some(SyntaxKind::SingleQuotedScalar | SyntaxKind::DoubleQuotedScalar) => self.bump(),
+            _ => {
+                let plain = self.at(SyntaxKind::PlainScalar);
+                loop {
+                    while !self.at_eof()
+                        && !self.at(SyntaxKind::Comma)
+                        && !self.at(SyntaxKind::RBracket)
+                        && !self.at(SyntaxKind::Newline)
+                        && !self.at(SyntaxKind::Comment)
+                    {
+                        self.bump();
+                    }
+                    if !(plain && self.at(SyntaxKind::Newline) && self.flow_plain_continues()) {
+                        break;
+                    }
+                    while self.at(SyntaxKind::Newline) || self.at(SyntaxKind::Whitespace) {
+                        self.bump();
+                    }
+                }
+            }
+        }
+        self.builder.finish_node(); // Value
+        self.builder.finish_node(); // MappingEntry
+        self.builder.finish_node(); // Mapping
     }
 
     /// Parse a flow mapping `{a: 1, b: 2}`.

@@ -38,6 +38,7 @@ YAML 1.2:
 | Tags (`!t`, `!!str`) | refused with a line and column |
 | Complex keys (`? [a]`) | refused |
 | Multi-document streams (`---` after content) | refused, not silently truncated |
+| Integers | read as i64 or u64 into an untyped `Value`; one outside -2^63 to 2^64-1 is an error naming the limit (a typed `i128`/`u128` field reads up to its own range). Quote it to keep it as text |
 | Merge keys (`<<: *base`) | not expanded: `<<` is read as an ordinary key. `Value::apply_merge` does the YAML 1.1 merge when a caller wants it |
 
 Refusal is deliberate: an input the parser cannot represent faithfully is an
@@ -65,8 +66,8 @@ The parser is checked against the official
 out and `tests/yaml_test_suite.rs` runs it. Of its 402 cases (a case with no expected JSON is in none of the counts
 below):
 
-* 162 read exactly as the suite says;
-* 94 valid cases are refused (the table above);
+* 167 read exactly as the suite says;
+* 89 valid cases are refused (the table above);
 * 0 read silently wrong, which is the gate: a case the parser accepts must
   read as the suite says;
 * of the cases that are invalid YAML, 71 are rejected and 23 are still
