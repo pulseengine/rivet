@@ -1011,6 +1011,47 @@ mod tests {
         assert_eq!(m["flag"], "true");
     }
 
+    /// #1354: a `String` target takes any scalar's text, null included, as
+    /// serde_yaml 0.9.34 does (measured: `name: ~` gives `"~"` there too).
+    /// Only `Option<String>` tells null apart.
+    // rivet: verifies REQ-346
+    #[test]
+    fn string_target_takes_null_text_and_option_sees_null() {
+        #[derive(serde::Deserialize)]
+        struct P {
+            name: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct O {
+            name: Option<String>,
+        }
+        for (src, text) in [
+            ("name: ~\n", "~"),
+            ("name: null\n", "null"),
+            ("name:\n", ""),
+            ("name: 1\n", "1"),
+            ("name: true\n", "true"),
+        ] {
+            assert_eq!(from_str::<P>(src).unwrap().name, text, "{src:?}");
+        }
+        for src in ["name: ~\n", "name: null\n", "name:\n"] {
+            assert_eq!(from_str::<O>(src).unwrap().name, None, "{src:?}");
+        }
+        assert_eq!(
+            from_str::<O>("name: '~'\n").unwrap().name.as_deref(),
+            Some("~"),
+            "a quoted tilde is a string, not null"
+        );
+        #[derive(Debug, serde::Deserialize)]
+        struct B {
+            #[allow(dead_code)]
+            flag: bool,
+        }
+        let e = from_str::<B>("x: 1\nflag: yes\n").unwrap_err();
+        let loc = e.location().expect("a typed refusal carries a location");
+        assert_eq!((loc.line, loc.column), (2, 7), "{e}");
+    }
+
     #[test]
     fn options_units_and_empty_collections() {
         let m: BTreeMap<String, Option<u32>> = from_str("a: 3\nb:\nc: null\n").unwrap();
