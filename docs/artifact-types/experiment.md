@@ -76,20 +76,24 @@ From then on `rivet validate` reports `experiment-frozen` errors when:
 - a freeze that any tag records is no longer in place: at every tag, rivet
   lists the whole tree once and parses the files the loader would load from
   the project's generic-yaml sources there (today's, and those of every
-  `rivet.yaml` at the project's current path or with the project's name,
-  so moving the sources or the whole project does not hide a freeze). Each
-  card there whose `frozen` block names that tag must still exist, still be
-  an `experiment-card`, and still carry exactly that `frozen` block. So a
-  removed `frozen` block, a second freeze under a new tag, a changed type,
-  a changed id and a removed card all fail. YAML that is not an artifact
-  file (`bindings.yaml`, `feature-model.yaml`) is skipped, as the loader
-  skips it; a malformed artifact file at a tag, or a repository git cannot
-  read, is an error, since a freeze could not be checked, and `freeze`
-  refuses until it is resolved. Git runs without replace objects, so
-  `git replace` does not change what a tag shows. This scan runs only when
-  the project loads the `experiment` schema and validates the whole
-  project (not `--baseline` or a variant view); each tagged commit costs
-  one tree listing, and each distinct file version is parsed once;
+  `rivet.yaml` at the project's current path or with the project's name, so
+  moving the sources or the whole project does not hide a freeze; symbolic
+  links under the sources are followed to their targets, and `..` in a
+  source path is resolved). Each card there whose `frozen` block names that
+  tag must still exist, still be an `experiment-card`, and still carry
+  exactly that `frozen` block. So a removed `frozen` block, a second freeze
+  under a new tag, a changed type, a changed id and a removed card all fail.
+  YAML that is not an artifact file (`bindings.yaml`, `feature-model.yaml`)
+  or misses the `artifacts:` key (`requirements:`) is skipped, as the loader
+  skips it, and so is a file with neither the text `frozen` nor a backslash,
+  which cannot hold a `frozen` key; a malformed artifact file at a tag, or a
+  repository git cannot read, is an error, since a freeze could not be
+  checked, and `freeze` refuses until it is resolved. Git runs without
+  replace objects, so `git replace` does not change what a tag shows. This
+  scan runs only when the project loads the `experiment` schema and
+  validates the whole project (not `--baseline` or a variant view); each
+  tagged commit costs one tree listing, and each distinct file version is
+  parsed once;
 - the judge script at the tag or in the working tree does not match
   `judge-sha256`;
 - a `held-out` file does not match its `sha256`.

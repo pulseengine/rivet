@@ -181,7 +181,7 @@ checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
 
 [[package]]
 name = "etch"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "petgraph",
 ]
@@ -532,7 +532,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "rivet-core"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "anyhow",
  "etch",
@@ -564,7 +564,7 @@ dependencies = [
 
 [[package]]
 name = "rivet-yaml"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "indexmap",
  "itoa",

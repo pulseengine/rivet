@@ -22,8 +22,9 @@
 )]
 
 use std::collections::BTreeMap;
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::cited_source::sha256_hex;
 use crate::error::Error;
@@ -227,6 +228,63 @@ impl ExperimentScope {
     }
 }
 
+/// One `git cat-file --batch` process serving every blob a scan reads,
+/// instead of one process per blob.
+struct BlobReader {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl BlobReader {
+    fn start(root: &Path) -> Result<Self, String> {
+        let mut child = Command::new("git")
+            .arg("--no-replace-objects")
+            .arg("-C")
+            .arg(root)
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("cannot run git: {e}"))?;
+        let stdin = child.stdin.take().ok_or("git cat-file has no stdin")?;
+        let stdout = child.stdout.take().ok_or("git cat-file has no stdout")?;
+        Ok(BlobReader {
+            child,
+            stdin,
+            stdout: std::io::BufReader::new(stdout),
+        })
+    }
+
+    /// The bytes of blob `oid`.
+    fn read(&mut self, oid: &str) -> Result<Vec<u8>, String> {
+        let io = |e: std::io::Error| format!("git cat-file: {e}");
+        writeln!(self.stdin, "{oid}").map_err(io)?;
+        self.stdin.flush().map_err(io)?;
+        let mut header = String::new();
+        self.stdout.read_line(&mut header).map_err(io)?;
+        let fields: Vec<&str> = header.trim_end().split(' ').collect();
+        let [_, "blob", size] = fields[..] else {
+            return Err(format!("git cat-file: `{}`", header.trim_end()));
+        };
+        let size: usize = size
+            .parse()
+            .map_err(|_| format!("git cat-file: `{}`", header.trim_end()))?;
+        let mut buf = vec![0; size + 1]; // the blob and its trailing newline
+        self.stdout.read_exact(&mut buf).map_err(io)?;
+        buf.truncate(size);
+        Ok(buf)
+    }
+}
+
+impl Drop for BlobReader {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// The repository's tags and the freezes they record, read once per run.
 struct TagScan<'r> {
     root: &'r Path,
@@ -240,6 +298,10 @@ struct TagScan<'r> {
     blobs: BTreeMap<String, Result<Vec<(String, Frozen)>, String>>,
     /// (project name, generic-yaml sources) of a `rivet.yaml` blob.
     configs: BTreeMap<String, (String, Vec<String>)>,
+    /// Target path of a symbolic-link blob.
+    links: BTreeMap<String, String>,
+    /// The blob reader, started on first use.
+    reader: Option<Result<BlobReader, String>>,
 }
 
 /// A freeze a tag records: the card `id` as committed at tag `tag` carries
@@ -250,8 +312,9 @@ struct Recorded {
     frozen: Frozen,
 }
 
-/// One blob of a tree listing: (blob id, path from the repository top).
-type Entry = (String, String);
+/// One blob of a tree listing: (blob id, path from the repository top,
+/// whether it is a symbolic link, whose blob is the link's target path).
+type Entry = (String, String, bool);
 
 impl<'r> TagScan<'r> {
     fn new(root: &'r Path, scope: &ExperimentScope) -> Self {
@@ -262,6 +325,8 @@ impl<'r> TagScan<'r> {
             tags: None,
             blobs: BTreeMap::new(),
             configs: BTreeMap::new(),
+            links: BTreeMap::new(),
+            reader: None,
         }
     }
 
@@ -280,13 +345,7 @@ impl<'r> TagScan<'r> {
                     // Outside a repository there are no tags, so nothing is
                     // recorded. Any other failure (git missing, a refused
                     // repository) is reported: the scan cannot vouch for it.
-                    Err(e)
-                        if e.contains(
-                            "not a git repository (or any of the parent directories)",
-                        ) =>
-                    {
-                        Ok(None)
-                    }
+                    Err(e) if outside_any_repository(&e) => Ok(None),
                     Err(e) => Err(e),
                 }
             })
@@ -347,42 +406,70 @@ impl<'r> TagScan<'r> {
         commit_of(root, &object).map_err(|_| not_a_tag())
     }
 
+    /// The bytes of blob `oid`, through the one batch reader.
+    fn blob(&mut self, oid: &str) -> Result<Vec<u8>, String> {
+        let root = self.root;
+        match self.reader.get_or_insert_with(|| BlobReader::start(root)) {
+            Ok(r) => r.read(oid),
+            Err(e) => Err(e.clone()),
+        }
+    }
+
+    /// The target path a symbolic-link blob holds.
+    fn link_target(&mut self, oid: &str) -> String {
+        if let Some(t) = self.links.get(oid) {
+            return t.clone();
+        }
+        let t = self
+            .blob(oid)
+            .map(|b| {
+                String::from_utf8_lossy(&b)
+                    .trim_end_matches('\n')
+                    .to_string()
+            })
+            .unwrap_or_default();
+        self.links.insert(oid.to_string(), t.clone());
+        t
+    }
+
     /// (project name, generic-yaml sources) of the `rivet.yaml` in blob
     /// `oid`, read as plain YAML so an older config shape still yields them.
     fn config(&mut self, oid: &str) -> (String, Vec<String>) {
-        let root = self.root;
-        self.configs
-            .entry(oid.to_string())
-            .or_insert_with(|| {
-                let v = git(root, &["cat-file", "blob", oid]).ok().and_then(|b| {
-                    rivet_yaml::from_str::<rivet_yaml::Value>(&String::from_utf8_lossy(&b)).ok()
-                });
-                let Some(v) = v else {
-                    return (String::new(), Vec::new());
-                };
-                let name = v
-                    .get("project")
-                    .and_then(|p| p.get("name"))
-                    .and_then(|n| n.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let sources = match v.get("sources") {
-                    Some(rivet_yaml::Value::Sequence(list)) => list
-                        .iter()
-                        .filter(|s| {
-                            matches!(
-                                s.get("format").and_then(|f| f.as_str()),
-                                Some("generic" | "generic-yaml")
-                            )
-                        })
-                        .filter_map(|s| s.get("path").and_then(|p| p.as_str()))
-                        .map(trim_source)
-                        .collect(),
-                    _ => Vec::new(),
-                };
-                (name, sources)
-            })
-            .clone()
+        if let Some(c) = self.configs.get(oid) {
+            return c.clone();
+        }
+        let bytes = self.blob(oid).ok();
+        let c = (|| {
+            let v = bytes.and_then(|b| {
+                rivet_yaml::from_str::<rivet_yaml::Value>(&String::from_utf8_lossy(&b)).ok()
+            });
+            let Some(v) = v else {
+                return (String::new(), Vec::new());
+            };
+            // Any scalar's text, as a String field reads it (`name: 2024`).
+            let name = v
+                .get("project")
+                .and_then(|p| p.get("name"))
+                .map(scalar_text)
+                .unwrap_or_default();
+            let sources = match v.get("sources") {
+                Some(rivet_yaml::Value::Sequence(list)) => list
+                    .iter()
+                    .filter(|s| {
+                        matches!(
+                            s.get("format").and_then(|f| f.as_str()),
+                            Some("generic" | "generic-yaml")
+                        )
+                    })
+                    .filter_map(|s| s.get("path").and_then(|p| p.as_str()))
+                    .map(trim_source)
+                    .collect(),
+                _ => Vec::new(),
+            };
+            (name, sources)
+        })();
+        self.configs.insert(oid.to_string(), c.clone());
+        c
     }
 
     /// Every freeze any tag records, whatever the card's type or state now,
@@ -438,7 +525,10 @@ impl<'r> TagScan<'r> {
                 }
             };
             let mut sources = today.clone();
-            for (oid, path) in &entries {
+            for (oid, path, link) in &entries {
+                if *link {
+                    continue;
+                }
                 let dir = match path.rsplit_once('/') {
                     Some((d, "rivet.yaml")) => d,
                     None if path == "rivet.yaml" => "",
@@ -456,16 +546,39 @@ impl<'r> TagScan<'r> {
                     }
                 }
             }
-            for (oid, path) in &entries {
-                if !loaded_from(&sources, path) {
+            // The loader follows symbolic links; the tree stores a link as
+            // its target path. A link under the sources adds its target, a
+            // file or a directory, until nothing new is reached.
+            for _ in 0..16 {
+                let mut grew = false;
+                for (oid, path, link) in &entries {
+                    if !*link || !under(&sources, path) {
+                        continue;
+                    }
+                    let target = self.link_target(oid);
+                    let dir = path.rsplit_once('/').map_or("", |(d, _)| d);
+                    let full = join_path(dir, &target);
+                    if !sources.contains(&full) {
+                        sources.push(full);
+                        grew = true;
+                    }
+                }
+                if !grew {
+                    break;
+                }
+            }
+            for (oid, path, link) in &entries {
+                if *link || !loaded_from(&sources, path) {
                     continue;
                 }
-                let root = self.root;
                 let first_sight = !self.blobs.contains_key(oid);
-                let parsed = self
-                    .blobs
-                    .entry(oid.clone())
-                    .or_insert_with(|| frozen_in_blob(root, oid));
+                if first_sight {
+                    let found = self.blob(oid).and_then(|b| frozen_in_bytes(&b));
+                    self.blobs.insert(oid.clone(), found);
+                }
+                let Some(parsed) = self.blobs.get(oid) else {
+                    continue;
+                };
                 match parsed {
                     Ok(found) => {
                         for (id, f) in found.iter() {
@@ -489,6 +602,12 @@ impl<'r> TagScan<'r> {
     }
 }
 
+/// Whether git's error says the directory is in no repository at all, as
+/// opposed to a repository git cannot read.
+fn outside_any_repository(git_error: &str) -> bool {
+    git_error.contains("not a git repository (or any of the parent directories)")
+}
+
 /// Every blob in the tree of `object`, with its path from the repository
 /// top, NUL-separated so no path is quoted.
 fn list_tree(top: &Path, object: &str) -> Result<Vec<Entry>, String> {
@@ -500,8 +619,8 @@ fn list_tree(top: &Path, object: &str) -> Result<Vec<Entry>, String> {
             let e = String::from_utf8_lossy(e);
             let (meta, path) = e.split_once('\t')?;
             let mut m = meta.split(' ');
-            let (_mode, kind, oid) = (m.next()?, m.next()?, m.next()?);
-            (kind == "blob").then(|| (oid.to_string(), path.to_string()))
+            let (mode, kind, oid) = (m.next()?, m.next()?, m.next()?);
+            (kind == "blob").then(|| (oid.to_string(), path.to_string(), mode == "120000"))
         })
         .collect())
 }
@@ -516,28 +635,76 @@ fn loaded_from(sources: &[String], path: &str) -> bool {
         .any(|s| path == s || (yaml && (s == "." || path.starts_with(&format!("{s}/")))))
 }
 
-/// `dir/path`, with `.` and the empty directory meaning the top.
+/// Whether `path` is one of `sources` or lies under one, whatever its
+/// extension.
+fn under(sources: &[String], path: &str) -> bool {
+    sources
+        .iter()
+        .any(|s| path == s || s == "." || path.starts_with(&format!("{s}/")))
+}
+
+/// `dir/path` from the repository top, with `.` and `..` resolved
+/// lexically (`proj/../shared` is `shared`); `.` is the top.
 fn join_path(dir: &str, path: &str) -> String {
-    match (dir, path) {
-        ("" | ".", p) => trim_source(p),
-        (d, "." | "") => d.to_string(),
-        (d, p) => format!("{d}/{}", trim_source(p)),
+    let mut parts: Vec<&str> = Vec::new();
+    for part in dir.split('/').chain(path.split('/')) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|p| *p != "..") {
+                    parts.pop();
+                } else {
+                    parts.push("..");
+                }
+            }
+            p => parts.push(p),
+        }
+    }
+    if parts.is_empty() {
+        ".".to_string()
+    } else {
+        parts.join("/")
     }
 }
 
-/// Every artifact with a `frozen` block in blob `oid`, or why it does not
-/// parse.
-fn frozen_in_blob(root: &Path, oid: &str) -> Result<Vec<(String, Frozen)>, String> {
-    let bytes = git(root, &["cat-file", "blob", oid])?;
-    let text = String::from_utf8_lossy(&bytes);
+/// A YAML scalar's text, as a `String` field reads it; empty for a
+/// mapping, a sequence or null.
+fn scalar_text(v: &rivet_yaml::Value) -> String {
+    match v {
+        rivet_yaml::Value::String(s) => s.clone(),
+        rivet_yaml::Value::Null
+        | rivet_yaml::Value::Mapping(_)
+        | rivet_yaml::Value::Sequence(_) => String::new(),
+        other => rivet_yaml::to_string(other)
+            .map(|t| t.trim_end().to_string())
+            .unwrap_or_default(),
+    }
+}
+
+/// Every artifact with a `frozen` block in a file's bytes, or why it does
+/// not parse.
+fn frozen_in_bytes(bytes: &[u8]) -> Result<Vec<(String, Frozen)>, String> {
+    let text = String::from_utf8_lossy(bytes);
+    // A `frozen` key is spelled `frozen` in the text, or escaped inside a
+    // double-quoted key, which needs a backslash; an alias needs its anchor,
+    // which holds the text too. A file with neither holds no freeze, so it
+    // is not parsed, and cannot fail.
+    if !text.contains(FROZEN_FIELD) && !text.contains('\\') {
+        return Ok(Vec::new());
+    }
     let arts = match crate::formats::generic::parse_generic_yaml(&text, None) {
         Ok(a) => a,
         // YAML that is not an artifact file (bindings.yaml,
         // feature-model.yaml, variants/*.yaml) is skipped by the loader too,
         // so it holds no card and no freeze.
+        // A near-miss key (`requirements:` for `artifacts:`) is not loaded
+        // either; the loader only warns about it.
         Err(_)
-            if crate::formats::generic::classify_skip(&text)
-                == crate::formats::generic::SkipKind::NotArtifactFile =>
+            if matches!(
+                crate::formats::generic::classify_skip(&text),
+                crate::formats::generic::SkipKind::NotArtifactFile
+                    | crate::formats::generic::SkipKind::NearMissKey(_)
+            ) =>
         {
             return Ok(Vec::new());
         }
@@ -1724,7 +1891,10 @@ mod tests {
 
         let r = Repo::new();
         r.commit("init");
-        r.write("broken.yaml", "artifacts: [\n");
+        // A malformed file that could hold a freeze (it has the text) is an
+        // error; one that could not is skipped.
+        r.write("broken.yaml", "artifacts: [\n  {frozen: \n");
+        r.write("harmless.yaml", "artifacts: [\n");
         r.commit("a broken file");
         r.git(&["tag", "old"]);
         r.git(&["tag", "older"]);
@@ -1814,10 +1984,10 @@ mod tests {
         let r = Repo::new();
         r.write(
             "bindings.yaml",
-            "bindings:\n  - feature: a\n    artifacts: [REQ-1]\n",
+            "bindings:\n  - feature: frozen\n    artifacts: [REQ-1]\n",
         );
         // Not a .yaml file and not a file source: the loader never reads it.
-        r.write("notes.txt", "artifacts: [\n");
+        r.write("notes.txt", "artifacts: [\n  frozen\n");
         r.commit("init");
         r.git(&["tag", "v0.1.0"]);
         assert!(
@@ -2053,11 +2223,27 @@ mod tests {
         // A sibling project with a malformed artifact file in its sources.
         std::fs::create_dir_all(r.root().join("sub/broken")).unwrap();
         std::fs::write(r.root().join("sub/rivet.yaml"), config("sibling", "broken")).unwrap();
-        std::fs::write(r.root().join("sub/broken/a.yaml"), "artifacts: [\n").unwrap();
+        std::fs::write(
+            r.root().join("sub/broken/a.yaml"),
+            "artifacts: [\n  frozen\n",
+        )
+        .unwrap();
         // A root YAML that is not rivet.yaml but names this project.
         r.write("decoy.yml", &config("cache-study", "elsewhere"));
         std::fs::create_dir_all(r.root().join("elsewhere")).unwrap();
-        std::fs::write(r.root().join("elsewhere/a.yaml"), "artifacts: [\n").unwrap();
+        std::fs::write(
+            r.root().join("elsewhere/a.yaml"),
+            "artifacts: [\n  frozen\n",
+        )
+        .unwrap();
+        // A link outside the sources, to a directory holding a malformed
+        // file: not followed, since the loader never reaches it.
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(r.root().join("outside")).unwrap();
+            std::fs::write(r.root().join("outside/a.yaml"), "artifacts: [\n  frozen\n").unwrap();
+            std::os::unix::fs::symlink("outside", r.root().join("away")).unwrap();
+        }
         r.commit("init");
         r.git(&["tag", "v1"]);
         let scope = ExperimentScope {
@@ -2084,6 +2270,219 @@ mod tests {
                 project_name: "cache-study".to_string(),
                 sources: vec!["artifacts".to_string()],
             }
+        );
+    }
+
+    /// Freeze EXP-1 from `card` (a project at `project`, scope `scope`), tag
+    /// `exp-1`, write the draft back and commit; return validate's
+    /// frozen-rule errors for the project.
+    fn unfreeze_at(r: &Repo, project: &Path, card: &Path, scope: &ExperimentScope) -> Vec<String> {
+        r.commit("init");
+        freeze_card_in_file(
+            "EXP-1",
+            "exp-1",
+            card,
+            &store_of(load_file(card)),
+            &experiment_schema(),
+            project,
+            scope,
+        )
+        .unwrap();
+        r.commit("freeze");
+        r.git(&["tag", "exp-1"]);
+        std::fs::write(card, CARD).unwrap();
+        r.commit("back to the draft");
+        let arts = load_file(card);
+        errors(
+            &validate_experiments(arts.iter(), project, Some(scope)),
+            RULE_FROZEN,
+        )
+    }
+
+    /// Eighth-review counterexamples (A, C): a card file, or a directory,
+    /// reached through a symbolic link under the sources. Git stores the
+    /// link as its target path; the scan follows it to the target.
+    // rivet: verifies REQ-430
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_card_file_or_subdirectory_is_followed_at_a_tag() {
+        for how in ["file", "dir", "chain"] {
+            let r = Repo::new();
+            r.write("cards.yaml", "artifacts: []\n");
+            std::fs::create_dir_all(r.root().join("artifacts")).unwrap();
+            std::fs::create_dir_all(r.root().join("store")).unwrap();
+            std::fs::write(r.root().join("store/cards.yaml"), CARD).unwrap();
+            let card = if how == "file" {
+                std::os::unix::fs::symlink(
+                    "../store/cards.yaml",
+                    r.root().join("artifacts/cards.yaml"),
+                )
+                .unwrap();
+                r.root().join("artifacts/cards.yaml")
+            } else if how == "dir" {
+                std::os::unix::fs::symlink("../store", r.root().join("artifacts/exp")).unwrap();
+                r.root().join("artifacts/exp/cards.yaml")
+            } else {
+                // A link to a directory that holds another link. `aa-hop`
+                // sorts before `artifacts`, so the inner link is listed
+                // before the outer one has added its directory: following
+                // it takes a second pass.
+                std::fs::create_dir_all(r.root().join("aa-hop")).unwrap();
+                std::os::unix::fs::symlink("../aa-hop", r.root().join("artifacts/exp")).unwrap();
+                std::os::unix::fs::symlink("../store", r.root().join("aa-hop/more")).unwrap();
+                r.root().join("artifacts/exp/more/cards.yaml")
+            };
+            assert_eq!(
+                unfreeze_at(&r, r.root(), &card, &ExperimentScope::of(&["artifacts"])),
+                vec![UNFROZEN],
+                "{how}"
+            );
+        }
+    }
+
+    /// Eighth-review counterexample (B): a source outside the project
+    /// (`../shared`) is resolved lexically to its path in the repository.
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_source_outside_the_project_directory_is_scanned() {
+        let r = Repo::new();
+        r.write("cards.yaml", "artifacts: []\n");
+        std::fs::create_dir_all(r.root().join("proj")).unwrap();
+        std::fs::create_dir_all(r.root().join("shared")).unwrap();
+        std::fs::write(r.root().join("proj/judge.sh"), "#!/bin/sh\necho keep\n").unwrap();
+        let card = r.root().join("shared/cards.yaml");
+        std::fs::write(&card, CARD).unwrap();
+        assert_eq!(
+            unfreeze_at(
+                &r,
+                &r.root().join("proj"),
+                &card,
+                &ExperimentScope::of(&["../shared"])
+            ),
+            vec![UNFROZEN]
+        );
+        assert_eq!(join_path("proj", "../shared"), "shared");
+        assert_eq!(join_path("", "./a/./b/"), "a/b");
+        assert_eq!(join_path("a", "../.."), "..");
+        assert_eq!(join_path("", "."), ".");
+    }
+
+    /// Eighth-review counterexample (E): a project name YAML reads as a
+    /// number is compared as its text, as a String field reads it.
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_numeric_project_name_is_matched_as_text() {
+        let r = Repo::new();
+        r.write("cards.yaml", "artifacts: []\n");
+        r.write(
+            "rivet.yaml",
+            "project:\n  name: 2024\nsources:\n  - path: artifacts\n    format: generic-yaml\n",
+        );
+        std::fs::create_dir_all(r.root().join("artifacts")).unwrap();
+        let card = r.root().join("artifacts/cards.yaml");
+        std::fs::write(&card, CARD).unwrap();
+        r.commit("init");
+        let scope = ExperimentScope {
+            project_name: "2024".to_string(),
+            sources: vec!["artifacts".to_string()],
+        };
+        freeze_card_in_file(
+            "EXP-1",
+            "exp-1",
+            &card,
+            &store_of(load_file(&card)),
+            &experiment_schema(),
+            r.root(),
+            &scope,
+        )
+        .unwrap();
+        r.commit("freeze");
+        r.git(&["tag", "exp-1"]);
+        std::fs::create_dir_all(r.root().join("proj")).unwrap();
+        r.git(&["mv", "rivet.yaml", "artifacts", "judge.sh", "proj/"]);
+        let moved = r.root().join("proj/artifacts/cards.yaml");
+        std::fs::write(&moved, CARD).unwrap();
+        r.commit("move and unfreeze");
+        let arts = load_file(&moved);
+        assert_eq!(
+            errors(
+                &validate_experiments(arts.iter(), &r.root().join("proj"), Some(&scope)),
+                RULE_FROZEN
+            ),
+            vec![UNFROZEN]
+        );
+        assert_eq!(scalar_text(&rivet_yaml::from_str("2024").unwrap()), "2024");
+        assert_eq!(scalar_text(&rivet_yaml::from_str("name").unwrap()), "name");
+        assert_eq!(scalar_text(&rivet_yaml::from_str("~").unwrap()), "");
+        assert_eq!(scalar_text(&rivet_yaml::from_str("[a]").unwrap()), "");
+    }
+
+    /// The text prefilter: a file with neither `frozen` nor a backslash
+    /// cannot hold a freeze and is not parsed; one with an escaped key is.
+    // rivet: verifies REQ-430
+    #[test]
+    fn only_files_that_could_hold_a_freeze_are_parsed() {
+        assert_eq!(frozen_in_bytes(b"artifacts: [\n"), Ok(Vec::new()));
+        assert!(frozen_in_bytes(b"artifacts: [\n frozen\n").is_err());
+        assert!(frozen_in_bytes(b"artifacts: [\n \"\\x41\"\n").is_err());
+    }
+
+    /// `under`: a path is a source, or lies below one; `.` is everything.
+    // rivet: verifies REQ-430
+    #[test]
+    fn under_matches_a_source_and_what_lies_below_it() {
+        let src = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(under(&src(&["a"]), "a"));
+        assert!(under(&src(&["a"]), "a/b/c"));
+        assert!(!under(&src(&["a"]), "ab"));
+        assert!(!under(&src(&["a"]), "b/a"));
+        assert!(under(&src(&["b", "a"]), "a/x"));
+        assert!(under(&src(&["."]), "anything/at/all"));
+        assert!(!under(&src(&[]), "a"));
+    }
+
+    /// The batch reader's process is reaped when the reader is dropped, so a
+    /// long-running server that validates often does not collect zombies.
+    // rivet: verifies REQ-430
+    #[cfg(unix)]
+    #[test]
+    fn dropping_the_blob_reader_reaps_its_git_process() {
+        let r = Repo::new();
+        r.commit("init");
+        let reader = BlobReader::start(r.root()).unwrap();
+        let pid = reader.child.id().to_string();
+        let alive = || {
+            Command::new("kill")
+                .args(["-0", &pid])
+                .status()
+                .unwrap()
+                .success()
+        };
+        assert!(alive());
+        drop(reader);
+        // A killed but unreaped child is still a zombie, which `kill -0`
+        // still finds.
+        assert!(!alive());
+    }
+
+    /// Eighth-review false error (F): a file whose top key misses
+    /// `artifacts:` (`requirements:`) is only warned about by the loader, so
+    /// at a tag it holds no freeze and is not an error.
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_near_miss_key_at_a_tag_is_not_an_error() {
+        let r = Repo::new();
+        // `frozen` in the text, so the file is parsed and classified.
+        r.write(
+            "reqs.yaml",
+            "requirements:\n  - id: REQ-1\n    title: frozen\n",
+        );
+        r.commit("init");
+        r.git(&["tag", "v0.1.0"]);
+        assert!(
+            errors(&r.validate(), RULE_FROZEN).is_empty(),
+            "{:?}",
+            r.validate()
         );
     }
 
@@ -2118,16 +2517,32 @@ mod tests {
             "{e:?}"
         );
 
-        // Outside any repository: no tags, nothing recorded, no error.
+        // Outside any repository: no tags, nothing recorded, no error. A
+        // temporary directory can sit inside a checkout (CI runners), so this
+        // is checked only where git itself says there is no repository.
         let plain = tempfile::tempdir().unwrap();
-        assert!(
-            validate_experiments(
-                Vec::<Artifact>::new().iter(),
-                plain.path(),
-                Some(&ExperimentScope::of(&["."]))
-            )
-            .is_empty()
-        );
+        let probe = Command::new("git")
+            .arg("-C")
+            .arg(plain.path())
+            .args(["rev-parse", "--show-toplevel"])
+            .output()
+            .unwrap();
+        if outside_any_repository(&String::from_utf8_lossy(&probe.stderr)) {
+            assert!(
+                validate_experiments(
+                    Vec::<Artifact>::new().iter(),
+                    plain.path(),
+                    Some(&ExperimentScope::of(&["."]))
+                )
+                .is_empty()
+            );
+        }
+        assert!(outside_any_repository(
+            "fatal: not a git repository (or any of the parent directories): .git"
+        ));
+        assert!(!outside_any_repository(
+            "fatal: not a git repository: /nonexistent/repo.git"
+        ));
     }
 
     /// `run-commit` must be a full sha: `HEAD` or a short sha resolves today
