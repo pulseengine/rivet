@@ -48,6 +48,7 @@
 )]
 
 pub(crate) mod coverage;
+pub(crate) mod experiment;
 pub(crate) mod export;
 pub(crate) mod externals;
 pub(crate) mod init;

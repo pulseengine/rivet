@@ -1048,6 +1048,15 @@ enum Command {
         action: BaselineAction,
     },
 
+    /// Pre-registered experiments (experiment-card, experiment-verdict).
+    ///
+    /// rivet stores and checks experiment cards; it does not run them. See
+    /// `rivet docs experiment`.
+    Experiment {
+        #[command(subcommand)]
+        action: ExperimentAction,
+    },
+
     /// Release planning: scope artifacts to a release and query readiness.
     ///
     /// Pairs with the `release:` field and `list --release`.
@@ -1905,6 +1914,29 @@ enum YamlAction {
 }
 
 #[derive(Debug, Subcommand)]
+enum ExperimentAction {
+    /// Freeze an experiment card before it runs.
+    ///
+    /// Refuses a card that is already frozen, misses its prediction, kill
+    /// rule, arms (at least two), seeds or judge, or names a tag that
+    /// already exists. Sets status approved and writes
+    /// `frozen: {tag, card-sha256, judge-sha256}` into the card. Then commit
+    /// the card and create the tag on that commit; `rivet validate` checks
+    /// both from then on. A frozen card is never edited or re-frozen: a
+    /// follow-up is a new card that `supersedes` it.
+    Freeze {
+        /// The experiment-card id.
+        id: String,
+        /// The git tag that will mark the freeze commit (created by you).
+        #[arg(long)]
+        tag: String,
+        /// Output format: "text" (default) or "json".
+        #[arg(short, long, default_value = "text")]
+        format: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum SupplierAction {
     /// List every `external-anchor` artifact (chain end at a supplier
     /// boundary) with its received-status and expected derivatives.
@@ -2730,6 +2762,9 @@ fn qualification_refusal(cmd: &Command) -> Option<&'static str> {
         Command::Embed { .. } => None,
         #[cfg(feature = "wasm")]
         Command::Import { .. } => Some(WRITES),
+        Command::Experiment { action } => match action {
+            ExperimentAction::Freeze { .. } => Some(WRITES),
+        },
         #[cfg(feature = "lsp")]
         Command::Lsp => {
             Some("the LSP server is an interactive editing surface, not a qualified operation")
@@ -3107,6 +3142,11 @@ fn run(cli: Cli) -> Result<bool> {
         Command::Externals { action } => match action {
             ExternalsAction::Discover { path, format } => {
                 cmd::externals::cmd_externals_discover(path, format)
+            }
+        },
+        Command::Experiment { action } => match action {
+            ExperimentAction::Freeze { id, tag, format } => {
+                cmd::experiment::cmd_experiment_freeze(&cli, id, tag, format)
             }
         },
         Command::Supplier { action } => match action {
@@ -4333,6 +4373,15 @@ fn run_validation(cli: &Cli, opts: &ValidateOptions<'_>) -> Result<ValidationRun
         check_remote_sources,
     );
     diagnostics.extend(cited_source_diags);
+
+    // REQ-430 / #1385: experiment cards and verdicts. A frozen card is
+    // checked against its git tag; a verdict needs a frozen card and runs
+    // from that tag. Projects that do not load the experiment schema have
+    // no such artifacts, so this adds nothing for them.
+    diagnostics.extend(rivet_core::experiment::validate_experiments(
+        store.iter(),
+        &cli.project,
+    ));
 
     // REQ-062 / F2a: surface malformed artifact files as Error diagnostics.
     // These would otherwise be invisible (swallowed to a stderr log line by

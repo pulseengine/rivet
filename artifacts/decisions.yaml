@@ -2011,3 +2011,21 @@ artifacts:
       created-by: ai-assisted
       model: claude-opus-5-5
       timestamp: 2026-12-02T03:00:00Z
+  - id: DD-086
+    type: design-decision
+    title: An experiment card is frozen by digest at a git tag, never edited after, and a follow-up is a new card that supersedes it
+    status: accepted
+    release: v0.44.0
+    description: "How rivet records a pre-registered experiment and decides whether a verdict counts (#1385). The owner answered the four design questions on 2026-12-03."
+    tags: [experiment, validate, schema]
+    fields:
+      alternatives: "One artifact type with the verdict as fields on the card (rejected: the card must not change after freezing, and a verdict arrives after); re-freezing the same card at a new tag after an inconclusive verdict (rejected by the owner: it lets the pre-registration move; a new card that supersedes the old keeps both visible); freezing as a documented manual step that validate only checks (rejected by the owner: the command computes the digests the user would otherwise copy by hand); having rivet run the judge (out of scope: rivet stores and checks)."
+      decision: "Two types in an opt-in `experiment` schema. `rivet experiment freeze` writes frozen {tag, card-sha256, judge-sha256}; card-sha256 covers the card's canonical JSON except `frozen` and `provenance` (status and links included). The user commits and tags the freeze commit. `rivet validate` compares the working-tree card and the card at the tag with card-sha256, the frozen block with the tag's, the judge at the tag and in the tree with judge-sha256, and refuses a tag whose parent already had the card frozen (the tag moved past the freeze commit). A verdict counts only when it judges a frozen card and its run-commit resolves to the tag's commit, with its judge output and evidence matching their sha256."
+      rationale: "Pre-registration only means something if the prediction and the rule cannot move after the data is seen; a digest at a tag makes any move visible to a check rather than to a reviewer. Reusing sha256 stamps follows the cited-source drift pattern. The parent check closes the one move the digest cannot see: re-pointing an unchanged card at a later tag whose code differs. The stated blind spot is that rivet cannot prove the verdict field came from the judge output."
+    links:
+      - type: satisfies
+        target: REQ-430
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-03T10:30:00Z
