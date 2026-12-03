@@ -12,7 +12,7 @@
 # What `rivet validate` checks (rule names in brackets):
 #   - a card has a non-empty prediction and kill rule, at least two arms and
 #     at least one seed                                  [experiment-card]
-#   - a frozen card's tag exists; the card at the tag and in the working
+#   - a frozen card's tag is a tag (refs/tags); the card at the tag and in the working
 #     tree both match the frozen digest, and the frozen block is unchanged;
 #     no tag records an earlier freeze the card no longer carries
 #                                                       [experiment-frozen]

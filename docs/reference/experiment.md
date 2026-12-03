@@ -68,12 +68,14 @@ script's bytes.
 
 From then on `rivet validate` reports `experiment-frozen` errors when:
 
-- the tag names no commit;
+- the tag is not a tag (`refs/tags/<tag>`; a branch of the same name does
+  not count);
 - the card in the working tree, or the card as committed at the tag, does
   not match `card-sha256` (the card was edited after freezing);
 - the `frozen` block differs from the one at the tag;
 - the card was already frozen in the tag commit's parent, so the tag is not
-  on the freeze commit (it was moved to later code, or the card re-frozen);
+  on the freeze commit (it was moved one commit later, or the card
+  re-frozen in the next commit);
 - any tag records an earlier freeze of the card (the card as committed at
   that tag carries a `frozen` block naming it) that the card no longer
   carries: its `frozen` block was removed, or it was frozen again under a
@@ -120,8 +122,10 @@ missing or does not match its sha256.
 - Who read a held-out file, and when, is not visible to rivet; only the
   file's integrity is checked.
 - An earlier freeze is found through the tags that exist in the local
-  clone, at the card's current file path. A deleted tag, or a card moved to
-  another file, hides it. Push signed tags, so that a deleted tag is visible
+  clone, at the card's current file path and id. A deleted tag, a tag
+  re-pointed with `git tag -f`, or a card moved to another file or given
+  another id hides it. Push signed tags, so that a deleted or moved tag is
+  visible
   on the remote.
 - The checks run in `rivet validate` on the command line. They need git and
   the tag in the local clone; a missing tag is an error, not a skip.
@@ -144,7 +148,7 @@ missing or does not match its sha256.
 # What `rivet validate` checks (rule names in brackets):
 #   - a card has a non-empty prediction and kill rule, at least two arms and
 #     at least one seed                                  [experiment-card]
-#   - a frozen card's tag exists; the card at the tag and in the working
+#   - a frozen card's tag is a tag (refs/tags); the card at the tag and in the working
 #     tree both match the frozen digest, and the frozen block is unchanged;
 #     no tag records an earlier freeze the card no longer carries
 #                                                       [experiment-frozen]

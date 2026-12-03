@@ -190,27 +190,90 @@ fn frozen_before(root: &Path, commit: &str, rel: &Path, id: &str) -> bool {
         .is_some_and(|a| a.fields.contains_key(FROZEN_FIELD))
 }
 
-/// Every freeze of card `id` that a tag records: each tag whose commit has
-/// the card in `rel` with a `frozen` block naming that same tag. This is what
-/// lets a removed `frozen` block, or a second freeze under a new tag, be
-/// seen. A tag that was deleted, or a card moved to another file, is not seen.
-fn freezes_at_tags(root: &Path, rel: &Path, id: &str) -> Vec<Frozen> {
-    let Ok(out) = git(root, &["for-each-ref", "--format=%(refname)", "refs/tags"]) else {
-        return Vec::new();
-    };
-    String::from_utf8_lossy(&out)
-        .lines()
-        .filter_map(|r| {
-            let tag = r.strip_prefix("refs/tags/")?;
-            let commit = commit_of(root, r).ok()?;
-            let bytes = file_at(root, &commit, rel).ok()?;
-            let arts =
-                crate::formats::generic::parse_generic_yaml(&String::from_utf8_lossy(&bytes), None)
-                    .ok()?;
-            let f = frozen_of(arts.iter().find(|a| a.id == id)?).ok()??;
-            (f.tag == tag).then_some(f)
+/// The commit a frozen card's tag names. Only `refs/tags/<tag>` counts: a
+/// branch of the same name is not a tag, so it cannot anchor a freeze.
+pub fn tag_commit(root: &Path, tag: &str) -> Result<String, String> {
+    if !valid_tag(tag) {
+        return Err(format!("`{tag}` is not an accepted tag name"));
+    }
+    commit_of(root, &format!("refs/tags/{tag}"))
+        .map_err(|_| format!("`{tag}` is not a tag in this repository"))
+}
+
+/// The repository's tags and the cards committed at them, read once per
+/// run: `git for-each-ref` lists every tag with its commit, and each card
+/// file is read at most once per tag commit.
+struct TagScan<'r> {
+    root: &'r Path,
+    tags: Option<Vec<(String, String)>>,
+    files: BTreeMap<(String, PathBuf), Option<Vec<Artifact>>>,
+}
+
+impl<'r> TagScan<'r> {
+    fn new(root: &'r Path) -> Self {
+        TagScan {
+            root,
+            tags: None,
+            files: BTreeMap::new(),
+        }
+    }
+
+    /// (tag name, commit) for every tag; an annotated tag is peeled to its
+    /// commit.
+    fn tags(&mut self) -> &[(String, String)] {
+        let root = self.root;
+        self.tags.get_or_insert_with(|| {
+            let fmt = "--format=%(refname) %(objectname) %(*objectname)";
+            let Ok(out) = git(root, &["for-each-ref", fmt, "refs/tags"]) else {
+                return Vec::new();
+            };
+            String::from_utf8_lossy(&out)
+                .lines()
+                .filter_map(|l| {
+                    let mut f = l.split(' ');
+                    let tag = f.next()?.strip_prefix("refs/tags/")?.to_string();
+                    let object = f.next()?;
+                    let peeled = f.next().filter(|p| !p.is_empty()).unwrap_or(object);
+                    Some((tag, peeled.to_string()))
+                })
+                .collect()
         })
-        .collect()
+    }
+
+    /// Every freeze of card `id` that a tag records: each tag whose commit
+    /// has the card in `rel` with a `frozen` block naming that same tag. This
+    /// is what lets a removed `frozen` block, or a second freeze under a new
+    /// tag, be seen. A deleted tag, or a card moved to another file or given
+    /// another id, is not seen.
+    fn freezes(&mut self, rel: &Path, id: &str) -> Vec<Frozen> {
+        let tags = self.tags().to_vec();
+        let mut out = Vec::new();
+        for (tag, commit) in tags {
+            let root = self.root;
+            let arts = self
+                .files
+                .entry((commit.clone(), rel.to_path_buf()))
+                .or_insert_with(|| {
+                    let bytes = file_at(root, &commit, rel).ok()?;
+                    crate::formats::generic::parse_generic_yaml(
+                        &String::from_utf8_lossy(&bytes),
+                        None,
+                    )
+                    .ok()
+                });
+            let Some(f) = arts
+                .as_ref()
+                .and_then(|a| a.iter().find(|a| a.id == id))
+                .and_then(|a| frozen_of(a).ok().flatten())
+            else {
+                continue;
+            };
+            if f.tag == tag {
+                out.push(f);
+            }
+        }
+        out
+    }
 }
 
 /// `path` relative to `root` (for `git show <rev>:./<rel>`).
@@ -249,8 +312,9 @@ pub fn validate_experiments<'a>(
         .map(|a| (a.id.as_str(), *a))
         .collect();
     let mut out = Vec::new();
-    // Tag -> commit, computed once per card.
-    let mut tag_commit: BTreeMap<&str, Result<String, String>> = BTreeMap::new();
+    // Card id -> its frozen tag's commit, computed once per card.
+    let mut tag_commits: BTreeMap<&str, Result<String, String>> = BTreeMap::new();
+    let mut scan = TagScan::new(project_root);
 
     for (id, card) in &cards {
         for p in card_problems(card) {
@@ -263,7 +327,7 @@ pub fn validate_experiments<'a>(
         }
         if let Some(src) = card.source_file.as_deref() {
             let current = frozen_of(card).ok().flatten();
-            for earlier in freezes_at_tags(project_root, &relative_to(project_root, src), id) {
+            for earlier in scan.freezes(&relative_to(project_root, src), id) {
                 if current.as_ref() != Some(&earlier) {
                     out.push(diag(
                         Severity::Error,
@@ -291,8 +355,8 @@ pub fn validate_experiments<'a>(
                 continue;
             }
         };
-        let commit = commit_of(project_root, &frozen.tag);
-        tag_commit.insert(id, commit.clone());
+        let commit = tag_commit(project_root, &frozen.tag);
+        tag_commits.insert(id, commit.clone());
         out.extend(check_frozen(card, &frozen, commit, project_root));
     }
 
@@ -314,7 +378,7 @@ pub fn validate_experiments<'a>(
     }
 
     for v in all.iter().filter(|a| a.artifact_type == VERDICT_TYPE) {
-        out.extend(check_verdict(v, &cards, &tag_commit, project_root));
+        out.extend(check_verdict(v, &cards, &tag_commits, project_root));
     }
     out
 }
@@ -437,7 +501,7 @@ fn check_frozen(
 fn check_verdict(
     v: &Artifact,
     cards: &BTreeMap<&str, &Artifact>,
-    tag_commit: &BTreeMap<&str, Result<String, String>>,
+    tag_commits: &BTreeMap<&str, Result<String, String>>,
     root: &Path,
 ) -> Vec<Diagnostic> {
     let id = v.id.as_str();
@@ -475,7 +539,7 @@ fn check_verdict(
         err("`run-commit` is missing".to_string());
         return out;
     };
-    let Some(Ok(tagged)) = tag_commit.get(card_id.as_str()) else {
+    let Some(Ok(tagged)) = tag_commits.get(card_id.as_str()) else {
         err(format!(
             "the tag `{}` of {card_id} names no commit",
             frozen.tag
@@ -589,8 +653,9 @@ pub fn freeze_card_in_file(
         )));
     }
     if let Some(src) = card.source_file.as_deref() {
-        if let Some(earlier) =
-            freezes_at_tags(project_root, &relative_to(project_root, src), id).first()
+        if let Some(earlier) = TagScan::new(project_root)
+            .freezes(&relative_to(project_root, src), id)
+            .first()
         {
             return Err(fail(format!(
                 "`{id}` was frozen at tag `{}`; a frozen card is never re-frozen: write a new card that supersedes it",
@@ -898,6 +963,86 @@ mod tests {
         );
     }
 
+    /// Re-review counterexample (V): a branch named like the tag is not a
+    /// tag. With the freeze anchored on `git branch exp-1`, validate reports
+    /// that the tag does not exist, so the unfreeze-and-refreeze route
+    /// through a branch is closed too.
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_branch_named_like_the_tag_does_not_anchor_a_freeze() {
+        let r = Repo::new();
+        r.commit("init");
+        let schema = crate::schema::Schema::merge(&[
+            crate::embedded::load_embedded_schema("common").unwrap(),
+            crate::embedded::load_embedded_schema("experiment").unwrap(),
+        ]);
+        freeze_card_in_file(
+            "EXP-1",
+            "exp-1",
+            &r.root().join("cards.yaml"),
+            &r.store(),
+            &schema,
+            r.root(),
+        )
+        .unwrap();
+        let c = r.commit("freeze");
+        r.git(&["branch", "exp-1"]);
+        r.verdict(&c);
+        assert_eq!(
+            errors(&r.validate(), RULE_FROZEN),
+            vec!["frozen tag `exp-1`: `exp-1` is not a tag in this repository".to_string()]
+        );
+        assert_eq!(
+            errors(&r.validate(), RULE_VERDICT),
+            vec!["the tag `exp-1` of EXP-1 names no commit".to_string()]
+        );
+        // The same commit tagged validates clean.
+        r.git(&["tag", "exp-1"]);
+        assert!(r.validate().is_empty(), "{:?}", r.validate());
+    }
+
+    /// An annotated tag anchors a freeze like a lightweight one, and the
+    /// verdict's run-commit is the commit it points at, not the tag object.
+    // rivet: verifies REQ-430
+    #[test]
+    fn an_annotated_tag_is_peeled_to_its_commit() {
+        let r = Repo::new();
+        r.commit("init");
+        let schema = crate::schema::Schema::merge(&[
+            crate::embedded::load_embedded_schema("common").unwrap(),
+            crate::embedded::load_embedded_schema("experiment").unwrap(),
+        ]);
+        freeze_card_in_file(
+            "EXP-1",
+            "exp-1",
+            &r.root().join("cards.yaml"),
+            &r.store(),
+            &schema,
+            r.root(),
+        )
+        .unwrap();
+        let c = r.commit("freeze");
+        r.git(&["tag", "-a", "exp-1", "-m", "experiment"]);
+        r.verdict(&c);
+        assert!(r.validate().is_empty(), "{:?}", r.validate());
+        // And the freeze recorded by the annotated tag is seen.
+        let s = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
+        let unfrozen: String = s
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("frozen:"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        r.write("cards.yaml", &unfrozen);
+        r.commit("unfreeze");
+        assert!(
+            errors(&r.validate(), RULE_FROZEN)
+                .iter()
+                .any(|m| m.contains("EXP-1 was frozen at tag `exp-1`")),
+            "{:?}",
+            r.validate()
+        );
+    }
+
     /// `run-commit` must be a full sha: `HEAD` or a short sha resolves today
     /// but names a different commit once history moves (#1385 review).
     // rivet: verifies REQ-430
@@ -1030,8 +1175,8 @@ mod tests {
         r.git(&["tag", "-d", "exp-1"]);
         let e = errors(&r.validate(), RULE_FROZEN);
         assert_eq!(e.len(), 1, "{e:?}");
-        assert!(
-            e[0].starts_with("frozen tag `exp-1`: `exp-1` names no commit"),
+        assert_eq!(
+            e[0], "frozen tag `exp-1`: `exp-1` is not a tag in this repository",
             "{e:?}"
         );
     }
