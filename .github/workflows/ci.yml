@@ -1065,9 +1065,11 @@ jobs:
     name: Miri (full, nightly)
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","lean-mem"]') || 'ubuntu-24.04' }}
-    # Step-level 90 min already caps the full sweep; job-level 120 covers
-    # setup so a wedged checkout/install can't inherit the 360-min default.
-    timeout-minutes: 120
+    # Step-level 115 min caps the full sweep; job-level 145 keeps the same
+    # 30 min for setup so a wedged checkout/install can't inherit the
+    # 360-min default. The sweep took 42 to 70 min on 30 Nov and 1 Dec and
+    # hit the old 90 min cap on 27 and 29 Nov with no UB found.
+    timeout-minutes: 145
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # SHA-pinned (REQ-267); dated toolchain in `with:` below
@@ -1099,7 +1101,7 @@ jobs:
             | test(=manifest::tests::non_manifest_artifacts_are_ignored)'
           cargo miri nextest run -p rivet-core -p rivet-yaml --lib --test-threads 24 \
             -E "not (test(bazel) | test(db) | test(externals) | test(export) | test(providers) | test(test_scanner) | test(yaml_edit) | test(markdown) | test(parse_actual_hazards) | test(stpa_hazard) | test(yaml_hir) | test(feature_model) | test(doc_check) | test(sexpr_eval) | test(query_embed) | test(parse_query) | test(execute_sexpr) | $SLOW_UNDER_MIRI)"
-        timeout-minutes: 90
+        timeout-minutes: 115
         env:
           MIRIFLAGS: "-Zmiri-disable-isolation -Zmiri-tree-borrows"
 
