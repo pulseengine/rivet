@@ -174,30 +174,42 @@ fn file_at(root: &Path, commit: &str, rel: &Path) -> Result<Vec<u8>, String> {
     git(root, &["show", &spec])
 }
 
-/// Whether the card already carried a `frozen` block in the first parent of
-/// `commit`: then the tag was moved past the freeze commit (or re-frozen).
+/// Whether the card already carried a `frozen` block in any parent of
+/// `commit` (every parent, so a merge cannot bring a freeze in from a side
+/// branch): then the tag was moved past the freeze commit (or re-frozen).
 fn frozen_before(root: &Path, commit: &str, rel: &Path, id: &str) -> bool {
-    let parent = format!("{commit}^");
-    let Ok(p) = commit_of(root, &parent) else {
+    let spec = format!("{commit}^@");
+    let Ok(out) = git(root, &["rev-parse", &spec]) else {
         return false; // root commit
     };
-    let Ok(bytes) = file_at(root, &p, rel) else {
-        return false; // file did not exist yet
-    };
-    crate::formats::generic::parse_generic_yaml(&String::from_utf8_lossy(&bytes), None)
-        .ok()
-        .and_then(|arts| arts.into_iter().find(|a| a.id == id))
-        .is_some_and(|a| a.fields.contains_key(FROZEN_FIELD))
+    String::from_utf8_lossy(&out).lines().any(|p| {
+        file_at(root, p.trim(), rel)
+            .ok()
+            .and_then(|bytes| {
+                crate::formats::generic::parse_generic_yaml(&String::from_utf8_lossy(&bytes), None)
+                    .ok()
+            })
+            .and_then(|arts| arts.into_iter().find(|a| a.id == id))
+            .is_some_and(|a| a.fields.contains_key(FROZEN_FIELD))
+    })
 }
 
-/// The commit a frozen card's tag names. Only `refs/tags/<tag>` counts: a
-/// branch of the same name is not a tag, so it cannot anchor a freeze.
+/// The commit a frozen card's tag names. Only the exact ref
+/// `refs/tags/<tag>` counts, with no fallback through git's name lookup: a
+/// branch of that name, or a branch or tag spelled `refs/tags/<tag>`, is not
+/// the tag, so it cannot anchor a freeze.
 pub fn tag_commit(root: &Path, tag: &str) -> Result<String, String> {
+    let not_a_tag = || format!("`{tag}` is not a tag in this repository");
     if !valid_tag(tag) {
         return Err(format!("`{tag}` is not an accepted tag name"));
     }
-    commit_of(root, &format!("refs/tags/{tag}"))
-        .map_err(|_| format!("`{tag}` is not a tag in this repository"))
+    let full = format!("refs/tags/{tag}");
+    let out = git(root, &["show-ref", "--verify", "--hash", &full]).map_err(|_| not_a_tag())?;
+    let object = String::from_utf8_lossy(&out).trim().to_string();
+    if object.is_empty() {
+        return Err(not_a_tag());
+    }
+    commit_of(root, &object).map_err(|_| not_a_tag())
 }
 
 /// The repository's tags and the cards committed at them, read once per
@@ -553,6 +565,9 @@ fn check_verdict(
         return out;
     }
     match commit_of(root, run) {
+        Ok(c) if c != run => err(format!(
+            "run-commit `{run}` is not a commit (it peels to {c}); name the commit itself"
+        )),
         Ok(c) if &c == tagged => {}
         Ok(c) => err(format!(
             "run-commit {c} is not the commit of {card_id}'s frozen tag `{}` ({tagged}); only runs from the tag count",
@@ -613,11 +628,12 @@ pub struct FreezeOutcome {
     pub frozen: Frozen,
 }
 
-/// A git tag name we accept: no leading `-`, no whitespace or ref-special
-/// characters.
+/// A git tag name we accept: no leading `-` or `refs/`, no whitespace or
+/// ref-special characters.
 fn valid_tag(tag: &str) -> bool {
     !tag.is_empty()
         && !tag.starts_with('-')
+        && !tag.starts_with("refs/")
         && !tag.contains("..")
         && tag
             .chars()
@@ -1001,6 +1017,76 @@ mod tests {
         assert!(r.validate().is_empty(), "{:?}", r.validate());
     }
 
+    /// Third-review counterexamples (V2, T): a branch or a tag spelled
+    /// `refs/tags/exp-1` is not the tag `exp-1`. Only the exact ref
+    /// `refs/tags/exp-1` anchors the freeze.
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_ref_spelled_like_the_tag_does_not_anchor_a_freeze() {
+        for kind in ["branch", "tag"] {
+            let r = Repo::new();
+            r.commit("init");
+            let schema = crate::schema::Schema::merge(&[
+                crate::embedded::load_embedded_schema("common").unwrap(),
+                crate::embedded::load_embedded_schema("experiment").unwrap(),
+            ]);
+            freeze_card_in_file(
+                "EXP-1",
+                "exp-1",
+                &r.root().join("cards.yaml"),
+                &r.store(),
+                &schema,
+                r.root(),
+            )
+            .unwrap();
+            r.commit("freeze");
+            r.git(&[kind, "refs/tags/exp-1"]);
+            assert_eq!(
+                errors(&r.validate(), RULE_FROZEN),
+                vec!["frozen tag `exp-1`: `exp-1` is not a tag in this repository".to_string()],
+                "{kind}"
+            );
+        }
+        assert!(!valid_tag("refs/tags/exp-1"));
+    }
+
+    /// Third-review counterexample (M): freeze on a side branch, change
+    /// the main line, merge, and tag the merge. The card was frozen in the
+    /// merge's second parent, so the tag is not on the freeze commit.
+    // rivet: verifies REQ-430
+    #[test]
+    fn tagging_a_merge_of_the_freeze_commit_fails_validate() {
+        let r = Repo::new();
+        r.commit("init");
+        let main = r.git(&["rev-parse", "--abbrev-ref", "HEAD"]);
+        r.git(&["checkout", "-q", "-b", "side"]);
+        let schema = crate::schema::Schema::merge(&[
+            crate::embedded::load_embedded_schema("common").unwrap(),
+            crate::embedded::load_embedded_schema("experiment").unwrap(),
+        ]);
+        freeze_card_in_file(
+            "EXP-1",
+            "exp-1",
+            &r.root().join("cards.yaml"),
+            &r.store(),
+            &schema,
+            r.root(),
+        )
+        .unwrap();
+        r.commit("freeze on side");
+        r.git(&["checkout", "-q", &main]);
+        r.write("base.toml", "cache = false\n");
+        r.commit("change an arm config");
+        r.git(&["merge", "-q", "--no-edit", "side"]);
+        r.git(&["tag", "exp-1"]);
+        let e = errors(&r.validate(), RULE_FROZEN);
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert!(
+            e[0].contains("tag `exp-1` is not on the commit that froze the card"),
+            "{e:?}"
+        );
+    }
+
     /// An annotated tag anchors a freeze like a lightweight one, and the
     /// verdict's run-commit is the commit it points at, not the tag object.
     // rivet: verifies REQ-430
@@ -1025,6 +1111,17 @@ mod tests {
         r.git(&["tag", "-a", "exp-1", "-m", "experiment"]);
         r.verdict(&c);
         assert!(r.validate().is_empty(), "{:?}", r.validate());
+        // The tag object's own sha peels to the commit but is not one.
+        let object = r.git(&["rev-parse", "refs/tags/exp-1"]);
+        assert_ne!(object, c);
+        r.verdict(&object);
+        assert_eq!(
+            errors(&r.validate(), RULE_VERDICT),
+            vec![format!(
+                "run-commit `{object}` is not a commit (it peels to {c}); name the commit itself"
+            )]
+        );
+        r.verdict(&c);
         // And the freeze recorded by the annotated tag is seen.
         let s = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
         let unfrozen: String = s

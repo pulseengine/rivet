@@ -68,12 +68,14 @@ script's bytes.
 
 From then on `rivet validate` reports `experiment-frozen` errors when:
 
-- the tag is not a tag (`refs/tags/<tag>`; a branch of the same name does
-  not count);
+- the tag is not a tag: only the exact ref `refs/tags/<tag>` counts, so a
+  branch of that name, or a branch or tag spelled `refs/tags/<tag>`, does
+  not;
 - the card in the working tree, or the card as committed at the tag, does
   not match `card-sha256` (the card was edited after freezing);
 - the `frozen` block differs from the one at the tag;
-- the card was already frozen in the tag commit's parent, so the tag is not
+- the card was already frozen in any parent of the tag commit (a merge's
+  side parent included), so the tag is not
   on the freeze commit (it was moved one commit later, or the card
   re-frozen in the next commit);
 - any tag records an earlier freeze of the card (the card as committed at
@@ -107,8 +109,9 @@ to the old one. `supersedes` must name a frozen card.
 ```
 
 `rivet validate` reports `experiment-verdict` errors when the card it judges
-is not frozen, when `run-commit` is not a full commit sha (`HEAD`, a tag name
-or a short sha would name another commit once history moves), when it is not
+is not frozen, when `run-commit` is not the full sha of a commit (`HEAD`, a tag name
+or a short sha would name another commit once history moves, and an
+annotated tag's object sha is not a commit), when it is not
 the commit of the card's tag (only runs from the tag count), and when the judge output or an evidence file is
 missing or does not match its sha256.
 
