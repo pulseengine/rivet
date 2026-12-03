@@ -190,6 +190,29 @@ fn frozen_before(root: &Path, commit: &str, rel: &Path, id: &str) -> bool {
         .is_some_and(|a| a.fields.contains_key(FROZEN_FIELD))
 }
 
+/// Every freeze of card `id` that a tag records: each tag whose commit has
+/// the card in `rel` with a `frozen` block naming that same tag. This is what
+/// lets a removed `frozen` block, or a second freeze under a new tag, be
+/// seen. A tag that was deleted, or a card moved to another file, is not seen.
+fn freezes_at_tags(root: &Path, rel: &Path, id: &str) -> Vec<Frozen> {
+    let Ok(out) = git(root, &["for-each-ref", "--format=%(refname)", "refs/tags"]) else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out)
+        .lines()
+        .filter_map(|r| {
+            let tag = r.strip_prefix("refs/tags/")?;
+            let commit = commit_of(root, r).ok()?;
+            let bytes = file_at(root, &commit, rel).ok()?;
+            let arts =
+                crate::formats::generic::parse_generic_yaml(&String::from_utf8_lossy(&bytes), None)
+                    .ok()?;
+            let f = frozen_of(arts.iter().find(|a| a.id == id)?).ok()??;
+            (f.tag == tag).then_some(f)
+        })
+        .collect()
+}
+
 /// `path` relative to `root` (for `git show <rev>:./<rel>`).
 fn relative_to(root: &Path, path: &Path) -> PathBuf {
     if let Ok(r) = path.strip_prefix(root) {
@@ -237,6 +260,23 @@ pub fn validate_experiments<'a>(
                 RULE_CARD,
                 format!("experiment card: {p}"),
             ));
+        }
+        if let Some(src) = card.source_file.as_deref() {
+            let current = frozen_of(card).ok().flatten();
+            for earlier in freezes_at_tags(project_root, &relative_to(project_root, src), id) {
+                if current.as_ref() != Some(&earlier) {
+                    out.push(diag(
+                        Severity::Error,
+                        id,
+                        RULE_FROZEN,
+                        format!(
+                            "{id} was frozen at tag `{}`, and the card no longer carries that freeze; \
+                             a frozen card is never edited or re-frozen: write a new card that supersedes it",
+                            earlier.tag
+                        ),
+                    ));
+                }
+            }
         }
         let frozen = match frozen_of(card) {
             Ok(Some(f)) => f,
@@ -442,6 +482,12 @@ fn check_verdict(
         ));
         return out;
     };
+    if !is_full_sha(run) {
+        err(format!(
+            "run-commit `{run}` is not a full commit sha; name the commit the runs were made from, not a ref or a short sha"
+        ));
+        return out;
+    }
     match commit_of(root, run) {
         Ok(c) if &c == tagged => {}
         Ok(c) => err(format!(
@@ -451,6 +497,11 @@ fn check_verdict(
         Err(e) => err(format!("run-commit: {e}")),
     }
     out
+}
+
+/// A full SHA-1 (40) or SHA-256 (64) commit id in lowercase hex.
+fn is_full_sha(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 type FileEntry = Result<(String, String), String>;
@@ -536,6 +587,16 @@ pub fn freeze_card_in_file(
         return Err(fail(format!(
             "`{id}` is already frozen; a frozen card is never re-frozen: write a new card that supersedes it"
         )));
+    }
+    if let Some(src) = card.source_file.as_deref() {
+        if let Some(earlier) =
+            freezes_at_tags(project_root, &relative_to(project_root, src), id).first()
+        {
+            return Err(fail(format!(
+                "`{id}` was frozen at tag `{}`; a frozen card is never re-frozen: write a new card that supersedes it",
+                earlier.tag
+            )));
+        }
     }
     let problems = card_problems(card);
     if !problems.is_empty() {
@@ -785,6 +846,81 @@ mod tests {
         );
     }
 
+    /// Review counterexample (P9): drop the `frozen` block and edit the card
+    /// in one commit, then freeze it again under a new tag in the next. The
+    /// first tag still records the freeze, so validate fails at each step and
+    /// freeze refuses the second freeze.
+    // rivet: verifies REQ-430
+    #[test]
+    fn unfreezing_then_refreezing_under_a_new_tag_fails_validate() {
+        let r = Repo::new();
+        r.commit("init");
+        r.freeze("exp-1");
+        let s = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
+        let unfrozen: String = s
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("frozen:"))
+            .map(|l| format!("{l}\n"))
+            .collect::<String>()
+            .replace("status: approved", "status: draft")
+            .replace("at least 20% faster on every seed", "at least 5% faster");
+        assert!(!unfrozen.contains("frozen:"), "{unfrozen}");
+        r.write("cards.yaml", &unfrozen);
+        r.commit("unfreeze and edit");
+        assert_eq!(
+            errors(&r.validate(), RULE_FROZEN),
+            vec![
+                "EXP-1 was frozen at tag `exp-1`, and the card no longer carries that freeze; \
+                 a frozen card is never edited or re-frozen: write a new card that supersedes it"
+                    .to_string()
+            ]
+        );
+
+        let schema = crate::schema::Schema::merge(&[
+            crate::embedded::load_embedded_schema("common").unwrap(),
+            crate::embedded::load_embedded_schema("experiment").unwrap(),
+        ]);
+        let err = freeze_card_in_file(
+            "EXP-1",
+            "exp-2",
+            &r.root().join("cards.yaml"),
+            &r.store(),
+            &schema,
+            r.root(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("`EXP-1` was frozen at tag `exp-1`"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(r.root().join("cards.yaml")).unwrap(),
+            unfrozen,
+            "a refused freeze writes nothing"
+        );
+    }
+
+    /// `run-commit` must be a full sha: `HEAD` or a short sha resolves today
+    /// but names a different commit once history moves (#1385 review).
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_verdict_run_commit_must_be_a_full_sha() {
+        let r = Repo::new();
+        r.commit("init");
+        let tagged = r.freeze("exp-1");
+        for run in ["HEAD", "exp-1", &tagged[..7], &tagged.to_uppercase()] {
+            r.verdict(run);
+            let e = errors(&r.validate(), RULE_VERDICT);
+            assert_eq!(
+                e,
+                vec![format!(
+                    "run-commit `{run}` is not a full commit sha; name the commit the runs were made from, not a ref or a short sha"
+                )],
+                "{run}"
+            );
+        }
+        r.verdict(&tagged);
+        assert!(errors(&r.validate(), RULE_VERDICT).is_empty());
+    }
+
     // rivet: verifies REQ-430
     #[test]
     fn re_freezing_or_moving_the_tag_fails_validate() {
@@ -800,9 +936,15 @@ mod tests {
         r.commit("retag");
         r.git(&["tag", "exp-2"]);
         let e = errors(&r.validate(), RULE_FROZEN);
-        assert_eq!(e.len(), 1, "{e:?}");
+        assert_eq!(e.len(), 2, "{e:?}");
         assert!(
-            e[0].contains("tag `exp-2` is not on the commit that froze the card"),
+            e[0].contains(
+                "EXP-1 was frozen at tag `exp-1`, and the card no longer carries that freeze"
+            ),
+            "{e:?}"
+        );
+        assert!(
+            e[1].contains("tag `exp-2` is not on the commit that froze the card"),
             "{e:?}"
         );
         // Editing the frozen block without committing it differs from the tag.
@@ -978,7 +1120,12 @@ mod tests {
         let e = errors(&r.validate(), RULE_FROZEN);
         assert_eq!(
             e,
-            vec!["frozen card: `frozen.card-sha256` is missing or not a string".to_string()]
+            vec![
+                "EXP-1 was frozen at tag `exp-1`, and the card no longer carries that freeze; \
+                 a frozen card is never edited or re-frozen: write a new card that supersedes it"
+                    .to_string(),
+                "frozen card: `frozen.card-sha256` is missing or not a string".to_string()
+            ]
         );
     }
 
@@ -1006,12 +1153,15 @@ mod tests {
                 "`evidence`: lists no run evidence".to_string(),
             ]
         );
-        // A run-commit that names nothing is refused, not skipped.
-        r.verdict("not-a-commit");
+        // A full sha that names nothing is refused, not skipped.
+        let absent = "0".repeat(40);
+        r.verdict(&absent);
         let e = errors(&r.validate(), RULE_VERDICT);
         assert_eq!(
             e,
-            vec!["run-commit: `not-a-commit` names no commit in this repository".to_string()]
+            vec![format!(
+                "run-commit: `{absent}` names no commit in this repository"
+            )]
         );
     }
 

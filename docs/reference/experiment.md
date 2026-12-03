@@ -54,8 +54,9 @@ git commit -S -m "experiment: freeze EXP-1" -- artifacts/experiments.yaml
 git tag -s exp-1 -m "experiment EXP-1"
 ```
 
-`freeze` refuses a card that is incomplete, already frozen, or whose tag
-already exists. It sets `status: approved` and writes
+`freeze` refuses a card that is incomplete, already frozen, frozen at an
+existing tag before (even if its `frozen` block was since removed), or whose
+tag already exists. It sets `status: approved` and writes
 
 ```yaml
 frozen: {tag: "exp-1", card-sha256: "<sha256>", judge-sha256: "<sha256>"}
@@ -73,6 +74,10 @@ From then on `rivet validate` reports `experiment-frozen` errors when:
 - the `frozen` block differs from the one at the tag;
 - the card was already frozen in the tag commit's parent, so the tag is not
   on the freeze commit (it was moved to later code, or the card re-frozen);
+- any tag records an earlier freeze of the card (the card as committed at
+  that tag carries a `frozen` block naming it) that the card no longer
+  carries: its `frozen` block was removed, or it was frozen again under a
+  new tag. This check runs for unfrozen cards too;
 - the judge script at the tag or in the working tree does not match
   `judge-sha256`;
 - a `held-out` file does not match its `sha256`.
@@ -100,8 +105,9 @@ to the old one. `supersedes` must name a frozen card.
 ```
 
 `rivet validate` reports `experiment-verdict` errors when the card it judges
-is not frozen, when `run-commit` is not the commit of the card's tag (only
-runs from the tag count), and when the judge output or an evidence file is
+is not frozen, when `run-commit` is not a full commit sha (`HEAD`, a tag name
+or a short sha would name another commit once history moves), when it is not
+the commit of the card's tag (only runs from the tag count), and when the judge output or an evidence file is
 missing or does not match its sha256.
 
 ## What this does not check
@@ -113,6 +119,10 @@ missing or does not match its sha256.
   tag, since runs must come from the tag's commit.
 - Who read a held-out file, and when, is not visible to rivet; only the
   file's integrity is checked.
+- An earlier freeze is found through the tags that exist in the local
+  clone, at the card's current file path. A deleted tag, or a card moved to
+  another file, hides it. Push signed tags, so that a deleted tag is visible
+  on the remote.
 - The checks run in `rivet validate` on the command line. They need git and
   the tag in the local clone; a missing tag is an error, not a skip.
 
@@ -135,12 +145,13 @@ missing or does not match its sha256.
 #   - a card has a non-empty prediction and kill rule, at least two arms and
 #     at least one seed                                  [experiment-card]
 #   - a frozen card's tag exists; the card at the tag and in the working
-#     tree both match the frozen digest, and the frozen block is unchanged
+#     tree both match the frozen digest, and the frozen block is unchanged;
+#     no tag records an earlier freeze the card no longer carries
 #                                                       [experiment-frozen]
 #   - the judge script at the tag and in the working tree match its digest,
 #     and a held-out file matches its digest           [experiment-frozen]
-#   - a verdict judges a frozen card, its run-commit is the commit of the
-#     card's tag, and its judge output and evidence files match their
+#   - a verdict judges a frozen card, its run-commit is a full sha and the
+#     commit of the card's tag, and its judge output and evidence files match their
 #     digests                                          [experiment-verdict]
 # Blind spot: rivet cannot prove the verdict field was copied from the judge
 # output rather than typed; a project that needs that re-runs the judge in
@@ -239,7 +250,7 @@ artifact-types:
       - name: run-commit
         type: string
         required: true
-        description: The commit the runs were made from; must be the card's frozen tag.
+        description: The full sha of the commit the runs were made from; must be the commit of the card's frozen tag.
       - name: judge-output
         type: mapping
         required: true
