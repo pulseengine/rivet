@@ -1,200 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796285903325,
+  "lastUpdate": 1796318867491,
   "repoUrl": "https://github.com/pulseengine/rivet",
   "entries": {
     "Rivet Criterion Benchmarks": [
-      {
-        "commit": {
-          "author": {
-            "email": "ralf_beier@me.com",
-            "name": "Ralf Anton Beier",
-            "username": "avrabe"
-          },
-          "committer": {
-            "email": "noreply@github.com",
-            "name": "GitHub",
-            "username": "web-flow"
-          },
-          "distinct": false,
-          "id": "593c0d325c66c2ffa622722bcacf6dda2ac02e6f",
-          "message": "build(deps): quick-xml 0.42; keep the whole JUnit failure body (#1291)\n\nReplaces Dependabot's #1269 (root) and #1272 (/fuzz), which failed to\ncompile: in quick-xml 0.42 names are `&str` (no from_utf8) and\nBytesText has no decode(). junit.rs is the only consumer that breaks;\nreqif.rs reads through serde.\n\nMoving the text handling surfaced a defect already on main with 0.41: a\nfailure or error body was cut at its first entity (`expected a &lt; b`\nstored as `expected a`), because quick-xml reports an entity as a\nGeneralRef event and only the first Text event was kept, and\ntrim_text(true) dropped the spaces around it. The body is now an\nOption<String> that is Some inside a failure/error element and collects\nText, GeneralRef (char refs and the predefined entities; others kept as\nwritten) and CData, trimmed once when the element ends. The now-unused\nTextContext enum is removed.\n\ncargo-vet: the quick-xml exemption moves from 0.41.0 to 0.42.0\n(unaudited, as for the previous bumps).\n\nImplements: REQ-009\nVerifies: REQ-009\n\n\nClaude-Session: https://claude.ai/code/session_015HMQUV3u86jN2hmCtXNTc9\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
-          "timestamp": "2026-11-19T13:12:39Z",
-          "tree_id": "bc1f6efd6856d6de6c2f1f3d39a18485fa314388",
-          "url": "https://github.com/pulseengine/rivet/commit/593c0d325c66c2ffa622722bcacf6dda2ac02e6f"
-        },
-        "date": 1795109382433,
-        "tool": "cargo",
-        "benches": [
-          {
-            "name": "store_insert/100",
-            "value": 61609,
-            "range": "± 272",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_insert/1000",
-            "value": 731298,
-            "range": "± 2078",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_insert/10000",
-            "value": 9534763,
-            "range": "± 166047",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_lookup/100",
-            "value": 1240,
-            "range": "± 4",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_lookup/1000",
-            "value": 14402,
-            "range": "± 35",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_lookup/10000",
-            "value": 303035,
-            "range": "± 1320",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_by_type/100",
-            "value": 54,
-            "range": "± 0",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_by_type/1000",
-            "value": 54,
-            "range": "± 0",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_by_type/10000",
-            "value": 54,
-            "range": "± 0",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "schema_load_and_merge",
-            "value": 1983737,
-            "range": "± 6069",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "link_graph_build/100",
-            "value": 123891,
-            "range": "± 1839",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "link_graph_build/1000",
-            "value": 1500339,
-            "range": "± 13768",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "link_graph_build/10000",
-            "value": 20867241,
-            "range": "± 164601",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "validate/100",
-            "value": 557547,
-            "range": "± 1577",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "validate/1000",
-            "value": 12669477,
-            "range": "± 47074",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "validate/10000",
-            "value": 775204261,
-            "range": "± 9082886",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "traceability_matrix/100",
-            "value": 2960,
-            "range": "± 16",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "traceability_matrix/1000",
-            "value": 31730,
-            "range": "± 239",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "traceability_matrix/10000",
-            "value": 787477,
-            "range": "± 5602",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "diff/100",
-            "value": 42342,
-            "range": "± 179",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "diff/1000",
-            "value": 467539,
-            "range": "± 2312",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "diff/10000",
-            "value": 5745864,
-            "range": "± 34987",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "query/100",
-            "value": 620,
-            "range": "± 2",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "query/1000",
-            "value": 8368,
-            "range": "± 55",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "query/10000",
-            "value": 276268,
-            "range": "± 1388",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "document_parse/10",
-            "value": 20888,
-            "range": "± 79",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "document_parse/100",
-            "value": 122873,
-            "range": "± 826",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "document_parse/1000",
-            "value": 1090822,
-            "range": "± 10961",
-            "unit": "ns/iter"
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -5759,6 +5567,198 @@ window.BENCHMARK_DATA = {
             "name": "document_parse/1000",
             "value": 1460252,
             "range": "± 63581",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "ralf_beier@me.com",
+            "name": "Ralf Anton Beier",
+            "username": "avrabe"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "b78f934586f276df17f00e27eab0bc45304cabe6",
+          "message": "feat(experiment): experiment cards frozen at a git tag, checked by validate (#1385) (#1386)\n\nA new opt-in `experiment` schema declares experiment-card (question,\nprediction, arms, seeds, metric, acceptance and kill rules, held-out data,\njudge script; informs a requirement or decision; supersedes an earlier\ncard) and experiment-verdict (keep / tie / inconclusive / invalid, the run\ncommit, sha256 of the judge output and every evidence file; judges one\ncard).\n\n`rivet experiment freeze ID --tag T` refuses an incomplete card, a frozen\none, or an existing tag; otherwise it sets status approved and writes\nfrozen {tag, card-sha256, judge-sha256}, re-reads the file and restores it\nif the written card does not match its digest. The user commits and tags.\n\n`rivet validate` then fails when the card in the tree or at the tag no\nlonger matches card-sha256, the frozen block differs from the tag's, the\ncard was already frozen in the tag commit's parent (the tag moved past the\nfreeze commit), the judge or a held-out file changed, supersedes names an\nunfrozen card, a verdict judges an unfrozen card, a verdict's run-commit is\nnot the tag's commit, or its judge output or evidence changed.\n\nThe owner's two negative controls are tests at both levels: an edited\nfrozen card and a verdict from a later commit fail validate\n(experiment.rs unit tests and rivet-cli/tests/experiment_card.rs). With\nthe validate_experiments call removed from cmd_validate, both CLI tests\nfail at their `validate must fail` assertion. cargo mutants on\nexperiment.rs with --lib: 95 tested, 4 missed, closed by four more tests;\nthe 36 mutants of the affected functions then all caught or unviable.\n\nImplements: REQ-430\nRefs: DD-086\n\n\nClaude-Session: https://claude.ai/code/session_015HMQUV3u86jN2hmCtXNTc9\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-03T16:49:46Z",
+          "tree_id": "bb12e7a1765bccc50e46d015b1813ea4428715f8",
+          "url": "https://github.com/pulseengine/rivet/commit/b78f934586f276df17f00e27eab0bc45304cabe6"
+        },
+        "date": 1796318865826,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "store_insert/100",
+            "value": 46095,
+            "range": "± 4832",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_insert/1000",
+            "value": 552776,
+            "range": "± 44116",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_insert/10000",
+            "value": 11344455,
+            "range": "± 1321097",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_lookup/100",
+            "value": 1057,
+            "range": "± 58",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_lookup/1000",
+            "value": 12611,
+            "range": "± 602",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_lookup/10000",
+            "value": 238197,
+            "range": "± 9892",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_by_type/100",
+            "value": 47,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_by_type/1000",
+            "value": 47,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_by_type/10000",
+            "value": 48,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "schema_load_and_merge",
+            "value": 1591063,
+            "range": "± 50845",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "link_graph_build/100",
+            "value": 110590,
+            "range": "± 2271",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "link_graph_build/1000",
+            "value": 1216416,
+            "range": "± 40844",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "link_graph_build/10000",
+            "value": 17669376,
+            "range": "± 3763557",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "validate/100",
+            "value": 446714,
+            "range": "± 10592",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "validate/1000",
+            "value": 9185171,
+            "range": "± 147620",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "validate/10000",
+            "value": 589336818,
+            "range": "± 11719615",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traceability_matrix/100",
+            "value": 2591,
+            "range": "± 125",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traceability_matrix/1000",
+            "value": 25608,
+            "range": "± 1227",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traceability_matrix/10000",
+            "value": 463334,
+            "range": "± 8953",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "diff/100",
+            "value": 34041,
+            "range": "± 584",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "diff/1000",
+            "value": 364486,
+            "range": "± 7594",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "diff/10000",
+            "value": 4768680,
+            "range": "± 383160",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "query/100",
+            "value": 449,
+            "range": "± 17",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "query/1000",
+            "value": 7082,
+            "range": "± 223",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "query/10000",
+            "value": 127632,
+            "range": "± 3571",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "document_parse/10",
+            "value": 16703,
+            "range": "± 854",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "document_parse/100",
+            "value": 100162,
+            "range": "± 3656",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "document_parse/1000",
+            "value": 892043,
+            "range": "± 25638",
             "unit": "ns/iter"
           }
         ]
