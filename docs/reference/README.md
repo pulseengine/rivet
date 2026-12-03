@@ -69,6 +69,7 @@ The documentation built into the `rivet` binary, one file per topic. `rivet docs
 - [`supply-chain`](supply-chain.md) — Supply chain schema (SBOM, build attestation, vulnerability, release)
 - [`schema/vv-coverage`](schema/vv-coverage.md) — V&V coverage schema (repo-status type)
 - [`manifest`](manifest.md) — Repository boundary manifest — provides/consumes schema and rivet manifest export
+- [`experiment`](experiment.md) — Experiment cards — pre-registered, frozen at a git tag, judged by a script
 - [`schema/ordeal-certificate`](schema/ordeal-certificate.md) — ordeal-certificate schema — machine-re-checkable proof evidence
 
 ## Bridges

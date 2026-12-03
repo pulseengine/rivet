@@ -364,6 +364,12 @@ const TOPICS: &[DocTopic] = &[
         content: MANIFEST_DOC,
     },
     DocTopic {
+        slug: "experiment",
+        title: "Experiment cards — pre-registered, frozen at a git tag, judged by a script",
+        category: "Schemas",
+        content: EXPERIMENT_DOC,
+    },
+    DocTopic {
         slug: "schema/ordeal-certificate",
         title: "ordeal-certificate schema — machine-re-checkable proof evidence",
         category: "Schemas",
@@ -455,6 +461,19 @@ const TOPICS: &[DocTopic] = &[
         content: embedded::BRIDGE_SUPPLY_CHAIN_DEV,
     },
 ];
+
+/// `rivet docs experiment` (#1385): the experiment schema and
+/// `rivet experiment freeze`, followed by the schema source.
+const EXPERIMENT_DOC: &str = concat!(
+    include_str!("../../docs/artifact-types/experiment.md"),
+    r#"
+---
+
+## Schema source (`schemas/experiment.yaml`)
+
+"#,
+    include_str!("../../schemas/experiment.yaml"),
+);
 
 const ORDEAL_CERTIFICATE_DOC: &str = concat!(
     include_str!("../../docs/artifact-types/ordeal-certificate.md"),

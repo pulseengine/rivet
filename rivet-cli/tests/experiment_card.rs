@@ -1,0 +1,212 @@
+// SAFETY-REVIEW (SCRC Phase 1, DD-058): Integration test code; see
+// ordeal_certificate.rs for the rationale of the blanket allow.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::panic,
+    clippy::print_stdout,
+    clippy::print_stderr
+)]
+
+//! End-to-end `rivet experiment freeze` + `rivet validate` over a git
+//! project (#1385, REQ-430): a card frozen and tagged validates clean with a
+//! verdict from its tag; an edited frozen card and a verdict from another
+//! commit both fail validate.
+
+// rivet: verifies REQ-430
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn rivet_bin() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_BIN_EXE_rivet"))
+}
+
+const CARDS: &str = r#"artifacts:
+  - id: REQ-1
+    type: requirement
+    title: validate stays under one second
+    status: draft
+  - id: EXP-1
+    type: experiment-card
+    title: Does the cache help
+    status: draft
+    fields:
+      question: Does caching cut validate time?
+      prediction: The cached arm is at least 20% faster on every seed.
+      arms:
+        - {id: base, description: no cache, config: base.toml}
+        - {id: cache, description: cache on, config: cache.toml}
+      seeds: [1, 2]
+      metric: wall-ms
+      acceptance-rule: cache arm at least 20% faster on all seeds
+      kill-rule: stop if either arm crashes twice
+      judge: {path: judge.sh}
+    links:
+      - type: informs
+        target: REQ-1
+"#;
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let o = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    String::from_utf8_lossy(&o.stdout).trim().to_string()
+}
+
+fn commit(dir: &Path, msg: &str) -> String {
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-qm", msg]);
+    git(dir, &["rev-parse", "HEAD"])
+}
+
+fn rivet(dir: &Path, args: &[&str]) -> Output {
+    Command::new(rivet_bin())
+        .arg("--project")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    rivet_core::cited_source::sha256_hex(bytes)
+}
+
+/// A git project with the card committed, frozen through the CLI, committed
+/// and tagged `exp-1`. Returns (dir, tag commit).
+fn frozen_project() -> (tempfile::TempDir, String) {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    std::fs::write(
+        d.join("rivet.yaml"),
+        "project:\n  name: exp-test\n  version: \"0.1.0\"\n  \
+         schemas: [common, dev, experiment]\nsources:\n  - path: artifacts\n    \
+         format: generic-yaml\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(d.join("artifacts")).unwrap();
+    std::fs::write(d.join("artifacts/cards.yaml"), CARDS).unwrap();
+    std::fs::write(d.join("judge.sh"), "#!/bin/sh\necho keep\n").unwrap();
+    git(d, &["init", "-q"]);
+    for (k, v) in [
+        ("user.email", "t@t"),
+        ("user.name", "t"),
+        ("commit.gpgsign", "false"),
+        ("tag.gpgsign", "false"),
+    ] {
+        git(d, &["config", k, v]);
+    }
+    commit(d, "init");
+
+    let out = rivet(
+        d,
+        &[
+            "experiment",
+            "freeze",
+            "EXP-1",
+            "--tag",
+            "exp-1",
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "freeze: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["tag"], "exp-1");
+    assert_eq!(v["judge_sha256"], sha256(b"#!/bin/sh\necho keep\n"));
+
+    // A second freeze is refused: a frozen card is never re-frozen.
+    let again = rivet(d, &["experiment", "freeze", "EXP-1", "--tag", "exp-2"]);
+    assert!(!again.status.success());
+    assert!(String::from_utf8_lossy(&again.stderr).contains("already frozen"));
+
+    let c = commit(d, "freeze EXP-1");
+    git(d, &["tag", "exp-1"]);
+    (tmp, c)
+}
+
+fn write_verdict(d: &Path, run_commit: &str) {
+    std::fs::write(d.join("out.txt"), "keep\n").unwrap();
+    std::fs::write(d.join("run-1.json"), "{}\n").unwrap();
+    let s = format!(
+        "artifacts:\n  - id: VERD-1\n    type: experiment-verdict\n    title: cache verdict\n    fields:\n      verdict: keep\n      run-commit: \"{run_commit}\"\n      judge-output: {{path: out.txt, sha256: \"{}\"}}\n      evidence:\n        - {{path: run-1.json, sha256: \"{}\"}}\n    links:\n      - type: judges\n        target: EXP-1\n",
+        sha256(b"keep\n"),
+        sha256(b"{}\n"),
+    );
+    std::fs::write(d.join("artifacts/verdicts.yaml"), s).unwrap();
+}
+
+fn experiment_errors(d: &Path) -> (bool, Vec<String>) {
+    let out = rivet(d, &["validate", "--format", "json"]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
+    let errs = v["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| {
+            d["severity"] == "error" && d["rule"].as_str().unwrap_or("").starts_with("experiment-")
+        })
+        .map(|d| d["message"].as_str().unwrap().to_string())
+        .collect();
+    (out.status.success(), errs)
+}
+
+#[test]
+fn a_frozen_tagged_card_with_a_verdict_from_its_tag_passes_validate() {
+    let (tmp, tagged) = frozen_project();
+    write_verdict(tmp.path(), &tagged);
+    let (ok, errs) = experiment_errors(tmp.path());
+    assert!(errs.is_empty(), "{errs:?}");
+    assert!(ok, "validate should pass");
+}
+
+#[test]
+fn an_edited_frozen_card_fails_validate() {
+    let (tmp, _) = frozen_project();
+    let p = tmp.path().join("artifacts/cards.yaml");
+    let s = std::fs::read_to_string(&p).unwrap();
+    std::fs::write(
+        &p,
+        s.replace("at least 20% faster on every seed", "at least 10% faster"),
+    )
+    .unwrap();
+    let (ok, errs) = experiment_errors(tmp.path());
+    assert!(!ok, "validate must fail");
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(
+        errs[0].contains("frozen card was changed after `rivet experiment freeze`"),
+        "{errs:?}"
+    );
+}
+
+#[test]
+fn a_verdict_whose_run_commit_differs_from_the_tag_fails_validate() {
+    let (tmp, tagged) = frozen_project();
+    std::fs::write(tmp.path().join("later.txt"), "x\n").unwrap();
+    let later = commit(tmp.path(), "later");
+    write_verdict(tmp.path(), &later);
+    let (ok, errs) = experiment_errors(tmp.path());
+    assert!(!ok, "validate must fail");
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(
+        errs[0].contains(&format!(
+            "run-commit {later} is not the commit of EXP-1's frozen tag `exp-1` ({tagged})"
+        )),
+        "{errs:?}"
+    );
+}

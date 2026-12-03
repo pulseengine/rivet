@@ -1,0 +1,1189 @@
+//! Pre-registered experiments: `experiment-card` and `experiment-verdict`
+//! (#1385, REQ-430, DD-086).
+//!
+//! A card is frozen by [`freeze_card_in_file`]: its digest and the judging
+//! script's digest are written into the card's `frozen` block together with a
+//! git tag the user creates next. From then on [`validate_experiments`] checks
+//! that the tag exists, that the card at the tag and in the working tree both
+//! still match the digest (so a frozen card is never edited or re-frozen),
+//! that the judge script matches, and that every verdict judges a frozen card
+//! from runs made at that tag, with its evidence files intact.
+//!
+//! rivet stores and checks; it does not run experiments or the judge, and it
+//! cannot prove a verdict field was copied from the judge output rather than
+//! typed. A project that needs that re-runs the judge in its own CI.
+
+// SAFETY-REVIEW (SCRC Phase 1, DD-058): file-scope allow, see sibling modules.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::cited_source::sha256_hex;
+use crate::error::Error;
+use crate::model::Artifact;
+use crate::schema::Severity;
+use crate::validate::Diagnostic;
+
+/// Artifact type of a pre-registered experiment.
+pub const CARD_TYPE: &str = "experiment-card";
+/// Artifact type of a judged result.
+pub const VERDICT_TYPE: &str = "experiment-verdict";
+/// The card field `rivet experiment freeze` writes.
+pub const FROZEN_FIELD: &str = "frozen";
+
+const RULE_CARD: &str = "experiment-card";
+const RULE_FROZEN: &str = "experiment-frozen";
+const RULE_VERDICT: &str = "experiment-verdict";
+
+/// The `frozen` block of a card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frozen {
+    pub tag: String,
+    pub card_sha256: String,
+    pub judge_sha256: String,
+}
+
+/// sha256 of the card's canonical JSON form, leaving out the `frozen` field
+/// (written after the digest is taken) and `provenance` (authorship
+/// metadata). Everything else, status and links included, is covered.
+#[must_use]
+pub fn card_digest(card: &Artifact) -> String {
+    let mut c = card.clone();
+    c.fields.remove(FROZEN_FIELD);
+    c.provenance = None;
+    c.source_file = None;
+    let json = serde_json::to_vec(&c).unwrap_or_default();
+    sha256_hex(&json)
+}
+
+/// Read a card's `frozen` block. `Ok(None)` when absent; `Err` when present
+/// but not a mapping of the three strings.
+pub fn frozen_of(card: &Artifact) -> Result<Option<Frozen>, String> {
+    let Some(v) = card.fields.get(FROZEN_FIELD) else {
+        return Ok(None);
+    };
+    let s = |k: &str| -> Result<String, String> {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .filter(|x| !x.trim().is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| format!("`frozen.{k}` is missing or not a string"))
+    };
+    Ok(Some(Frozen {
+        tag: s("tag")?,
+        card_sha256: s("card-sha256")?,
+        judge_sha256: s("judge-sha256")?,
+    }))
+}
+
+fn text_field<'a>(a: &'a Artifact, name: &str) -> Option<&'a str> {
+    a.fields
+        .get(name)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn path_in(a: &Artifact, field: &str) -> Option<String> {
+    a.fields
+        .get(field)
+        .and_then(|v| v.get("path"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// What a card is missing before it can be frozen or judged: a non-empty
+/// prediction and kill rule, at least two arms, at least one integer seed,
+/// and a judge path.
+#[must_use]
+pub fn card_problems(card: &Artifact) -> Vec<String> {
+    let mut p = Vec::new();
+    for f in [
+        "question",
+        "prediction",
+        "kill-rule",
+        "acceptance-rule",
+        "metric",
+    ] {
+        if text_field(card, f).is_none() {
+            p.push(format!("`{f}` is missing or empty"));
+        }
+    }
+    let arms = card
+        .fields
+        .get("arms")
+        .and_then(|v| v.as_sequence())
+        .map_or(0, Vec::len);
+    if arms < 2 {
+        p.push(format!(
+            "`arms` lists {arms} configuration(s); at least 2 are compared"
+        ));
+    }
+    let seeds = card.fields.get("seeds").and_then(|v| v.as_sequence());
+    match seeds {
+        Some(s) if !s.is_empty() && s.iter().all(|x| x.as_i64().is_some()) => {}
+        _ => p.push("`seeds` must list at least one integer seed".to_string()),
+    }
+    if path_in(card, "judge").is_none() {
+        p.push("`judge.path` is missing".to_string());
+    }
+    p
+}
+
+fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    if out.status.success() {
+        Ok(out.stdout)
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+/// The commit a revision (tag, branch, sha) names, or `Err` when it names none.
+pub fn commit_of(root: &Path, rev: &str) -> Result<String, String> {
+    if rev.starts_with('-') {
+        return Err(format!("`{rev}` is not a revision"));
+    }
+    let spec = format!("{rev}^{{commit}}");
+    let out = git(root, &["rev-parse", "--verify", "--quiet", &spec])
+        .map_err(|_| format!("`{rev}` names no commit in this repository"))?;
+    let sha = String::from_utf8_lossy(&out).trim().to_string();
+    if sha.is_empty() {
+        return Err(format!("`{rev}` names no commit in this repository"));
+    }
+    Ok(sha)
+}
+
+/// A file's bytes as committed at `commit`, path relative to `root`.
+fn file_at(root: &Path, commit: &str, rel: &Path) -> Result<Vec<u8>, String> {
+    let spec = format!("{commit}:./{}", rel.to_string_lossy());
+    git(root, &["show", &spec])
+}
+
+/// Whether the card already carried a `frozen` block in the first parent of
+/// `commit`: then the tag was moved past the freeze commit (or re-frozen).
+fn frozen_before(root: &Path, commit: &str, rel: &Path, id: &str) -> bool {
+    let parent = format!("{commit}^");
+    let Ok(p) = commit_of(root, &parent) else {
+        return false; // root commit
+    };
+    let Ok(bytes) = file_at(root, &p, rel) else {
+        return false; // file did not exist yet
+    };
+    crate::formats::generic::parse_generic_yaml(&String::from_utf8_lossy(&bytes), None)
+        .ok()
+        .and_then(|arts| arts.into_iter().find(|a| a.id == id))
+        .is_some_and(|a| a.fields.contains_key(FROZEN_FIELD))
+}
+
+/// `path` relative to `root` (for `git show <rev>:./<rel>`).
+fn relative_to(root: &Path, path: &Path) -> PathBuf {
+    if let Ok(r) = path.strip_prefix(root) {
+        return r.to_path_buf();
+    }
+    if let (Ok(cr), Ok(cp)) = (root.canonicalize(), path.canonicalize()) {
+        if let Ok(r) = cp.strip_prefix(&cr) {
+            return r.to_path_buf();
+        }
+    }
+    path.to_path_buf()
+}
+
+fn sha_of_file(root: &Path, rel: &str) -> Result<String, String> {
+    std::fs::read(root.join(rel))
+        .map(|b| sha256_hex(&b))
+        .map_err(|e| format!("cannot read `{rel}`: {e}"))
+}
+
+fn diag(sev: Severity, id: &str, rule: &str, msg: String) -> Diagnostic {
+    Diagnostic::new(sev, Some(id.to_string()), rule, msg)
+}
+
+/// Check every experiment card and verdict. `project_root` is where judge,
+/// held-out and evidence paths resolve and where git runs.
+pub fn validate_experiments<'a>(
+    artifacts: impl IntoIterator<Item = &'a Artifact>,
+    project_root: &Path,
+) -> Vec<Diagnostic> {
+    let all: Vec<&Artifact> = artifacts.into_iter().collect();
+    let cards: BTreeMap<&str, &Artifact> = all
+        .iter()
+        .filter(|a| a.artifact_type == CARD_TYPE)
+        .map(|a| (a.id.as_str(), *a))
+        .collect();
+    let mut out = Vec::new();
+    // Tag -> commit, computed once per card.
+    let mut tag_commit: BTreeMap<&str, Result<String, String>> = BTreeMap::new();
+
+    for (id, card) in &cards {
+        for p in card_problems(card) {
+            out.push(diag(
+                Severity::Error,
+                id,
+                RULE_CARD,
+                format!("experiment card: {p}"),
+            ));
+        }
+        let frozen = match frozen_of(card) {
+            Ok(Some(f)) => f,
+            Ok(None) => continue,
+            Err(e) => {
+                out.push(diag(
+                    Severity::Error,
+                    id,
+                    RULE_FROZEN,
+                    format!("frozen card: {e}"),
+                ));
+                continue;
+            }
+        };
+        let commit = commit_of(project_root, &frozen.tag);
+        tag_commit.insert(id, commit.clone());
+        out.extend(check_frozen(card, &frozen, commit, project_root));
+    }
+
+    for (id, card) in &cards {
+        for target in card.links_of_type("supersedes") {
+            match cards.get(target.as_str()) {
+                Some(old) if matches!(frozen_of(old), Ok(Some(_))) => {}
+                Some(_) => out.push(diag(
+                    Severity::Error,
+                    id,
+                    RULE_CARD,
+                    format!(
+                        "supersedes {target}, which is not frozen; only a frozen card is superseded"
+                    ),
+                )),
+                None => {} // broken-link reports a missing target
+            }
+        }
+    }
+
+    for v in all.iter().filter(|a| a.artifact_type == VERDICT_TYPE) {
+        out.extend(check_verdict(v, &cards, &tag_commit, project_root));
+    }
+    out
+}
+
+fn check_frozen(
+    card: &Artifact,
+    frozen: &Frozen,
+    commit: Result<String, String>,
+    root: &Path,
+) -> Vec<Diagnostic> {
+    let id = card.id.as_str();
+    let mut out = Vec::new();
+    let mut err = |m: String| out.push(diag(Severity::Error, id, RULE_FROZEN, m));
+
+    if card_digest(card) != frozen.card_sha256 {
+        err(format!(
+            "frozen card was changed after `rivet experiment freeze` (digest {} != frozen {}); \
+             a frozen card is never edited: write a new card that supersedes it",
+            card_digest(card),
+            frozen.card_sha256
+        ));
+    }
+    let commit = match commit {
+        Ok(c) => c,
+        Err(e) => {
+            err(format!("frozen tag `{}`: {e}", frozen.tag));
+            return out;
+        }
+    };
+    match card.source_file.as_deref() {
+        None => err("frozen card has no source file to compare at the tag".to_string()),
+        Some(src) => {
+            let rel = relative_to(root, src);
+            let at_tag = file_at(root, &commit, &rel)
+                .map_err(|e| {
+                    format!(
+                        "cannot read `{}` at tag `{}`: {e}",
+                        rel.display(),
+                        frozen.tag
+                    )
+                })
+                .and_then(|b| {
+                    let text = String::from_utf8_lossy(&b).to_string();
+                    crate::formats::generic::parse_generic_yaml(&text, None).map_err(|e| {
+                        format!(
+                            "`{}` at tag `{}` does not parse: {e}",
+                            rel.display(),
+                            frozen.tag
+                        )
+                    })
+                })
+                .and_then(|arts| {
+                    arts.into_iter().find(|a| a.id == card.id).ok_or_else(|| {
+                        format!(
+                            "the card is not in `{}` at tag `{}`",
+                            rel.display(),
+                            frozen.tag
+                        )
+                    })
+                });
+            match at_tag {
+                Err(e) => err(e),
+                Ok(tagged) => {
+                    if card_digest(&tagged) != frozen.card_sha256 {
+                        err(format!(
+                            "the card at tag `{}` does not match the frozen digest; the tag was made from another version of the card",
+                            frozen.tag
+                        ));
+                    }
+                    if frozen_of(&tagged).ok().flatten().as_ref() != Some(frozen) {
+                        err(format!(
+                            "the frozen block differs from the one at tag `{}`; a card is frozen once",
+                            frozen.tag
+                        ));
+                    }
+                    if frozen_before(root, &commit, &rel, &card.id) {
+                        err(format!(
+                            "tag `{}` is not on the commit that froze the card (the card was already frozen in its parent); \
+                             a card is frozen once, and the tag goes on the freeze commit",
+                            frozen.tag
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(judge) = path_in(card, "judge") {
+        match file_at(root, &commit, Path::new(&judge)) {
+            Ok(b) if sha256_hex(&b) == frozen.judge_sha256 => {}
+            Ok(_) => err(format!(
+                "judge `{judge}` at tag `{}` does not match judge-sha256",
+                frozen.tag
+            )),
+            Err(e) => err(format!(
+                "cannot read judge `{judge}` at tag `{}`: {e}",
+                frozen.tag
+            )),
+        }
+        match sha_of_file(root, &judge) {
+            Ok(h) if h == frozen.judge_sha256 => {}
+            Ok(_) => err(format!("judge `{judge}` was changed after freezing")),
+            Err(e) => err(e),
+        }
+    }
+    if let Some(held) = card.fields.get("held-out") {
+        if let (Some(p), Some(want)) = (
+            held.get("path").and_then(|v| v.as_str()),
+            held.get("sha256").and_then(|v| v.as_str()),
+        ) {
+            match sha_of_file(root, p) {
+                Ok(h) if h == want => {}
+                Ok(_) => err(format!("held-out `{p}` does not match its sha256")),
+                Err(e) => err(e),
+            }
+        }
+    }
+    out
+}
+
+fn check_verdict(
+    v: &Artifact,
+    cards: &BTreeMap<&str, &Artifact>,
+    tag_commit: &BTreeMap<&str, Result<String, String>>,
+    root: &Path,
+) -> Vec<Diagnostic> {
+    let id = v.id.as_str();
+    let mut out = Vec::new();
+    let mut err = |m: String| out.push(diag(Severity::Error, id, RULE_VERDICT, m));
+
+    for (field, entry) in files_of(v) {
+        match entry {
+            Err(e) => err(format!("`{field}`: {e}")),
+            Ok((p, want)) => match sha_of_file(root, &p) {
+                Ok(h) if h == want => {}
+                Ok(_) => err(format!("`{field}` file `{p}` does not match its sha256")),
+                Err(e) => err(format!("`{field}`: {e}")),
+            },
+        }
+    }
+
+    let targets = v.links_of_type("judges");
+    let Some(card_id) = targets.first() else {
+        return out; // the schema's required link reports this
+    };
+    let Some(card) = cards.get(card_id.as_str()) else {
+        return out; // broken-link / link-target-type report this
+    };
+    let frozen = match frozen_of(card) {
+        Ok(Some(f)) => f,
+        _ => {
+            err(format!(
+                "judges {card_id}, which is not frozen; a verdict needs a card frozen with `rivet experiment freeze`"
+            ));
+            return out;
+        }
+    };
+    let Some(run) = text_field(v, "run-commit") else {
+        err("`run-commit` is missing".to_string());
+        return out;
+    };
+    let Some(Ok(tagged)) = tag_commit.get(card_id.as_str()) else {
+        err(format!(
+            "the tag `{}` of {card_id} names no commit",
+            frozen.tag
+        ));
+        return out;
+    };
+    match commit_of(root, run) {
+        Ok(c) if &c == tagged => {}
+        Ok(c) => err(format!(
+            "run-commit {c} is not the commit of {card_id}'s frozen tag `{}` ({tagged}); only runs from the tag count",
+            frozen.tag
+        )),
+        Err(e) => err(format!("run-commit: {e}")),
+    }
+    out
+}
+
+type FileEntry = Result<(String, String), String>;
+
+/// The `{path, sha256}` entries a verdict names: judge-output, then evidence.
+fn files_of(v: &Artifact) -> Vec<(&'static str, FileEntry)> {
+    let pair = |m: &rivet_yaml::Value| -> FileEntry {
+        let p = m.get("path").and_then(|x| x.as_str());
+        let s = m.get("sha256").and_then(|x| x.as_str());
+        match (p, s) {
+            (Some(p), Some(s)) => Ok((p.to_string(), s.to_string())),
+            _ => Err("each entry needs a `path` and a `sha256` string".to_string()),
+        }
+    };
+    let mut out = Vec::new();
+    if let Some(j) = v.fields.get("judge-output") {
+        out.push(("judge-output", pair(j)));
+    }
+    match v.fields.get("evidence").and_then(|e| e.as_sequence()) {
+        Some(seq) if !seq.is_empty() => {
+            for e in seq {
+                out.push(("evidence", pair(e)));
+            }
+        }
+        _ => out.push(("evidence", Err("lists no run evidence".to_string()))),
+    }
+    out
+}
+
+/// Whether `written` holds card `id` with exactly the digest and frozen block
+/// a freeze meant to write.
+fn round_trips(written: &str, id: &str, frozen: &Frozen) -> bool {
+    crate::formats::generic::parse_generic_yaml(written, None)
+        .ok()
+        .and_then(|arts| arts.into_iter().find(|a| a.id == id))
+        .is_some_and(|a| {
+            card_digest(&a) == frozen.card_sha256
+                && frozen_of(&a).ok().flatten().as_ref() == Some(frozen)
+        })
+}
+
+/// The result of a freeze: what was written into the card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FreezeOutcome {
+    pub frozen: Frozen,
+}
+
+/// A git tag name we accept: no leading `-`, no whitespace or ref-special
+/// characters.
+fn valid_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && !tag.starts_with('-')
+        && !tag.contains("..")
+        && tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
+}
+
+/// Freeze `id` in `file`: refuse a card that is already frozen, incomplete or
+/// whose tag already exists; set status `approved`, write the `frozen` block,
+/// then re-read the file and confirm the digest matches. On a mismatch the
+/// file is restored and an error returned. Creating the tag is left to the
+/// user.
+pub fn freeze_card_in_file(
+    id: &str,
+    tag: &str,
+    file: &Path,
+    store: &crate::store::Store,
+    schema: &crate::schema::Schema,
+    project_root: &Path,
+) -> Result<FreezeOutcome, Error> {
+    let fail = |m: String| Error::Validation(m);
+    let card = store
+        .get(id)
+        .ok_or_else(|| fail(format!("no artifact `{id}`")))?;
+    if card.artifact_type != CARD_TYPE {
+        return Err(fail(format!(
+            "`{id}` is a {}, not an {CARD_TYPE}",
+            card.artifact_type
+        )));
+    }
+    if card.fields.contains_key(FROZEN_FIELD) {
+        return Err(fail(format!(
+            "`{id}` is already frozen; a frozen card is never re-frozen: write a new card that supersedes it"
+        )));
+    }
+    let problems = card_problems(card);
+    if !problems.is_empty() {
+        return Err(fail(format!(
+            "`{id}` cannot be frozen: {}",
+            problems.join("; ")
+        )));
+    }
+    if !valid_tag(tag) {
+        return Err(fail(format!("`{tag}` is not an accepted tag name")));
+    }
+    if commit_of(project_root, tag).is_ok() {
+        return Err(fail(format!(
+            "tag `{tag}` already exists; freeze names a new tag, created after the freeze is committed"
+        )));
+    }
+    let judge = path_in(card, "judge").unwrap_or_default();
+    let judge_sha256 = sha_of_file(project_root, &judge).map_err(fail)?;
+
+    let mut approved = card.clone();
+    approved.status = Some("approved".to_string());
+    let frozen = Frozen {
+        tag: tag.to_string(),
+        card_sha256: card_digest(&approved),
+        judge_sha256,
+    };
+
+    let original = std::fs::read_to_string(file)
+        .map_err(|e| fail(format!("cannot read {}: {e}", file.display())))?;
+    let params = crate::mutate::ModifyParams {
+        set_status: Some("approved".to_string()),
+        set_fields: vec![(
+            FROZEN_FIELD.to_string(),
+            format!(
+                "{{tag: \"{}\", card-sha256: \"{}\", judge-sha256: \"{}\"}}",
+                frozen.tag, frozen.card_sha256, frozen.judge_sha256
+            ),
+        )],
+        ..Default::default()
+    };
+    crate::mutate::modify_artifact_in_file(id, &params, file, store, schema)?;
+
+    // Re-read what was written: the digest must survive the round trip.
+    let written = std::fs::read_to_string(file)
+        .map_err(|e| fail(format!("cannot re-read {}: {e}", file.display())))?;
+    if !round_trips(&written, id, &frozen) {
+        let _ = std::fs::write(file, original);
+        return Err(fail(format!(
+            "freezing `{id}` did not round-trip (the written card does not match its digest); the file was restored"
+        )));
+    }
+    Ok(FreezeOutcome { frozen })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CARD: &str = r#"artifacts:
+  - id: EXP-1
+    type: experiment-card
+    title: Does the cache help
+    status: draft
+    fields:
+      question: Does caching cut validate time?
+      prediction: The cached arm is at least 20% faster on every seed.
+      arms:
+        - {id: base, description: no cache, config: base.toml}
+        - {id: cache, description: cache on, config: cache.toml}
+      seeds: [1, 2]
+      metric: wall-ms
+      acceptance-rule: cache arm at least 20% faster on all seeds
+      kill-rule: stop if either arm crashes twice
+      judge: {path: judge.sh}
+    links:
+      - type: informs
+        target: REQ-1
+"#;
+
+    struct Repo {
+        dir: tempfile::TempDir,
+    }
+
+    impl Repo {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let r = Repo { dir };
+            r.git(&["init", "-q"]);
+            r.git(&["config", "user.email", "t@t"]);
+            r.git(&["config", "user.name", "t"]);
+            r.git(&["config", "commit.gpgsign", "false"]);
+            r.git(&["config", "tag.gpgsign", "false"]);
+            r.write("judge.sh", "#!/bin/sh\necho keep\n");
+            r.write("cards.yaml", CARD);
+            r
+        }
+        fn root(&self) -> &Path {
+            self.dir.path()
+        }
+        fn git(&self, args: &[&str]) -> String {
+            let o = Command::new("git")
+                .args(args)
+                .current_dir(self.root())
+                .output()
+                .unwrap();
+            assert!(
+                o.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        }
+        fn write(&self, p: &str, s: &str) {
+            std::fs::write(self.root().join(p), s).unwrap();
+        }
+        fn commit(&self, msg: &str) -> String {
+            self.git(&["add", "-A"]);
+            self.git(&["commit", "-qm", msg]);
+            self.git(&["rev-parse", "HEAD"])
+        }
+        fn load(&self) -> Vec<Artifact> {
+            let mut out = Vec::new();
+            for f in ["cards.yaml", "verdicts.yaml"] {
+                let p = self.root().join(f);
+                if let Ok(s) = std::fs::read_to_string(&p) {
+                    out.extend(crate::formats::generic::parse_generic_yaml(&s, Some(&p)).unwrap());
+                }
+            }
+            out
+        }
+        fn store(&self) -> crate::store::Store {
+            let mut s = crate::store::Store::new();
+            for a in self.load() {
+                s.insert(a).unwrap();
+            }
+            s
+        }
+        fn validate(&self) -> Vec<Diagnostic> {
+            let arts = self.load();
+            validate_experiments(arts.iter(), self.root())
+        }
+        /// Freeze EXP-1 at `tag`, commit and tag; return the tag's commit.
+        fn freeze(&self, tag: &str) -> String {
+            let schema = crate::schema::Schema::merge(&[
+                crate::embedded::load_embedded_schema("common").unwrap(),
+                crate::embedded::load_embedded_schema("experiment").unwrap(),
+            ]);
+            freeze_card_in_file(
+                "EXP-1",
+                tag,
+                &self.root().join("cards.yaml"),
+                &self.store(),
+                &schema,
+                self.root(),
+            )
+            .unwrap();
+            let c = self.commit("freeze");
+            self.git(&["tag", tag]);
+            c
+        }
+        fn verdict(&self, run_commit: &str) {
+            self.write("out.txt", "keep\n");
+            self.write("run-1.json", "{}\n");
+            let s = format!(
+                "artifacts:\n  - id: VERD-1\n    type: experiment-verdict\n    title: v\n    fields:\n      verdict: keep\n      run-commit: \"{run_commit}\"\n      judge-output: {{path: out.txt, sha256: \"{}\"}}\n      evidence:\n        - {{path: run-1.json, sha256: \"{}\"}}\n    links:\n      - type: judges\n        target: EXP-1\n",
+                sha256_hex(b"keep\n"),
+                sha256_hex(b"{}\n"),
+            );
+            self.write("verdicts.yaml", &s);
+        }
+    }
+
+    fn errors(d: &[Diagnostic], rule: &str) -> Vec<String> {
+        d.iter()
+            .filter(|x| x.rule == rule && x.severity == Severity::Error)
+            .map(|x| x.message.clone())
+            .collect()
+    }
+
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_complete_unfrozen_card_validates_clean() {
+        let r = Repo::new();
+        r.commit("init");
+        assert!(r.validate().is_empty(), "{:?}", r.validate());
+    }
+
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_card_needs_prediction_kill_rule_two_arms_and_a_seed() {
+        let r = Repo::new();
+        r.write(
+            "cards.yaml",
+            &CARD
+                .replace(
+                    "      prediction: The cached arm is at least 20% faster on every seed.\n",
+                    "      prediction: \"  \"\n",
+                )
+                .replace("      kill-rule: stop if either arm crashes twice\n", "")
+                .replace(
+                    "        - {id: cache, description: cache on, config: cache.toml}\n",
+                    "",
+                )
+                .replace("seeds: [1, 2]", "seeds: [one]"),
+        );
+        let e = errors(&r.validate(), RULE_CARD);
+        assert_eq!(e.len(), 4, "{e:?}");
+        assert!(e[0].contains("`prediction` is missing or empty"), "{e:?}");
+        assert!(e[1].contains("`kill-rule` is missing or empty"), "{e:?}");
+        assert!(e[2].contains("lists 1 configuration(s)"), "{e:?}");
+        assert!(e[3].contains("at least one integer seed"), "{e:?}");
+    }
+
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_frozen_card_with_a_verdict_from_its_tag_validates_clean() {
+        let r = Repo::new();
+        r.commit("init");
+        let tagged = r.freeze("exp-1");
+        let card = r.load().into_iter().find(|a| a.id == "EXP-1").unwrap();
+        assert_eq!(card.status.as_deref(), Some("approved"));
+        let f = frozen_of(&card).unwrap().unwrap();
+        assert_eq!(f.tag, "exp-1");
+        assert_eq!(f.card_sha256, card_digest(&card));
+        assert_eq!(f.judge_sha256, sha256_hex(b"#!/bin/sh\necho keep\n"));
+        r.verdict(&tagged);
+        assert!(r.validate().is_empty(), "{:?}", r.validate());
+    }
+
+    // Negative control 1 (owner, #1385): an edited frozen card fails validate.
+    // rivet: verifies REQ-430
+    #[test]
+    fn an_edited_frozen_card_fails_validate() {
+        let r = Repo::new();
+        r.commit("init");
+        r.freeze("exp-1");
+        let s = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
+        r.write(
+            "cards.yaml",
+            &s.replace("at least 20% faster on every seed", "at least 10% faster"),
+        );
+        let e = errors(&r.validate(), RULE_FROZEN);
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert!(
+            e[0].contains("frozen card was changed after `rivet experiment freeze`"),
+            "{e:?}"
+        );
+    }
+
+    // rivet: verifies REQ-430
+    #[test]
+    fn re_freezing_or_moving_the_tag_fails_validate() {
+        let r = Repo::new();
+        r.commit("init");
+        r.freeze("exp-1");
+        // Point the frozen block at a later tag, digest unchanged: the runs
+        // would then come from newer code than the card was frozen with.
+        let s = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
+        let moved = s.replace("exp-1", "exp-2");
+        assert_ne!(moved, s, "the frozen block names the tag");
+        r.write("cards.yaml", &moved);
+        r.commit("retag");
+        r.git(&["tag", "exp-2"]);
+        let e = errors(&r.validate(), RULE_FROZEN);
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert!(
+            e[0].contains("tag `exp-2` is not on the commit that froze the card"),
+            "{e:?}"
+        );
+        // Editing the frozen block without committing it differs from the tag.
+        r.write(
+            "cards.yaml",
+            &moved.replace("card-sha256: \"", "card-sha256: \"0"),
+        );
+        let e = errors(&r.validate(), RULE_FROZEN);
+        assert!(
+            e.iter()
+                .any(|m| m.contains("the frozen block differs from the one at tag `exp-2`")),
+            "{e:?}"
+        );
+        // And freeze itself refuses an already-frozen card.
+        let schema = crate::schema::Schema::merge(&[
+            crate::embedded::load_embedded_schema("common").unwrap(),
+            crate::embedded::load_embedded_schema("experiment").unwrap(),
+        ]);
+        let err = freeze_card_in_file(
+            "EXP-1",
+            "exp-3",
+            &r.root().join("cards.yaml"),
+            &r.store(),
+            &schema,
+            r.root(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("already frozen"), "{err}");
+    }
+
+    // Negative control 2 (owner, #1385): a verdict from another commit fails.
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_verdict_whose_run_commit_is_not_the_tag_fails_validate() {
+        let r = Repo::new();
+        r.commit("init");
+        let tagged = r.freeze("exp-1");
+        r.write("later.txt", "x\n");
+        let later = r.commit("later");
+        r.verdict(&later);
+        let e = errors(&r.validate(), RULE_VERDICT);
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert!(
+            e[0].contains(&format!(
+                "run-commit {later} is not the commit of EXP-1's frozen tag `exp-1` ({tagged})"
+            )),
+            "{e:?}"
+        );
+    }
+
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_verdict_on_an_unfrozen_card_or_with_changed_evidence_fails() {
+        let r = Repo::new();
+        let head = r.commit("init");
+        r.verdict(&head);
+        let e = errors(&r.validate(), RULE_VERDICT);
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert!(e[0].contains("judges EXP-1, which is not frozen"), "{e:?}");
+        r.write("run-1.json", "{\"tampered\": 1}\n");
+        let e = errors(&r.validate(), RULE_VERDICT);
+        assert_eq!(e.len(), 2, "{e:?}");
+        assert!(
+            e[0].contains("`evidence` file `run-1.json` does not match its sha256"),
+            "{e:?}"
+        );
+    }
+
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_changed_judge_or_missing_tag_fails_validate() {
+        let r = Repo::new();
+        r.commit("init");
+        r.freeze("exp-1");
+        r.write("judge.sh", "#!/bin/sh\necho tie\n");
+        let e = errors(&r.validate(), RULE_FROZEN);
+        assert_eq!(
+            e,
+            vec!["judge `judge.sh` was changed after freezing".to_string()]
+        );
+        r.write("judge.sh", "#!/bin/sh\necho keep\n");
+        r.git(&["tag", "-d", "exp-1"]);
+        let e = errors(&r.validate(), RULE_FROZEN);
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert!(
+            e[0].starts_with("frozen tag `exp-1`: `exp-1` names no commit"),
+            "{e:?}"
+        );
+    }
+
+    // rivet: verifies REQ-430
+    #[test]
+    fn freeze_refuses_an_incomplete_card_an_existing_tag_and_a_bad_tag_name() {
+        let r = Repo::new();
+        r.commit("init");
+        let schema = crate::schema::Schema::merge(&[
+            crate::embedded::load_embedded_schema("common").unwrap(),
+            crate::embedded::load_embedded_schema("experiment").unwrap(),
+        ]);
+        let file = r.root().join("cards.yaml");
+        r.git(&["tag", "taken"]);
+        let e = freeze_card_in_file("EXP-1", "taken", &file, &r.store(), &schema, r.root())
+            .unwrap_err();
+        assert!(e.to_string().contains("tag `taken` already exists"), "{e}");
+        let e =
+            freeze_card_in_file("EXP-1", "-x", &file, &r.store(), &schema, r.root()).unwrap_err();
+        assert!(e.to_string().contains("not an accepted tag name"), "{e}");
+        r.write(
+            "cards.yaml",
+            &CARD.replace("      kill-rule: stop if either arm crashes twice\n", ""),
+        );
+        let e = freeze_card_in_file("EXP-1", "exp-1", &file, &r.store(), &schema, r.root())
+            .unwrap_err();
+        assert!(
+            e.to_string().contains("`kill-rule` is missing or empty"),
+            "{e}"
+        );
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("frozen"));
+    }
+
+    // rivet: verifies REQ-430
+    #[test]
+    fn supersedes_must_name_a_frozen_card() {
+        let r = Repo::new();
+        let second = CARD
+            .replace("artifacts:\n", "")
+            .replace("EXP-1", "EXP-2")
+            .replace(
+                "        target: REQ-1\n",
+                "        target: REQ-1\n      - type: supersedes\n        target: EXP-1\n",
+            );
+        r.write("cards.yaml", &format!("{CARD}{second}"));
+        r.commit("init");
+        let e = errors(&r.validate(), RULE_CARD);
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert!(
+            e[0].contains("supersedes EXP-1, which is not frozen"),
+            "{e:?}"
+        );
+    }
+
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_changed_held_out_file_or_a_malformed_frozen_block_fails_validate() {
+        let r = Repo::new();
+        r.write("held.csv", "a,b\n");
+        let held = format!(
+            "      judge: {{path: judge.sh}}\n      held-out: {{path: held.csv, sha256: \"{}\", open-after: after-verdict}}\n",
+            sha256_hex(b"a,b\n")
+        );
+        r.write(
+            "cards.yaml",
+            &CARD.replace("      judge: {path: judge.sh}\n", &held),
+        );
+        r.commit("init");
+        r.freeze("exp-1");
+        assert!(r.validate().is_empty(), "{:?}", r.validate());
+        r.write("held.csv", "a,b,c\n");
+        let e = errors(&r.validate(), RULE_FROZEN);
+        assert_eq!(
+            e,
+            vec!["held-out `held.csv` does not match its sha256".to_string()]
+        );
+
+        let s = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
+        let start = s.find("frozen:").unwrap();
+        let end = start + s[start..].find('\n').unwrap();
+        r.write(
+            "cards.yaml",
+            &format!("{}frozen: {{tag: \"exp-1\"}}{}", &s[..start], &s[end..]),
+        );
+        let e = errors(&r.validate(), RULE_FROZEN);
+        assert_eq!(
+            e,
+            vec!["frozen card: `frozen.card-sha256` is missing or not a string".to_string()]
+        );
+    }
+
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_verdict_entry_without_path_and_sha256_or_without_evidence_fails() {
+        let r = Repo::new();
+        r.commit("init");
+        let tagged = r.freeze("exp-1");
+        r.verdict(&tagged);
+        let p = r.root().join("verdicts.yaml");
+        let s = std::fs::read_to_string(&p).unwrap();
+        let start = s.find("      evidence:").unwrap();
+        let end = s.find("    links:").unwrap();
+        let mangled = s.replace("{path: out.txt, sha256:", "{file: out.txt, sha256:");
+        r.write(
+            "verdicts.yaml",
+            &format!("{}{}", &mangled[..start], &mangled[end..]),
+        );
+        let e = errors(&r.validate(), RULE_VERDICT);
+        assert_eq!(
+            e,
+            vec![
+                "`judge-output`: each entry needs a `path` and a `sha256` string".to_string(),
+                "`evidence`: lists no run evidence".to_string(),
+            ]
+        );
+        // A run-commit that names nothing is refused, not skipped.
+        r.verdict("not-a-commit");
+        let e = errors(&r.validate(), RULE_VERDICT);
+        assert_eq!(
+            e,
+            vec!["run-commit: `not-a-commit` names no commit in this repository".to_string()]
+        );
+    }
+
+    #[test]
+    fn tag_names_and_revisions_are_checked_before_git_sees_them() {
+        for ok in ["exp-1", "exp/v1.2", "a_b"] {
+            assert!(valid_tag(ok), "{ok}");
+        }
+        for bad in ["", "-x", "a..b", "a b", "a~1", "a:b"] {
+            assert!(!valid_tag(bad), "{bad}");
+        }
+        let r = Repo::new();
+        let head = r.commit("init");
+        assert_eq!(commit_of(r.root(), "HEAD").unwrap(), head);
+        assert!(
+            commit_of(r.root(), "--all")
+                .unwrap_err()
+                .contains("is not a revision")
+        );
+        assert!(commit_of(r.root(), "nope").is_err());
+        assert_eq!(
+            relative_to(r.root(), &r.root().join("cards.yaml")),
+            PathBuf::from("cards.yaml")
+        );
+        let canon = r.root().canonicalize().unwrap().join("cards.yaml");
+        assert_eq!(relative_to(r.root(), &canon), PathBuf::from("cards.yaml"));
+        assert_eq!(
+            relative_to(r.root(), Path::new("x/y.yaml")),
+            PathBuf::from("x/y.yaml")
+        );
+    }
+
+    // rivet: verifies REQ-430
+    #[test]
+    fn freeze_refuses_a_non_card_and_an_unknown_id() {
+        let r = Repo::new();
+        r.commit("init");
+        let schema = crate::schema::Schema::merge(&[
+            crate::embedded::load_embedded_schema("common").unwrap(),
+            crate::embedded::load_embedded_schema("experiment").unwrap(),
+        ]);
+        let file = r.root().join("cards.yaml");
+        let e =
+            freeze_card_in_file("EXP-9", "t", &file, &r.store(), &schema, r.root()).unwrap_err();
+        assert!(e.to_string().contains("no artifact `EXP-9`"), "{e}");
+        r.write(
+            "cards.yaml",
+            &CARD.replace("type: experiment-card", "type: requirement"),
+        );
+        let e =
+            freeze_card_in_file("EXP-1", "t", &file, &r.store(), &schema, r.root()).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("is a requirement, not an experiment-card"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn round_trip_needs_both_the_digest_and_the_frozen_block() {
+        let r = Repo::new();
+        r.commit("init");
+        r.freeze("exp-1");
+        let written = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
+        let card = r.load().into_iter().find(|a| a.id == "EXP-1").unwrap();
+        let f = frozen_of(&card).unwrap().unwrap();
+        assert!(round_trips(&written, "EXP-1", &f));
+        let other_tag = Frozen {
+            tag: "exp-2".into(),
+            ..f.clone()
+        };
+        assert!(
+            !round_trips(&written, "EXP-1", &other_tag),
+            "digest matches, block does not"
+        );
+        let other_digest = Frozen {
+            card_sha256: "0".repeat(64),
+            ..f.clone()
+        };
+        assert!(
+            !round_trips(&written, "EXP-1", &other_digest),
+            "block written, digest differs"
+        );
+        assert!(!round_trips(&written, "EXP-9", &f));
+    }
+
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_card_that_supersedes_a_frozen_card_validates_clean() {
+        let r = Repo::new();
+        r.commit("init");
+        r.freeze("exp-1");
+        let frozen = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
+        let second = CARD
+            .replace("artifacts:\n", "")
+            .replace("EXP-1", "EXP-2")
+            .replace("seeds: [1, 2]", "seeds: [1, 2, 3]")
+            .replace(
+                "        target: REQ-1\n",
+                "        target: REQ-1\n      - type: supersedes\n        target: EXP-1\n",
+            );
+        r.write("cards.yaml", &format!("{frozen}{second}"));
+        assert!(r.validate().is_empty(), "{:?}", r.validate());
+    }
+
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_judge_that_differs_at_the_tag_fails_validate() {
+        let r = Repo::new();
+        r.commit("init");
+        // Freeze with an uncommitted judge edit, then commit only the card:
+        // the tag holds the old judge, the working tree the frozen one.
+        r.write("judge.sh", "#!/bin/sh\necho tie\n");
+        let schema = crate::schema::Schema::merge(&[
+            crate::embedded::load_embedded_schema("common").unwrap(),
+            crate::embedded::load_embedded_schema("experiment").unwrap(),
+        ]);
+        freeze_card_in_file(
+            "EXP-1",
+            "exp-1",
+            &r.root().join("cards.yaml"),
+            &r.store(),
+            &schema,
+            r.root(),
+        )
+        .unwrap();
+        r.git(&["commit", "-qm", "freeze", "--", "cards.yaml"]);
+        r.git(&["tag", "exp-1"]);
+        let e = errors(&r.validate(), RULE_FROZEN);
+        assert_eq!(
+            e,
+            vec!["judge `judge.sh` at tag `exp-1` does not match judge-sha256".to_string()]
+        );
+    }
+
+    // rivet: verifies REQ-430
+    #[test]
+    fn an_empty_evidence_list_fails_validate() {
+        let r = Repo::new();
+        r.commit("init");
+        let tagged = r.freeze("exp-1");
+        r.verdict(&tagged);
+        let p = r.root().join("verdicts.yaml");
+        let s = std::fs::read_to_string(&p).unwrap();
+        let start = s.find("      evidence:").unwrap();
+        let end = s.find("    links:").unwrap();
+        r.write(
+            "verdicts.yaml",
+            &format!("{}      evidence: []\n{}", &s[..start], &s[end..]),
+        );
+        let e = errors(&r.validate(), RULE_VERDICT);
+        assert_eq!(e, vec!["`evidence`: lists no run evidence".to_string()]);
+    }
+
+    #[test]
+    fn card_digest_ignores_frozen_and_provenance_only() {
+        let a = crate::formats::generic::parse_generic_yaml(CARD, None)
+            .unwrap()
+            .remove(0);
+        let mut b = a.clone();
+        b.fields
+            .insert(FROZEN_FIELD.into(), rivet_yaml::Value::String("x".into()));
+        b.provenance = Some(crate::model::Provenance {
+            created_by: "ai-assisted".into(),
+            model: None,
+            session_id: None,
+            timestamp: None,
+            reviewed_by: None,
+            federation: None,
+        });
+        assert_eq!(card_digest(&a), card_digest(&b));
+        b.status = Some("approved".into());
+        assert_ne!(card_digest(&a), card_digest(&b));
+    }
+}

@@ -55,6 +55,7 @@ pub mod document;
 pub mod embed;
 pub mod embedded;
 pub mod error;
+pub mod experiment;
 pub mod export;
 pub mod externals;
 pub mod feature_model;
