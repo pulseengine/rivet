@@ -142,7 +142,10 @@ pub fn card_problems(card: &Artifact) -> Vec<String> {
 fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     // Colour and path quoting change git's output; force both off so a
     // user's config cannot make a path or a sha unreadable here.
+    // `--no-replace-objects`: a `refs/replace/` entry would make a tag's
+    // commit show another tree.
     let out = Command::new("git")
+        .arg("--no-replace-objects")
         .arg("-C")
         .arg(root)
         .args(["-c", "color.ui=never", "-c", "core.quotePath=false"])
@@ -220,7 +223,7 @@ impl<'r> TagScan<'r> {
     fn new(root: &'r Path, sources: &[String]) -> Self {
         TagScan {
             root,
-            sources: sources.to_vec(),
+            sources: sources.iter().map(|s| source_in_repo(root, s)).collect(),
             tags: None,
             blobs: BTreeMap::new(),
         }
@@ -290,7 +293,14 @@ impl<'r> TagScan<'r> {
         let mut listings: BTreeMap<String, Result<Vec<u8>, String>> = BTreeMap::new();
         for (tag, object) in tags {
             let root = self.root;
-            let sources = &self.sources;
+            // Today's sources and the ones the tag's own rivet.yaml named,
+            // so moving the cards to a new source path does not hide them.
+            let mut sources = self.sources.clone();
+            for s in sources_at(root, &object) {
+                if !sources.contains(&s) {
+                    sources.push(s);
+                }
+            }
             let listing = listings.entry(object.clone()).or_insert_with(|| {
                 let mut args: Vec<&str> = vec!["ls-tree", "-r", "-z", object.as_str(), "--"];
                 args.extend(sources.iter().map(String::as_str));
@@ -314,7 +324,12 @@ impl<'r> TagScan<'r> {
                 let (Some(_mode), Some(kind), Some(oid)) = (m.next(), m.next(), m.next()) else {
                     continue;
                 };
-                if kind != "blob" || !(path.ends_with(".yaml") || path.ends_with(".yml")) {
+                // A directory source loads its .yaml/.yml files; a file
+                // source loads that file whatever its extension.
+                let loaded = path.ends_with(".yaml")
+                    || path.ends_with(".yml")
+                    || sources.iter().any(|s| s == path);
+                if kind != "blob" || !loaded {
                     continue;
                 }
                 let root = self.root;
@@ -350,8 +365,20 @@ impl<'r> TagScan<'r> {
 /// parse.
 fn frozen_in_blob(root: &Path, oid: &str) -> Result<Vec<(String, Frozen)>, String> {
     let bytes = git(root, &["cat-file", "blob", oid])?;
-    let arts = crate::formats::generic::parse_generic_yaml(&String::from_utf8_lossy(&bytes), None)
-        .map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&bytes);
+    let arts = match crate::formats::generic::parse_generic_yaml(&text, None) {
+        Ok(a) => a,
+        // YAML that is not an artifact file (bindings.yaml,
+        // feature-model.yaml, variants/*.yaml) is skipped by the loader too,
+        // so it holds no card and no freeze.
+        Err(_)
+            if crate::formats::generic::classify_skip(&text)
+                == crate::formats::generic::SkipKind::NotArtifactFile =>
+        {
+            return Ok(Vec::new());
+        }
+        Err(e) => return Err(e.to_string()),
+    };
     Ok(arts
         .into_iter()
         .filter_map(|a| match frozen_of(&a) {
@@ -359,6 +386,54 @@ fn frozen_in_blob(root: &Path, oid: &str) -> Result<Vec<(String, Frozen)>, Strin
             _ => None,
         })
         .collect())
+}
+
+/// A source path as the repository names it, relative to `root`: `./` and
+/// trailing slashes dropped, and a symlinked directory resolved to its
+/// target, since git stores the link, not the files behind it.
+fn source_in_repo(root: &Path, source: &str) -> String {
+    if let (Ok(r), Ok(p)) = (root.canonicalize(), root.join(source).canonicalize()) {
+        if let Ok(rel) = p.strip_prefix(&r) {
+            let s = rel.to_string_lossy().to_string();
+            return if s.is_empty() { ".".to_string() } else { s };
+        }
+    }
+    trim_source(source)
+}
+
+/// `./` and trailing slashes dropped; the empty path is `.`.
+fn trim_source(source: &str) -> String {
+    let t = source.trim_start_matches("./").trim_end_matches('/');
+    if t.is_empty() {
+        ".".to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+/// The generic-yaml source paths the `rivet.yaml` committed at `object`
+/// named. Read as plain YAML, so an older config shape still yields its
+/// sources; none when the file is absent or unreadable.
+fn sources_at(root: &Path, object: &str) -> Vec<String> {
+    let Ok(bytes) = file_at(root, object, Path::new("rivet.yaml")) else {
+        return Vec::new();
+    };
+    let Ok(v) = rivet_yaml::from_str::<rivet_yaml::Value>(&String::from_utf8_lossy(&bytes)) else {
+        return Vec::new();
+    };
+    let Some(rivet_yaml::Value::Sequence(list)) = v.get("sources") else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter(|s| {
+            matches!(
+                s.get("format").and_then(|f| f.as_str()),
+                Some("generic" | "generic-yaml")
+            )
+        })
+        .filter_map(|s| s.get("path").and_then(|p| p.as_str()))
+        .map(trim_source)
+        .collect()
 }
 
 /// The paths of a project's generic-yaml sources, where experiment cards
@@ -373,13 +448,15 @@ pub fn generic_yaml_sources(sources: &[crate::model::SourceConfig]) -> Vec<Strin
 
 /// `path` relative to `root` (for `git show <rev>:./<rel>`).
 fn relative_to(root: &Path, path: &Path) -> PathBuf {
-    if let Ok(r) = path.strip_prefix(root) {
-        return r.to_path_buf();
-    }
+    // Canonical first: a card reached through a symlinked source directory
+    // is committed under the link's target.
     if let (Ok(cr), Ok(cp)) = (root.canonicalize(), path.canonicalize()) {
         if let Ok(r) = cp.strip_prefix(&cr) {
             return r.to_path_buf();
         }
+    }
+    if let Ok(r) = path.strip_prefix(root) {
+        return r.to_path_buf();
     }
     path.to_path_buf()
 }
@@ -1560,6 +1637,168 @@ mod tests {
             vec!["artifacts".to_string(), "legacy".to_string()]
         );
         assert!(generic_yaml_sources(&[]).is_empty());
+    }
+
+    fn experiment_schema() -> crate::schema::Schema {
+        crate::schema::Schema::merge(&[
+            crate::embedded::load_embedded_schema("common").unwrap(),
+            crate::embedded::load_embedded_schema("experiment").unwrap(),
+        ])
+    }
+
+    fn load_file(path: &Path) -> Vec<Artifact> {
+        crate::formats::generic::parse_generic_yaml(
+            &std::fs::read_to_string(path).unwrap(),
+            Some(path),
+        )
+        .unwrap()
+    }
+
+    fn store_of(arts: Vec<Artifact>) -> crate::store::Store {
+        let mut store = crate::store::Store::new();
+        for a in arts {
+            store.insert(a).unwrap();
+        }
+        store
+    }
+
+    /// Sixth-review false error: YAML that is not an artifact file
+    /// (bindings.yaml) under a source path at a tag is skipped, as the
+    /// loader skips it, instead of failing validate.
+    // rivet: verifies REQ-430
+    #[test]
+    fn non_artifact_yaml_at_a_tag_is_not_an_error() {
+        let r = Repo::new();
+        r.write(
+            "bindings.yaml",
+            "bindings:\n  - feature: a\n    artifacts: [REQ-1]\n",
+        );
+        // Not a .yaml file and not a file source: the loader never reads it.
+        r.write("notes.txt", "artifacts: [\n");
+        r.commit("init");
+        r.git(&["tag", "v0.1.0"]);
+        assert!(
+            errors(&r.validate(), RULE_FROZEN).is_empty(),
+            "{:?}",
+            r.validate()
+        );
+        r.freeze("exp-1");
+        assert!(r.validate().is_empty(), "{:?}", r.validate());
+    }
+
+    /// Sixth-review counterexample: a single-file source loads whatever its
+    /// extension, so the scan reads it too.
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_single_file_source_with_any_extension_is_scanned() {
+        let r = Repo::new();
+        assert_eq!(
+            unfreeze_in(&r, ".", "cards.txt", &["cards.txt"]),
+            vec![UNFROZEN]
+        );
+    }
+
+    /// Sixth-review counterexample: moving the cards to a new source path
+    /// after the freeze. The tag's own rivet.yaml still names the old path,
+    /// so the freeze recorded there is found.
+    // rivet: verifies REQ-430
+    #[test]
+    fn moving_the_sources_does_not_hide_a_recorded_freeze() {
+        let r = Repo::new();
+        r.write("cards.yaml", "artifacts: []\n");
+        let config = |dir: &str| {
+            format!(
+                "project:\n  name: p\n  schemas: [common, experiment]\nsources:\n  - path: {dir}\n    format: generic-yaml\n"
+            )
+        };
+        r.write("rivet.yaml", &config("artifacts"));
+        std::fs::create_dir_all(r.root().join("artifacts")).unwrap();
+        let old = r.root().join("artifacts/cards.yaml");
+        std::fs::write(&old, CARD).unwrap();
+        r.commit("init");
+        freeze_card_in_file(
+            "EXP-1",
+            "exp-1",
+            &old,
+            &store_of(load_file(&old)),
+            &experiment_schema(),
+            r.root(),
+            &["artifacts".to_string()],
+        )
+        .unwrap();
+        r.commit("freeze");
+        r.git(&["tag", "exp-1"]);
+        r.git(&["mv", "artifacts", "exps"]);
+        r.write("rivet.yaml", &config("exps"));
+        let new = r.root().join("exps/cards.yaml");
+        std::fs::write(&new, CARD).unwrap();
+        r.commit("move and unfreeze");
+        let arts = load_file(&new);
+        assert_eq!(
+            errors(
+                &validate_experiments(arts.iter(), r.root(), Some(&["exps".to_string()])),
+                RULE_FROZEN
+            ),
+            vec![UNFROZEN]
+        );
+    }
+
+    /// Sixth-review counterexample: `git replace` makes a tag's commit show
+    /// another tree. Git runs with --no-replace-objects, so the tag's own
+    /// tree is read.
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_replace_ref_does_not_change_what_a_tag_records() {
+        let r = Repo::new();
+        r.commit("init");
+        let frozen_at = r.freeze("exp-1");
+        r.write("cards.yaml", CARD);
+        let draft = r.commit("back to the draft");
+        r.git(&["replace", &frozen_at, &draft]);
+        assert_eq!(errors(&r.validate(), RULE_FROZEN), vec![UNFROZEN]);
+    }
+
+    /// Sixth-review false error: a source reached through a symlinked
+    /// directory is committed under the link's target, and is read there.
+    // rivet: verifies REQ-430
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_source_directory_is_read_through_its_target() {
+        let r = Repo::new();
+        r.write("cards.yaml", "artifacts: []\n");
+        std::fs::create_dir_all(r.root().join("real")).unwrap();
+        std::os::unix::fs::symlink("real", r.root().join("link")).unwrap();
+        let via_link = r.root().join("link/cards.yaml");
+        std::fs::write(&via_link, CARD).unwrap();
+        r.commit("init");
+        let sources = ["link".to_string()];
+        freeze_card_in_file(
+            "EXP-1",
+            "exp-1",
+            &via_link,
+            &store_of(load_file(&via_link)),
+            &experiment_schema(),
+            r.root(),
+            &sources,
+        )
+        .unwrap();
+        let c = r.commit("freeze");
+        r.git(&["tag", "exp-1"]);
+        r.verdict(&c);
+        let mut arts = load_file(&via_link);
+        arts.extend(load_file(&r.root().join("verdicts.yaml")));
+        let d = validate_experiments(arts.iter(), r.root(), Some(&sources));
+        assert!(d.is_empty(), "{d:?}");
+        std::fs::write(&via_link, CARD).unwrap();
+        r.commit("back to the draft");
+        let arts = load_file(&via_link);
+        assert_eq!(
+            errors(
+                &validate_experiments(arts.iter(), r.root(), Some(&sources)),
+                RULE_FROZEN
+            ),
+            vec![UNFROZEN]
+        );
     }
 
     /// `run-commit` must be a full sha: `HEAD` or a short sha resolves today

@@ -78,16 +78,20 @@ From then on `rivet validate` reports `experiment-frozen` errors when:
   side parent included), so the tag is not on the freeze commit (it was
   moved one commit later, or the card re-frozen in the next commit);
 - a freeze that any tag records is no longer in place: at every tag, rivet
-  parses each `.yaml`/`.yml` file under the project's generic-yaml sources,
-  and each card there whose `frozen` block names that tag must still exist,
+  parses the files the loader would load from the project's generic-yaml
+  sources (today's, and the ones the tag's own `rivet.yaml` named), and
+  each card there whose `frozen` block names that tag must still exist,
   still be an `experiment-card`, and still carry exactly that `frozen`
   block. So a removed `frozen` block, a second freeze under a new tag, a
-  changed type, a changed id and a removed card all fail. A source file
-  that does not parse at some tag is an error too, since a freeze in it
-  could not be checked, and `freeze` refuses until it is resolved. This scan
-  runs only when the project loads the `experiment` schema; each tagged
-  commit costs one `git ls-tree`, and each distinct file version is parsed
-  once;
+  changed type, a changed id, a removed card and a moved source path all
+  fail. YAML that is not an artifact file (`bindings.yaml`,
+  `feature-model.yaml`) is skipped, as the loader skips it; a malformed
+  artifact file at a tag is an error, since a freeze in it could not be
+  checked, and `freeze` refuses until it is resolved. Git runs without
+  replace objects, so `git replace` does not change what a tag shows. This
+  scan runs only when the project loads the `experiment` schema; each
+  tagged commit costs one `git ls-tree`, and each distinct file version is
+  parsed once;
 - the judge script at the tag or in the working tree does not match
   `judge-sha256`;
 - a `held-out` file does not match its `sha256`.
@@ -130,9 +134,9 @@ an evidence file is missing or does not match its sha256.
   tag, since runs must come from the tag's commit.
 - Who read a held-out file, and when, is not visible to rivet; only the
   file's integrity is checked.
-- rivet reads the refs of the local clone. Deleting a tag, re-pointing it
-  with `git tag -f`, or rewriting refs by hand hides the freeze it
-  recorded. Push signed tags, so that the remote keeps the record.
+- rivet reads the tag refs of the local clone. Deleting a tag,
+  re-pointing it with `git tag -f`, or rewriting tag refs by hand hides the
+  freeze it recorded. Push signed tags, so that the remote keeps the record.
 - A frozen card stays in the file it was frozen in: at the tag it is read
   from its current path, so moving it to another file fails validate.
 - The checks run in `rivet validate` on the command line. They need git and

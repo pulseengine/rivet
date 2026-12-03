@@ -374,7 +374,7 @@ pub fn is_artifacts_key_near_miss(key: &str) -> bool {
 ///    in a single-key file, names an artifact family (`requirements:`)
 ///    -> [`SkipKind::NearMissKey`].
 /// 4. Anything else -> [`SkipKind::NotArtifactFile`] (F2b — skip silently).
-fn classify_skip(content: &str) -> SkipKind {
+pub(crate) fn classify_skip(content: &str) -> SkipKind {
     let value: rivet_yaml::Value = match rivet_yaml::from_str(content) {
         Ok(v) => v,
         // Case 1: not valid YAML at all.
