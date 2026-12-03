@@ -200,15 +200,46 @@ fn frozen_before(root: &Path, commit: &str, rel: &Path, id: &str) -> bool {
     })
 }
 
+/// Where the freeze scan looks for cards at each tag: the project's name
+/// and its generic-yaml source paths, relative to the project root.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExperimentScope {
+    pub project_name: String,
+    pub sources: Vec<String>,
+}
+
+impl ExperimentScope {
+    /// A scope with no project name over `sources` (tests).
+    #[cfg(test)]
+    fn of(sources: &[&str]) -> Self {
+        ExperimentScope {
+            project_name: String::new(),
+            sources: sources.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    /// The scope of a loaded project: its name and generic-yaml sources.
+    pub fn of_config(config: &crate::model::ProjectConfig) -> Self {
+        ExperimentScope {
+            project_name: config.project.name.clone(),
+            sources: generic_yaml_sources(&config.sources),
+        }
+    }
+}
+
 /// The repository's tags and the freezes they record, read once per run.
 struct TagScan<'r> {
     root: &'r Path,
-    /// The project's generic-yaml source paths, relative to `root`: where
-    /// cards live, and so where freezes are looked for at each tag.
-    sources: Vec<String>,
-    tags: Option<Vec<(String, String)>>,
+    scope: ExperimentScope,
+    /// (repository top, project path within it), `None` outside a
+    /// repository, or why git could not say.
+    repo: Option<Result<Option<(PathBuf, String)>, String>>,
+    /// (tag, commit or tree it peels to), or why the tags could not be read.
+    tags: Option<Result<Vec<(String, String)>, String>>,
     /// Frozen artifacts per blob, or why the blob does not parse.
     blobs: BTreeMap<String, Result<Vec<(String, Frozen)>, String>>,
+    /// (project name, generic-yaml sources) of a `rivet.yaml` blob.
+    configs: BTreeMap<String, (String, Vec<String>)>,
 }
 
 /// A freeze a tag records: the card `id` as committed at tag `tag` carries
@@ -219,40 +250,80 @@ struct Recorded {
     frozen: Frozen,
 }
 
+/// One blob of a tree listing: (blob id, path from the repository top).
+type Entry = (String, String);
+
 impl<'r> TagScan<'r> {
-    fn new(root: &'r Path, sources: &[String]) -> Self {
+    fn new(root: &'r Path, scope: &ExperimentScope) -> Self {
         TagScan {
             root,
-            sources: sources.iter().map(|s| source_in_repo(root, s)).collect(),
+            scope: scope.clone(),
+            repo: None,
             tags: None,
             blobs: BTreeMap::new(),
+            configs: BTreeMap::new(),
         }
     }
 
-    /// (tag name, object it points at, peeled) for every tag, exactly as
-    /// git stores the ref name. A symbolic ref under `refs/tags/` is not a
-    /// tag and is skipped.
-    fn tags(&mut self) -> &[(String, String)] {
+    fn repo(&mut self) -> Result<Option<(PathBuf, String)>, String> {
         let root = self.root;
-        self.tags.get_or_insert_with(|| {
-            let fmt = "--format=%(refname)%00%(symref)%00%(objectname)%00%(*objectname)";
-            let Ok(out) = git(root, &["for-each-ref", fmt, "refs/tags"]) else {
-                return Vec::new();
-            };
-            String::from_utf8_lossy(&out)
-                .lines()
-                .filter_map(|l| {
-                    let mut f = l.split('\0');
-                    let tag = f.next()?.strip_prefix("refs/tags/")?.to_string();
-                    if !f.next()?.is_empty() {
-                        return None; // symbolic ref
+        self.repo
+            .get_or_insert_with(|| {
+                match git(root, &["rev-parse", "--show-toplevel", "--show-prefix"]) {
+                    Ok(out) => {
+                        let out = String::from_utf8_lossy(&out).to_string();
+                        let mut l = out.lines();
+                        let top = PathBuf::from(l.next().unwrap_or_default());
+                        let prefix = l.next().unwrap_or_default().trim_end_matches('/');
+                        Ok(Some((top, prefix.to_string())))
                     }
-                    let object = f.next()?;
-                    let peeled = f.next().filter(|p| !p.is_empty()).unwrap_or(object);
-                    Some((tag, peeled.to_string()))
-                })
-                .collect()
-        })
+                    // Outside a repository there are no tags, so nothing is
+                    // recorded. Any other failure (git missing, a refused
+                    // repository) is reported: the scan cannot vouch for it.
+                    Err(e)
+                        if e.contains(
+                            "not a git repository (or any of the parent directories)",
+                        ) =>
+                    {
+                        Ok(None)
+                    }
+                    Err(e) => Err(e),
+                }
+            })
+            .clone()
+    }
+
+    /// (tag name, commit or tree it peels to) for every tag, exactly as git
+    /// stores the ref name. A symbolic ref under `refs/tags/` is not a tag,
+    /// and a tag of a blob holds no files; both are skipped.
+    fn tags(&mut self) -> Result<Vec<(String, String)>, String> {
+        let root = self.root;
+        self.tags
+            .get_or_insert_with(|| {
+                let fmt = "--format=%(refname)%00%(symref)%00%(objectname)%00%(objecttype)%00%(*objectname)%00%(*objecttype)";
+                let out = git(root, &["for-each-ref", fmt, "refs/tags"])?;
+                Ok(String::from_utf8_lossy(&out)
+                    .lines()
+                    .filter_map(|l| {
+                        let f: Vec<&str> = l.split('\0').collect();
+                        let [name, symref, object, kind, peeled, peeled_kind] = f[..] else {
+                            return None;
+                        };
+                        let tag = name.strip_prefix("refs/tags/")?;
+                        if !symref.is_empty() {
+                            return None; // symbolic ref
+                        }
+                        let (object, kind) = if peeled.is_empty() {
+                            (object, kind)
+                        } else {
+                            (peeled, peeled_kind)
+                        };
+                        matches!(kind, "commit" | "tree")
+                            .then(|| (tag.to_string(), object.to_string()))
+                    })
+                    .collect())
+            })
+            .clone()
     }
 
     /// The commit tag `tag` names. Only a tag whose stored ref name is
@@ -268,75 +339,132 @@ impl<'r> TagScan<'r> {
         let root = self.root;
         let object = self
             .tags()
-            .iter()
+            .map_err(|_| not_a_tag())?
+            .into_iter()
             .find(|(t, _)| t == tag)
-            .map(|(_, o)| o.clone())
+            .map(|(_, o)| o)
             .ok_or_else(not_a_tag)?;
         commit_of(root, &object).map_err(|_| not_a_tag())
     }
 
-    /// Every freeze any tag records, whatever the card's type or state
-    /// now: at each tag, every `.yaml`/`.yml` file under the project's
-    /// generic-yaml sources is parsed (each blob once), and each artifact
-    /// whose `frozen` block names that tag is a recorded freeze. A file that
-    /// cannot be listed or parsed at a tag is returned as an error rather
-    /// than skipped, so the check fails closed.
+    /// (project name, generic-yaml sources) of the `rivet.yaml` in blob
+    /// `oid`, read as plain YAML so an older config shape still yields them.
+    fn config(&mut self, oid: &str) -> (String, Vec<String>) {
+        let root = self.root;
+        self.configs
+            .entry(oid.to_string())
+            .or_insert_with(|| {
+                let v = git(root, &["cat-file", "blob", oid]).ok().and_then(|b| {
+                    rivet_yaml::from_str::<rivet_yaml::Value>(&String::from_utf8_lossy(&b)).ok()
+                });
+                let Some(v) = v else {
+                    return (String::new(), Vec::new());
+                };
+                let name = v
+                    .get("project")
+                    .and_then(|p| p.get("name"))
+                    .and_then(|n| n.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let sources = match v.get("sources") {
+                    Some(rivet_yaml::Value::Sequence(list)) => list
+                        .iter()
+                        .filter(|s| {
+                            matches!(
+                                s.get("format").and_then(|f| f.as_str()),
+                                Some("generic" | "generic-yaml")
+                            )
+                        })
+                        .filter_map(|s| s.get("path").and_then(|p| p.as_str()))
+                        .map(trim_source)
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                (name, sources)
+            })
+            .clone()
+    }
+
+    /// Every freeze any tag records, whatever the card's type or state now,
+    /// and wherever the project sat in the repository then. At each tag the
+    /// whole tree is listed once; the project's sources there are today's
+    /// sources, plus those of every `rivet.yaml` at the project's current
+    /// path or naming this project; every file the loader would load from
+    /// them is parsed (each blob once), and each artifact whose `frozen`
+    /// block names that tag is a recorded freeze. Anything that cannot be
+    /// read is returned as an error rather than skipped, so the check fails
+    /// closed.
     fn recorded(&mut self) -> (Vec<Recorded>, Vec<String>) {
-        let tags = self.tags().to_vec();
         let mut out: Vec<Recorded> = Vec::new();
         let mut errors: Vec<String> = Vec::new();
-        if self.sources.is_empty() {
-            return (out, errors);
-        }
-        // The listing per tagged object, made once however many tags
-        // point at it.
-        let mut listings: BTreeMap<String, Result<Vec<u8>, String>> = BTreeMap::new();
-        for (tag, object) in tags {
-            let root = self.root;
-            // Today's sources and the ones the tag's own rivet.yaml named,
-            // so moving the cards to a new source path does not hide them.
-            let mut sources = self.sources.clone();
-            for s in sources_at(root, &object) {
-                if !sources.contains(&s) {
-                    sources.push(s);
-                }
+        let (top, prefix) = match self.repo() {
+            Ok(Some(r)) => r,
+            Ok(None) => return (out, errors),
+            Err(e) => {
+                errors.push(format!(
+                    "cannot read the git repository, so recorded freezes cannot be checked: {e}"
+                ));
+                return (out, errors);
             }
-            let listing = listings.entry(object.clone()).or_insert_with(|| {
-                let mut args: Vec<&str> = vec!["ls-tree", "-r", "-z", object.as_str(), "--"];
-                args.extend(sources.iter().map(String::as_str));
-                git(root, &args)
-            });
-            let listing = match listing {
-                Ok(l) => l.clone(),
+        };
+        let tags = match self.tags() {
+            Ok(t) => t,
+            Err(e) => {
+                errors.push(format!(
+                    "cannot list the repository's tags, so recorded freezes cannot be checked: {e}"
+                ));
+                return (out, errors);
+            }
+        };
+        let today: Vec<String> = self
+            .scope
+            .sources
+            .iter()
+            .map(|s| join_path(&prefix, &source_in_repo(self.root, s)))
+            .collect();
+        let mut listings: BTreeMap<String, Result<Vec<Entry>, String>> = BTreeMap::new();
+        for (tag, object) in tags {
+            let listing = listings
+                .entry(object.clone())
+                .or_insert_with(|| list_tree(&top, &object))
+                .clone();
+            let entries = match listing {
+                Ok(e) => e,
                 Err(e) => {
                     errors.push(format!(
-                        "cannot list the project's sources at tag `{tag}`, so its freezes cannot be checked: {e}"
+                        "cannot list the tree at tag `{tag}`, so its freezes cannot be checked: {e}"
                     ));
                     continue;
                 }
             };
-            for entry in listing.split(|b| *b == 0).filter(|e| !e.is_empty()) {
-                let entry = String::from_utf8_lossy(entry);
-                let Some((meta, path)) = entry.split_once('\t') else {
-                    continue;
+            let mut sources = today.clone();
+            for (oid, path) in &entries {
+                let dir = match path.rsplit_once('/') {
+                    Some((d, "rivet.yaml")) => d,
+                    None if path == "rivet.yaml" => "",
+                    _ => continue,
                 };
-                let mut m = meta.split(' ');
-                let (Some(_mode), Some(kind), Some(oid)) = (m.next(), m.next(), m.next()) else {
-                    continue;
-                };
-                // A directory source loads its .yaml/.yml files; a file
-                // source loads that file whatever its extension.
-                let loaded = path.ends_with(".yaml")
-                    || path.ends_with(".yml")
-                    || sources.iter().any(|s| s == path);
-                if kind != "blob" || !loaded {
+                let (name, srcs) = self.config(oid);
+                let ours = dir == prefix
+                    || (!self.scope.project_name.is_empty() && name == self.scope.project_name);
+                if ours {
+                    for s in srcs {
+                        let full = join_path(dir, &s);
+                        if !sources.contains(&full) {
+                            sources.push(full);
+                        }
+                    }
+                }
+            }
+            for (oid, path) in &entries {
+                if !loaded_from(&sources, path) {
                     continue;
                 }
                 let root = self.root;
                 let first_sight = !self.blobs.contains_key(oid);
                 let parsed = self
                     .blobs
-                    .entry(oid.to_string())
+                    .entry(oid.clone())
                     .or_insert_with(|| frozen_in_blob(root, oid));
                 match parsed {
                     Ok(found) => {
@@ -358,6 +486,42 @@ impl<'r> TagScan<'r> {
             }
         }
         (out, errors)
+    }
+}
+
+/// Every blob in the tree of `object`, with its path from the repository
+/// top, NUL-separated so no path is quoted.
+fn list_tree(top: &Path, object: &str) -> Result<Vec<Entry>, String> {
+    let out = git(top, &["ls-tree", "-r", "-z", "--full-tree", object])?;
+    Ok(out
+        .split(|b| *b == 0)
+        .filter(|e| !e.is_empty())
+        .filter_map(|e| {
+            let e = String::from_utf8_lossy(e);
+            let (meta, path) = e.split_once('\t')?;
+            let mut m = meta.split(' ');
+            let (_mode, kind, oid) = (m.next()?, m.next()?, m.next()?);
+            (kind == "blob").then(|| (oid.to_string(), path.to_string()))
+        })
+        .collect())
+}
+
+/// Whether the loader would read `path` from one of `sources` (paths from
+/// the repository top): a file source whatever its extension, or a
+/// `.yaml`/`.yml` file anywhere under a directory source.
+fn loaded_from(sources: &[String], path: &str) -> bool {
+    let yaml = path.ends_with(".yaml") || path.ends_with(".yml");
+    sources
+        .iter()
+        .any(|s| path == s || (yaml && (s == "." || path.starts_with(&format!("{s}/")))))
+}
+
+/// `dir/path`, with `.` and the empty directory meaning the top.
+fn join_path(dir: &str, path: &str) -> String {
+    match (dir, path) {
+        ("" | ".", p) => trim_source(p),
+        (d, "." | "") => d.to_string(),
+        (d, p) => format!("{d}/{}", trim_source(p)),
     }
 }
 
@@ -411,31 +575,6 @@ fn trim_source(source: &str) -> String {
     }
 }
 
-/// The generic-yaml source paths the `rivet.yaml` committed at `object`
-/// named. Read as plain YAML, so an older config shape still yields its
-/// sources; none when the file is absent or unreadable.
-fn sources_at(root: &Path, object: &str) -> Vec<String> {
-    let Ok(bytes) = file_at(root, object, Path::new("rivet.yaml")) else {
-        return Vec::new();
-    };
-    let Ok(v) = rivet_yaml::from_str::<rivet_yaml::Value>(&String::from_utf8_lossy(&bytes)) else {
-        return Vec::new();
-    };
-    let Some(rivet_yaml::Value::Sequence(list)) = v.get("sources") else {
-        return Vec::new();
-    };
-    list.iter()
-        .filter(|s| {
-            matches!(
-                s.get("format").and_then(|f| f.as_str()),
-                Some("generic" | "generic-yaml")
-            )
-        })
-        .filter_map(|s| s.get("path").and_then(|p| p.as_str()))
-        .map(trim_source)
-        .collect()
-}
-
 /// The paths of a project's generic-yaml sources, where experiment cards
 /// live: the scope of the freeze scan at each tag.
 pub fn generic_yaml_sources(sources: &[crate::model::SourceConfig]) -> Vec<String> {
@@ -474,15 +613,15 @@ fn diag(sev: Severity, id: &str, rule: &str, msg: String) -> Diagnostic {
 /// Check every experiment card and verdict. `project_root` is where judge,
 /// held-out and evidence paths resolve and where git runs.
 ///
-/// `experiment_sources` is `Some` with the project's generic-yaml source
-/// paths when the project loads the `experiment` schema. Only then are the
-/// repository's tags read for recorded freezes (one `git ls-tree` per tagged commit,
-/// each changed file parsed once), so a project without experiments pays
-/// nothing.
+/// `scope` is `Some` when the project loads the `experiment` schema and the
+/// store holds the whole project (not a baseline or variant view). Only
+/// then are the repository's tags read for recorded freezes (one tree
+/// listing per tagged commit, each changed file parsed once), so a project
+/// without experiments pays nothing.
 pub fn validate_experiments<'a>(
     artifacts: impl IntoIterator<Item = &'a Artifact>,
     project_root: &Path,
-    experiment_sources: Option<&[String]>,
+    scope: Option<&ExperimentScope>,
 ) -> Vec<Diagnostic> {
     let all: Vec<&Artifact> = artifacts.into_iter().collect();
     let cards: BTreeMap<&str, &Artifact> = all
@@ -493,7 +632,7 @@ pub fn validate_experiments<'a>(
     let mut out = Vec::new();
     // Card id -> its frozen tag's commit, computed once per card.
     let mut tag_commits: BTreeMap<&str, Result<String, String>> = BTreeMap::new();
-    let mut scan = TagScan::new(project_root, experiment_sources.unwrap_or(&[]));
+    let mut scan = TagScan::new(project_root, scope.unwrap_or(&ExperimentScope::default()));
 
     for (id, card) in &cards {
         for p in card_problems(card) {
@@ -525,7 +664,7 @@ pub fn validate_experiments<'a>(
     // Every freeze a tag records must still be there, unchanged, on an
     // experiment-card of that id: a removed `frozen` block, a second freeze
     // under another tag, a changed type and a removed card are all seen.
-    if experiment_sources.is_some() {
+    if scope.is_some() {
         let by_id: BTreeMap<&str, &Artifact> = all.iter().map(|a| (a.id.as_str(), *a)).collect();
         let (recorded, unreadable) = scan.recorded();
         for m in unreadable {
@@ -828,7 +967,7 @@ fn valid_tag(tag: &str) -> bool {
 
 /// Freeze `id` in `file`: refuse a card that is already frozen, incomplete or
 /// whose tag already exists, or that a tag records as frozen before (read
-/// under `sources`, the project's generic-yaml source paths); set status `approved`, write the `frozen` block,
+/// within `scope`); set status `approved`, write the `frozen` block,
 /// then re-read the file and confirm the digest matches. On a mismatch the
 /// file is restored and an error returned. Creating the tag is left to the
 /// user.
@@ -839,7 +978,7 @@ pub fn freeze_card_in_file(
     store: &crate::store::Store,
     schema: &crate::schema::Schema,
     project_root: &Path,
-    sources: &[String],
+    scope: &ExperimentScope,
 ) -> Result<FreezeOutcome, Error> {
     let fail = |m: String| Error::Validation(m);
     let card = store
@@ -856,7 +995,7 @@ pub fn freeze_card_in_file(
             "`{id}` is already frozen; a frozen card is never re-frozen: write a new card that supersedes it"
         )));
     }
-    let (recorded, unreadable) = TagScan::new(project_root, sources).recorded();
+    let (recorded, unreadable) = TagScan::new(project_root, scope).recorded();
     if !unreadable.is_empty() {
         return Err(fail(format!(
             "`{id}` cannot be frozen while an earlier freeze could be hidden: {}",
@@ -1007,7 +1146,7 @@ mod tests {
         }
         fn validate(&self) -> Vec<Diagnostic> {
             let arts = self.load();
-            validate_experiments(arts.iter(), self.root(), Some(&[".".to_string()]))
+            validate_experiments(arts.iter(), self.root(), Some(&ExperimentScope::of(&["."])))
         }
         /// Freeze EXP-1 at `tag`, commit and tag; return the tag's commit.
         fn freeze(&self, tag: &str) -> String {
@@ -1022,7 +1161,7 @@ mod tests {
                 &self.store(),
                 &schema,
                 self.root(),
-                &[".".to_string()],
+                &ExperimentScope::of(&["."]),
             )
             .unwrap();
             let c = self.commit("freeze");
@@ -1159,7 +1298,7 @@ mod tests {
             &r.store(),
             &schema,
             r.root(),
-            &[".".to_string()],
+            &ExperimentScope::of(&["."]),
         )
         .unwrap_err()
         .to_string();
@@ -1191,7 +1330,7 @@ mod tests {
             &r.store(),
             &schema,
             r.root(),
-            &[".".to_string()],
+            &ExperimentScope::of(&["."]),
         )
         .unwrap();
         let c = r.commit("freeze");
@@ -1230,7 +1369,7 @@ mod tests {
                 &r.store(),
                 &schema,
                 r.root(),
-                &[".".to_string()],
+                &ExperimentScope::of(&["."]),
             )
             .unwrap();
             r.commit("freeze");
@@ -1265,7 +1404,7 @@ mod tests {
             &r.store(),
             &schema,
             r.root(),
-            &[".".to_string()],
+            &ExperimentScope::of(&["."]),
         )
         .unwrap();
         r.commit("freeze on side");
@@ -1300,7 +1439,7 @@ mod tests {
             &r.store(),
             &schema,
             r.root(),
-            &[".".to_string()],
+            &ExperimentScope::of(&["."]),
         )
         .unwrap();
         let c = r.commit("freeze");
@@ -1395,7 +1534,7 @@ mod tests {
                 &r.store(),
                 &schema,
                 r.root(),
-                &[".".to_string()],
+                &ExperimentScope::of(&["."]),
             )
             .unwrap();
             r.commit("freeze");
@@ -1433,7 +1572,7 @@ mod tests {
                 &r.store(),
                 &schema,
                 r.root(),
-                &[".".to_string()],
+                &ExperimentScope::of(&["."]),
             )
         };
         let draft = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
@@ -1476,7 +1615,7 @@ mod tests {
             crate::embedded::load_embedded_schema("common").unwrap(),
             crate::embedded::load_embedded_schema("experiment").unwrap(),
         ]);
-        let sources: Vec<String> = sources.iter().map(|s| s.to_string()).collect();
+        let sources = ExperimentScope::of(sources);
         freeze_card_in_file("EXP-1", "exp-1", &path, &store, &schema, &project, &sources).unwrap();
         r.commit("freeze");
         r.git(&["tag", "exp-1"]);
@@ -1538,7 +1677,7 @@ mod tests {
             &r.store(),
             &schema,
             r.root(),
-            &[".".to_string()],
+            &ExperimentScope::of(&["."]),
         )
         .unwrap();
         let s = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
@@ -1573,7 +1712,11 @@ mod tests {
         let arts = r.load();
         assert!(
             errors(
-                &validate_experiments(arts.iter(), r.root(), Some(&["cards.yaml".to_string()])),
+                &validate_experiments(
+                    arts.iter(),
+                    r.root(),
+                    Some(&ExperimentScope::of(&["cards.yaml"]))
+                ),
                 RULE_FROZEN
             )
             .is_empty()
@@ -1605,7 +1748,7 @@ mod tests {
             &r.store(),
             &schema,
             r.root(),
-            &[".".to_string()],
+            &ExperimentScope::of(&["."]),
         )
         .unwrap_err()
         .to_string();
@@ -1723,7 +1866,7 @@ mod tests {
             &store_of(load_file(&old)),
             &experiment_schema(),
             r.root(),
-            &["artifacts".to_string()],
+            &ExperimentScope::of(&["artifacts"]),
         )
         .unwrap();
         r.commit("freeze");
@@ -1736,7 +1879,7 @@ mod tests {
         let arts = load_file(&new);
         assert_eq!(
             errors(
-                &validate_experiments(arts.iter(), r.root(), Some(&["exps".to_string()])),
+                &validate_experiments(arts.iter(), r.root(), Some(&ExperimentScope::of(&["exps"]))),
                 RULE_FROZEN
             ),
             vec![UNFROZEN]
@@ -1771,7 +1914,7 @@ mod tests {
         let via_link = r.root().join("link/cards.yaml");
         std::fs::write(&via_link, CARD).unwrap();
         r.commit("init");
-        let sources = ["link".to_string()];
+        let sources = ExperimentScope::of(&["link"]);
         freeze_card_in_file(
             "EXP-1",
             "exp-1",
@@ -1798,6 +1941,192 @@ mod tests {
                 RULE_FROZEN
             ),
             vec![UNFROZEN]
+        );
+    }
+
+    /// Seventh-review counterexample: moving the whole project into a
+    /// subdirectory. The scan lists each tag's tree from the repository top
+    /// and reads the rivet.yaml that named this project there, so the old
+    /// location's freeze is found.
+    // rivet: verifies REQ-430
+    #[test]
+    fn moving_the_project_within_the_repository_does_not_hide_a_recorded_freeze() {
+        let r = Repo::new();
+        r.write("cards.yaml", "artifacts: []\n");
+        let config = "project:\n  name: cache-study\n  schemas: [common, experiment]\nsources:\n  - path: artifacts\n    format: generic-yaml\n";
+        r.write("rivet.yaml", config);
+        std::fs::create_dir_all(r.root().join("artifacts")).unwrap();
+        let card = r.root().join("artifacts/cards.yaml");
+        std::fs::write(&card, CARD).unwrap();
+        r.commit("init");
+        let scope = ExperimentScope {
+            project_name: "cache-study".to_string(),
+            sources: vec!["artifacts".to_string()],
+        };
+        freeze_card_in_file(
+            "EXP-1",
+            "exp-1",
+            &card,
+            &store_of(load_file(&card)),
+            &experiment_schema(),
+            r.root(),
+            &scope,
+        )
+        .unwrap();
+        r.commit("freeze");
+        r.git(&["tag", "exp-1"]);
+        std::fs::create_dir_all(r.root().join("proj")).unwrap();
+        r.git(&["mv", "rivet.yaml", "artifacts", "judge.sh", "proj/"]);
+        let moved = r.root().join("proj/artifacts/cards.yaml");
+        std::fs::write(&moved, CARD).unwrap();
+        r.commit("move the project and unfreeze");
+        let arts = load_file(&moved);
+        let project = r.root().join("proj");
+        assert_eq!(
+            errors(
+                &validate_experiments(arts.iter(), &project, Some(&scope)),
+                RULE_FROZEN
+            ),
+            vec![UNFROZEN]
+        );
+    }
+
+    /// The reverse move: at the tag the project sat in `proj/` (its
+    /// rivet.yaml in a subdirectory of the repository); now it is at the
+    /// top. The subdirectory rivet.yaml is read at the tag.
+    // rivet: verifies REQ-430
+    #[test]
+    fn moving_the_project_up_to_the_top_does_not_hide_a_recorded_freeze() {
+        let r = Repo::new();
+        r.write("cards.yaml", "artifacts: []\n");
+        let config = "project:\n  name: cache-study\nsources:\n  - path: artifacts\n    format: generic-yaml\n";
+        std::fs::create_dir_all(r.root().join("proj/artifacts")).unwrap();
+        std::fs::write(r.root().join("proj/rivet.yaml"), config).unwrap();
+        std::fs::write(r.root().join("proj/judge.sh"), "#!/bin/sh\necho keep\n").unwrap();
+        let card = r.root().join("proj/artifacts/cards.yaml");
+        std::fs::write(&card, CARD).unwrap();
+        r.commit("init");
+        let scope = ExperimentScope {
+            project_name: "cache-study".to_string(),
+            sources: vec!["artifacts".to_string()],
+        };
+        let project = r.root().join("proj");
+        freeze_card_in_file(
+            "EXP-1",
+            "exp-1",
+            &card,
+            &store_of(load_file(&card)),
+            &experiment_schema(),
+            &project,
+            &scope,
+        )
+        .unwrap();
+        r.commit("freeze");
+        r.git(&["tag", "exp-1"]);
+        r.git(&["rm", "-q", "cards.yaml"]);
+        r.git(&["mv", "proj/rivet.yaml", "proj/artifacts", "."]);
+        let moved = r.root().join("artifacts/cards.yaml");
+        std::fs::write(&moved, CARD).unwrap();
+        r.commit("move the project up and unfreeze");
+        let arts = load_file(&moved);
+        assert_eq!(
+            errors(
+                &validate_experiments(arts.iter(), r.root(), Some(&scope)),
+                RULE_FROZEN
+            ),
+            vec![UNFROZEN]
+        );
+    }
+
+    /// Only this project's rivet.yaml files count: a sibling project's, or
+    /// a root YAML file that is not named rivet.yaml, does not add sources
+    /// (here, sources holding a malformed file that would be an error).
+    // rivet: verifies REQ-430
+    #[test]
+    fn other_projects_configs_are_not_read() {
+        let r = Repo::new();
+        let config = |name: &str, dir: &str| {
+            format!(
+                "project:\n  name: {name}\nsources:\n  - path: {dir}\n    format: generic-yaml\n"
+            )
+        };
+        // A sibling project with a malformed artifact file in its sources.
+        std::fs::create_dir_all(r.root().join("sub/broken")).unwrap();
+        std::fs::write(r.root().join("sub/rivet.yaml"), config("sibling", "broken")).unwrap();
+        std::fs::write(r.root().join("sub/broken/a.yaml"), "artifacts: [\n").unwrap();
+        // A root YAML that is not rivet.yaml but names this project.
+        r.write("decoy.yml", &config("cache-study", "elsewhere"));
+        std::fs::create_dir_all(r.root().join("elsewhere")).unwrap();
+        std::fs::write(r.root().join("elsewhere/a.yaml"), "artifacts: [\n").unwrap();
+        r.commit("init");
+        r.git(&["tag", "v1"]);
+        let scope = ExperimentScope {
+            project_name: "cache-study".to_string(),
+            sources: vec!["cards.yaml".to_string()],
+        };
+        let arts = r.load();
+        let d = validate_experiments(arts.iter(), r.root(), Some(&scope));
+        assert!(errors(&d, RULE_FROZEN).is_empty(), "{d:?}");
+    }
+
+    /// The scope of a loaded project is its name and its generic-yaml
+    /// sources.
+    // rivet: verifies REQ-430
+    #[test]
+    fn the_scope_of_a_project_is_its_name_and_generic_yaml_sources() {
+        let config: crate::model::ProjectConfig = rivet_yaml::from_str(
+            "project:\n  name: cache-study\nsources:\n  - path: artifacts\n    format: generic-yaml\n  - path: stpa\n    format: stpa-yaml\n",
+        )
+        .unwrap();
+        assert_eq!(
+            ExperimentScope::of_config(&config),
+            ExperimentScope {
+                project_name: "cache-study".to_string(),
+                sources: vec!["artifacts".to_string()],
+            }
+        );
+    }
+
+    /// Seventh-review counterexample: when git cannot read the repository
+    /// the scan reported nothing. Only a directory outside any repository
+    /// has no tags; any other git failure is an error. A tag of a blob
+    /// holds no files and is skipped.
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_broken_repository_fails_closed_and_a_blob_tag_is_skipped() {
+        let r = Repo::new();
+        r.commit("init");
+        let blob = r.git(&["hash-object", "-w", "judge.sh"]);
+        r.git(&["tag", "a-blob", &blob]);
+        assert!(r.validate().is_empty(), "{:?}", r.validate());
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".git"), "gitdir: /nonexistent/repo.git\n").unwrap();
+        let e = errors(
+            &validate_experiments(
+                Vec::<Artifact>::new().iter(),
+                dir.path(),
+                Some(&ExperimentScope::of(&["."])),
+            ),
+            RULE_FROZEN,
+        );
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert!(
+            e[0].starts_with(
+                "cannot read the git repository, so recorded freezes cannot be checked"
+            ),
+            "{e:?}"
+        );
+
+        // Outside any repository: no tags, nothing recorded, no error.
+        let plain = tempfile::tempdir().unwrap();
+        assert!(
+            validate_experiments(
+                Vec::<Artifact>::new().iter(),
+                plain.path(),
+                Some(&ExperimentScope::of(&["."]))
+            )
+            .is_empty()
         );
     }
 
@@ -1873,7 +2202,7 @@ mod tests {
             &r.store(),
             &schema,
             r.root(),
-            &[".".to_string()],
+            &ExperimentScope::of(&["."]),
         )
         .unwrap_err()
         .to_string();
@@ -1958,7 +2287,7 @@ mod tests {
             &r.store(),
             &schema,
             r.root(),
-            &[".".to_string()],
+            &ExperimentScope::of(&["."]),
         )
         .unwrap_err();
         assert!(e.to_string().contains("tag `taken` already exists"), "{e}");
@@ -1969,7 +2298,7 @@ mod tests {
             &r.store(),
             &schema,
             r.root(),
-            &[".".to_string()],
+            &ExperimentScope::of(&["."]),
         )
         .unwrap_err();
         assert!(e.to_string().contains("not an accepted tag name"), "{e}");
@@ -1984,7 +2313,7 @@ mod tests {
             &r.store(),
             &schema,
             r.root(),
-            &[".".to_string()],
+            &ExperimentScope::of(&["."]),
         )
         .unwrap_err();
         assert!(
@@ -2139,7 +2468,7 @@ mod tests {
             &r.store(),
             &schema,
             r.root(),
-            &[".".to_string()],
+            &ExperimentScope::of(&["."]),
         )
         .unwrap_err();
         assert!(e.to_string().contains("no artifact `EXP-9`"), "{e}");
@@ -2154,7 +2483,7 @@ mod tests {
             &r.store(),
             &schema,
             r.root(),
-            &[".".to_string()],
+            &ExperimentScope::of(&["."]),
         )
         .unwrap_err();
         assert!(
@@ -2230,7 +2559,7 @@ mod tests {
             &r.store(),
             &schema,
             r.root(),
-            &[".".to_string()],
+            &ExperimentScope::of(&["."]),
         )
         .unwrap();
         r.git(&["commit", "-qm", "freeze", "--", "cards.yaml"]);

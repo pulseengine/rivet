@@ -25,7 +25,7 @@ pub(crate) fn cmd_experiment_freeze(cli: &Cli, id: &str, tag: &str, format: &str
         &ctx.store,
         &ctx.schema,
         &cli.project,
-        &experiment::generic_yaml_sources(&ctx.config.sources),
+        &experiment::ExperimentScope::of_config(&ctx.config),
     )?;
     let f = &out.frozen;
     if format == "json" {

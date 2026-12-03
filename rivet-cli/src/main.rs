@@ -4381,11 +4381,14 @@ fn run_validation(cli: &Cli, opts: &ValidateOptions<'_>) -> Result<ValidationRun
     diagnostics.extend(rivet_core::experiment::validate_experiments(
         store.iter(),
         &cli.project,
-        schema
+        // A baseline or variant view holds part of the project, so a
+        // recorded freeze outside it would read as a removed card.
+        (schema
             .artifact_type(rivet_core::experiment::CARD_TYPE)
             .is_some()
-            .then(|| rivet_core::experiment::generic_yaml_sources(&config.sources))
-            .as_deref(),
+            && !is_scoped)
+            .then(|| rivet_core::experiment::ExperimentScope::of_config(&config))
+            .as_ref(),
     ));
 
     // REQ-062 / F2a: surface malformed artifact files as Error diagnostics.

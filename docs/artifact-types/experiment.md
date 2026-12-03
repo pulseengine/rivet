@@ -74,20 +74,22 @@ From then on `rivet validate` reports `experiment-frozen` errors when:
   side parent included), so the tag is not on the freeze commit (it was
   moved one commit later, or the card re-frozen in the next commit);
 - a freeze that any tag records is no longer in place: at every tag, rivet
-  parses the files the loader would load from the project's generic-yaml
-  sources (today's, and the ones the tag's own `rivet.yaml` named), and
-  each card there whose `frozen` block names that tag must still exist,
-  still be an `experiment-card`, and still carry exactly that `frozen`
-  block. So a removed `frozen` block, a second freeze under a new tag, a
-  changed type, a changed id, a removed card and a moved source path all
-  fail. YAML that is not an artifact file (`bindings.yaml`,
-  `feature-model.yaml`) is skipped, as the loader skips it; a malformed
-  artifact file at a tag is an error, since a freeze in it could not be
-  checked, and `freeze` refuses until it is resolved. Git runs without
-  replace objects, so `git replace` does not change what a tag shows. This
-  scan runs only when the project loads the `experiment` schema; each
-  tagged commit costs one `git ls-tree`, and each distinct file version is
-  parsed once;
+  lists the whole tree once and parses the files the loader would load from
+  the project's generic-yaml sources there (today's, and those of every
+  `rivet.yaml` at the project's current path or with the project's name,
+  so moving the sources or the whole project does not hide a freeze). Each
+  card there whose `frozen` block names that tag must still exist, still be
+  an `experiment-card`, and still carry exactly that `frozen` block. So a
+  removed `frozen` block, a second freeze under a new tag, a changed type,
+  a changed id and a removed card all fail. YAML that is not an artifact
+  file (`bindings.yaml`, `feature-model.yaml`) is skipped, as the loader
+  skips it; a malformed artifact file at a tag, or a repository git cannot
+  read, is an error, since a freeze could not be checked, and `freeze`
+  refuses until it is resolved. Git runs without replace objects, so
+  `git replace` does not change what a tag shows. This scan runs only when
+  the project loads the `experiment` schema and validates the whole
+  project (not `--baseline` or a variant view); each tagged commit costs
+  one tree listing, and each distinct file version is parsed once;
 - the judge script at the tag or in the working tree does not match
   `judge-sha256`;
 - a `held-out` file does not match its `sha256`.
@@ -132,7 +134,9 @@ an evidence file is missing or does not match its sha256.
   file's integrity is checked.
 - rivet reads the tag refs of the local clone. Deleting a tag,
   re-pointing it with `git tag -f`, or rewriting tag refs by hand hides the
-  freeze it recorded. Push signed tags, so that the remote keeps the record.
+  freeze it recorded.
+- A project found at a tag by its path or its `project.name`: renaming the
+  project and moving it in the same change hides its earlier freezes. Push signed tags, so that the remote keeps the record.
 - A frozen card stays in the file it was frozen in: at the tag it is read
   from its current path, so moving it to another file fails validate.
 - The checks run in `rivet validate` on the command line. They need git and
