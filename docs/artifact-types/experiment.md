@@ -73,13 +73,17 @@ From then on `rivet validate` reports `experiment-frozen` errors when:
 - the card was already frozen in any parent of the tag commit (a merge's
   side parent included), so the tag is not on the freeze commit (it was
   moved one commit later, or the card re-frozen in the next commit);
-- a freeze that any tag records is no longer in place: at every tag,
-  rivet reads each file holding `card-sha256`, and each card there whose
-  `frozen` block names that tag must still exist, still be an
-  `experiment-card`, and still carry exactly that `frozen` block. So a removed
-  `frozen` block, a second freeze under a new tag, a changed type, a changed
-  id and a removed card all fail. This scan runs only when the project loads
-  the `experiment` schema, with one `git grep` per tagged commit;
+- a freeze that any tag records is no longer in place: at every tag, rivet
+  parses each `.yaml`/`.yml` file under the project's generic-yaml sources,
+  and each card there whose `frozen` block names that tag must still exist,
+  still be an `experiment-card`, and still carry exactly that `frozen`
+  block. So a removed `frozen` block, a second freeze under a new tag, a
+  changed type, a changed id and a removed card all fail. A source file
+  that does not parse at some tag is an error too, since a freeze in it
+  could not be checked, and `freeze` refuses until it is resolved. This scan
+  runs only when the project loads the `experiment` schema; each tagged
+  commit costs one `git ls-tree`, and each distinct file version is parsed
+  once;
 - the judge script at the tag or in the working tree does not match
   `judge-sha256`;
 - a `held-out` file does not match its `sha256`.

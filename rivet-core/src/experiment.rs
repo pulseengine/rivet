@@ -140,9 +140,12 @@ pub fn card_problems(card: &Artifact) -> Vec<String> {
 }
 
 fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    // Colour and path quoting change git's output; force both off so a
+    // user's config cannot make a path or a sha unreadable here.
     let out = Command::new("git")
         .arg("-C")
         .arg(root)
+        .args(["-c", "color.ui=never", "-c", "core.quotePath=false"])
         .args(args)
         .output()
         .map_err(|e| format!("cannot run git: {e}"))?;
@@ -197,7 +200,12 @@ fn frozen_before(root: &Path, commit: &str, rel: &Path, id: &str) -> bool {
 /// The repository's tags and the freezes they record, read once per run.
 struct TagScan<'r> {
     root: &'r Path,
+    /// The project's generic-yaml source paths, relative to `root`: where
+    /// cards live, and so where freezes are looked for at each tag.
+    sources: Vec<String>,
     tags: Option<Vec<(String, String)>>,
+    /// Frozen artifacts per blob, or why the blob does not parse.
+    blobs: BTreeMap<String, Result<Vec<(String, Frozen)>, String>>,
 }
 
 /// A freeze a tag records: the card `id` as committed at tag `tag` carries
@@ -209,8 +217,13 @@ struct Recorded {
 }
 
 impl<'r> TagScan<'r> {
-    fn new(root: &'r Path) -> Self {
-        TagScan { root, tags: None }
+    fn new(root: &'r Path, sources: &[String]) -> Self {
+        TagScan {
+            root,
+            sources: sources.to_vec(),
+            tags: None,
+            blobs: BTreeMap::new(),
+        }
     }
 
     /// (tag name, object it points at, peeled) for every tag, exactly as
@@ -259,65 +272,103 @@ impl<'r> TagScan<'r> {
         commit_of(root, &object).map_err(|_| not_a_tag())
     }
 
-    /// Every freeze any tag records, whatever the card's file, type or
-    /// current state: at each tag, every file under the project holding
-    /// `card-sha256` is read, and each artifact in it whose `frozen` block
-    /// names that tag is a recorded freeze.
-    fn recorded(&mut self) -> Vec<Recorded> {
-        let root = self.root;
+    /// Every freeze any tag records, whatever the card's type or state
+    /// now: at each tag, every `.yaml`/`.yml` file under the project's
+    /// generic-yaml sources is parsed (each blob once), and each artifact
+    /// whose `frozen` block names that tag is a recorded freeze. A file that
+    /// cannot be listed or parsed at a tag is returned as an error rather
+    /// than skipped, so the check fails closed.
+    fn recorded(&mut self) -> (Vec<Recorded>, Vec<String>) {
         let tags = self.tags().to_vec();
-        // Frozen artifacts per tagged object, read once however many tags
-        // point at it.
-        let mut frozen_at: BTreeMap<String, Vec<(String, Frozen)>> = BTreeMap::new();
         let mut out: Vec<Recorded> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+        if self.sources.is_empty() {
+            return (out, errors);
+        }
+        // The listing per tagged object, made once however many tags
+        // point at it.
+        let mut listings: BTreeMap<String, Result<Vec<u8>, String>> = BTreeMap::new();
         for (tag, object) in tags {
-            let found = frozen_at
-                .entry(object.clone())
-                .or_insert_with(|| frozen_in(root, &object));
-            for (id, f) in found.iter() {
-                let r = Recorded {
-                    id: id.clone(),
-                    frozen: f.clone(),
+            let root = self.root;
+            let sources = &self.sources;
+            let listing = listings.entry(object.clone()).or_insert_with(|| {
+                let mut args: Vec<&str> = vec!["ls-tree", "-r", "-z", object.as_str(), "--"];
+                args.extend(sources.iter().map(String::as_str));
+                git(root, &args)
+            });
+            let listing = match listing {
+                Ok(l) => l.clone(),
+                Err(e) => {
+                    errors.push(format!(
+                        "cannot list the project's sources at tag `{tag}`, so its freezes cannot be checked: {e}"
+                    ));
+                    continue;
+                }
+            };
+            for entry in listing.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+                let entry = String::from_utf8_lossy(entry);
+                let Some((meta, path)) = entry.split_once('\t') else {
+                    continue;
                 };
-                if r.frozen.tag == tag && !out.contains(&r) {
-                    out.push(r);
+                let mut m = meta.split(' ');
+                let (Some(_mode), Some(kind), Some(oid)) = (m.next(), m.next(), m.next()) else {
+                    continue;
+                };
+                if kind != "blob" || !(path.ends_with(".yaml") || path.ends_with(".yml")) {
+                    continue;
+                }
+                let root = self.root;
+                let first_sight = !self.blobs.contains_key(oid);
+                let parsed = self
+                    .blobs
+                    .entry(oid.to_string())
+                    .or_insert_with(|| frozen_in_blob(root, oid));
+                match parsed {
+                    Ok(found) => {
+                        for (id, f) in found.iter() {
+                            let r = Recorded {
+                                id: id.clone(),
+                                frozen: f.clone(),
+                            };
+                            if r.frozen.tag == tag && !out.contains(&r) {
+                                out.push(r);
+                            }
+                        }
+                    }
+                    Err(e) if first_sight => errors.push(format!(
+                        "`{path}` at tag `{tag}` does not parse, so the freezes in it cannot be checked: {e}"
+                    )),
+                    Err(_) => {}
                 }
             }
         }
-        out
+        (out, errors)
     }
 }
 
-/// Every artifact with a `frozen` block in the files under `root` that hold
-/// `card-sha256` at `object`.
-fn frozen_in(root: &Path, object: &str) -> Vec<(String, Frozen)> {
-    let Ok(hits) = git(
-        root,
-        &["grep", "-l", "-F", "-e", "card-sha256", object, "--", "."],
-    ) else {
-        return Vec::new(); // no match (exit 1) or not a tree-ish
-    };
-    let prefix = format!("{object}:");
-    let mut out = Vec::new();
-    for line in String::from_utf8_lossy(&hits).lines() {
-        let Some(path) = line.strip_prefix(&prefix) else {
-            continue;
-        };
-        let Ok(bytes) = file_at(root, object, Path::new(path)) else {
-            continue;
-        };
-        let Ok(arts) =
-            crate::formats::generic::parse_generic_yaml(&String::from_utf8_lossy(&bytes), None)
-        else {
-            continue;
-        };
-        for a in arts {
-            if let Ok(Some(f)) = frozen_of(&a) {
-                out.push((a.id, f));
-            }
-        }
-    }
-    out
+/// Every artifact with a `frozen` block in blob `oid`, or why it does not
+/// parse.
+fn frozen_in_blob(root: &Path, oid: &str) -> Result<Vec<(String, Frozen)>, String> {
+    let bytes = git(root, &["cat-file", "blob", oid])?;
+    let arts = crate::formats::generic::parse_generic_yaml(&String::from_utf8_lossy(&bytes), None)
+        .map_err(|e| e.to_string())?;
+    Ok(arts
+        .into_iter()
+        .filter_map(|a| match frozen_of(&a) {
+            Ok(Some(f)) => Some((a.id, f)),
+            _ => None,
+        })
+        .collect())
+}
+
+/// The paths of a project's generic-yaml sources, where experiment cards
+/// live: the scope of the freeze scan at each tag.
+pub fn generic_yaml_sources(sources: &[crate::model::SourceConfig]) -> Vec<String> {
+    sources
+        .iter()
+        .filter(|s| matches!(s.format.as_str(), "generic" | "generic-yaml"))
+        .map(|s| s.path.clone())
+        .collect()
 }
 
 /// `path` relative to `root` (for `git show <rev>:./<rel>`).
@@ -346,13 +397,15 @@ fn diag(sev: Severity, id: &str, rule: &str, msg: String) -> Diagnostic {
 /// Check every experiment card and verdict. `project_root` is where judge,
 /// held-out and evidence paths resolve and where git runs.
 ///
-/// `experiment_schema` says whether the project loads the `experiment`
-/// schema. Only then are the repository's tags read for recorded freezes
-/// (one `git grep` per tagged commit), so a project without experiments pays nothing.
+/// `experiment_sources` is `Some` with the project's generic-yaml source
+/// paths when the project loads the `experiment` schema. Only then are the
+/// repository's tags read for recorded freezes (one `git ls-tree` per tagged commit,
+/// each changed file parsed once), so a project without experiments pays
+/// nothing.
 pub fn validate_experiments<'a>(
     artifacts: impl IntoIterator<Item = &'a Artifact>,
     project_root: &Path,
-    experiment_schema: bool,
+    experiment_sources: Option<&[String]>,
 ) -> Vec<Diagnostic> {
     let all: Vec<&Artifact> = artifacts.into_iter().collect();
     let cards: BTreeMap<&str, &Artifact> = all
@@ -363,7 +416,7 @@ pub fn validate_experiments<'a>(
     let mut out = Vec::new();
     // Card id -> its frozen tag's commit, computed once per card.
     let mut tag_commits: BTreeMap<&str, Result<String, String>> = BTreeMap::new();
-    let mut scan = TagScan::new(project_root);
+    let mut scan = TagScan::new(project_root, experiment_sources.unwrap_or(&[]));
 
     for (id, card) in &cards {
         for p in card_problems(card) {
@@ -395,9 +448,13 @@ pub fn validate_experiments<'a>(
     // Every freeze a tag records must still be there, unchanged, on an
     // experiment-card of that id: a removed `frozen` block, a second freeze
     // under another tag, a changed type and a removed card are all seen.
-    if experiment_schema {
+    if experiment_sources.is_some() {
         let by_id: BTreeMap<&str, &Artifact> = all.iter().map(|a| (a.id.as_str(), *a)).collect();
-        for r in scan.recorded() {
+        let (recorded, unreadable) = scan.recorded();
+        for m in unreadable {
+            out.push(Diagnostic::new(Severity::Error, None, RULE_FROZEN, m));
+        }
+        for r in recorded {
             let id = r.id.as_str();
             let tag = &r.frozen.tag;
             let problem = match by_id.get(id) {
@@ -693,7 +750,8 @@ fn valid_tag(tag: &str) -> bool {
 }
 
 /// Freeze `id` in `file`: refuse a card that is already frozen, incomplete or
-/// whose tag already exists; set status `approved`, write the `frozen` block,
+/// whose tag already exists, or that a tag records as frozen before (read
+/// under `sources`, the project's generic-yaml source paths); set status `approved`, write the `frozen` block,
 /// then re-read the file and confirm the digest matches. On a mismatch the
 /// file is restored and an error returned. Creating the tag is left to the
 /// user.
@@ -704,6 +762,7 @@ pub fn freeze_card_in_file(
     store: &crate::store::Store,
     schema: &crate::schema::Schema,
     project_root: &Path,
+    sources: &[String],
 ) -> Result<FreezeOutcome, Error> {
     let fail = |m: String| Error::Validation(m);
     let card = store
@@ -720,11 +779,14 @@ pub fn freeze_card_in_file(
             "`{id}` is already frozen; a frozen card is never re-frozen: write a new card that supersedes it"
         )));
     }
-    if let Some(earlier) = TagScan::new(project_root)
-        .recorded()
-        .into_iter()
-        .find(|r| r.id == id)
-    {
+    let (recorded, unreadable) = TagScan::new(project_root, sources).recorded();
+    if !unreadable.is_empty() {
+        return Err(fail(format!(
+            "`{id}` cannot be frozen while an earlier freeze could be hidden: {}",
+            unreadable.join("; ")
+        )));
+    }
+    if let Some(earlier) = recorded.into_iter().find(|r| r.id == id) {
         return Err(fail(format!(
             "`{id}` was frozen at tag `{}`; a frozen card is never re-frozen: write a new card that supersedes it",
             earlier.frozen.tag
@@ -868,7 +930,7 @@ mod tests {
         }
         fn validate(&self) -> Vec<Diagnostic> {
             let arts = self.load();
-            validate_experiments(arts.iter(), self.root(), true)
+            validate_experiments(arts.iter(), self.root(), Some(&[".".to_string()]))
         }
         /// Freeze EXP-1 at `tag`, commit and tag; return the tag's commit.
         fn freeze(&self, tag: &str) -> String {
@@ -883,6 +945,7 @@ mod tests {
                 &self.store(),
                 &schema,
                 self.root(),
+                &[".".to_string()],
             )
             .unwrap();
             let c = self.commit("freeze");
@@ -1019,6 +1082,7 @@ mod tests {
             &r.store(),
             &schema,
             r.root(),
+            &[".".to_string()],
         )
         .unwrap_err()
         .to_string();
@@ -1050,6 +1114,7 @@ mod tests {
             &r.store(),
             &schema,
             r.root(),
+            &[".".to_string()],
         )
         .unwrap();
         let c = r.commit("freeze");
@@ -1088,6 +1153,7 @@ mod tests {
                 &r.store(),
                 &schema,
                 r.root(),
+                &[".".to_string()],
             )
             .unwrap();
             r.commit("freeze");
@@ -1122,6 +1188,7 @@ mod tests {
             &r.store(),
             &schema,
             r.root(),
+            &[".".to_string()],
         )
         .unwrap();
         r.commit("freeze on side");
@@ -1156,6 +1223,7 @@ mod tests {
             &r.store(),
             &schema,
             r.root(),
+            &[".".to_string()],
         )
         .unwrap();
         let c = r.commit("freeze");
@@ -1227,7 +1295,7 @@ mod tests {
         );
         // Without the experiment schema the tag scan does not run.
         let arts = r.load();
-        assert!(validate_experiments(arts.iter(), r.root(), false).is_empty());
+        assert!(validate_experiments(arts.iter(), r.root(), None).is_empty());
     }
 
     /// Fourth-review counterexamples: a tag differing only in case (one ref
@@ -1250,6 +1318,7 @@ mod tests {
                 &r.store(),
                 &schema,
                 r.root(),
+                &[".".to_string()],
             )
             .unwrap();
             r.commit("freeze");
@@ -1287,6 +1356,7 @@ mod tests {
                 &r.store(),
                 &schema,
                 r.root(),
+                &[".".to_string()],
             )
         };
         let draft = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
@@ -1301,6 +1371,195 @@ mod tests {
             r.validate()
         );
         freeze("exp-2").unwrap();
+    }
+
+    /// Freeze EXP-1 from `dir/file` at tag `exp-1`, then put the draft back
+    /// in a new commit; return what validate says about the project in `dir`
+    /// with `sources` as its generic-yaml sources.
+    fn unfreeze_in(r: &Repo, dir: &str, file: &str, sources: &[&str]) -> Vec<String> {
+        let project = r.root().join(dir);
+        std::fs::create_dir_all(&project).unwrap();
+        r.write("cards.yaml", "artifacts: []\n");
+        std::fs::write(project.join("judge.sh"), "#!/bin/sh\necho keep\n").unwrap();
+        let path = project.join(file);
+        std::fs::write(&path, CARD).unwrap();
+        r.commit("init");
+        let load = || {
+            crate::formats::generic::parse_generic_yaml(
+                &std::fs::read_to_string(&path).unwrap(),
+                Some(&path),
+            )
+            .unwrap()
+        };
+        let mut store = crate::store::Store::new();
+        for a in load() {
+            store.insert(a).unwrap();
+        }
+        let schema = crate::schema::Schema::merge(&[
+            crate::embedded::load_embedded_schema("common").unwrap(),
+            crate::embedded::load_embedded_schema("experiment").unwrap(),
+        ]);
+        let sources: Vec<String> = sources.iter().map(|s| s.to_string()).collect();
+        freeze_card_in_file("EXP-1", "exp-1", &path, &store, &schema, &project, &sources).unwrap();
+        r.commit("freeze");
+        r.git(&["tag", "exp-1"]);
+        std::fs::write(&path, CARD).unwrap();
+        r.commit("back to the draft");
+        let arts = load();
+        errors(
+            &validate_experiments(arts.iter(), &project, Some(&sources)),
+            RULE_FROZEN,
+        )
+    }
+
+    const UNFROZEN: &str = "EXP-1 was frozen at tag `exp-1`, and the card no longer carries that freeze; \
+                            a frozen card is never edited or re-frozen: write a new card that supersedes it";
+
+    /// Fifth-review counterexamples: the freeze scan parsed `git grep`
+    /// text, so a non-ASCII file name (C-quoted), colour codes and
+    /// `grep.fullName` with the project in a subdirectory each hid the
+    /// recorded freeze. The scan now lists files NUL-separated and parses
+    /// every one.
+    // rivet: verifies REQ-430
+    #[test]
+    fn file_names_and_git_config_do_not_hide_a_recorded_freeze() {
+        let r = Repo::new();
+        assert_eq!(
+            unfreeze_in(&r, ".", "expériences.yaml", &["."]),
+            vec![UNFROZEN]
+        );
+
+        let r = Repo::new();
+        r.git(&["config", "color.ui", "always"]);
+        r.git(&["config", "color.grep", "always"]);
+        assert_eq!(unfreeze_in(&r, ".", "cards2.yaml", &["."]), vec![UNFROZEN]);
+
+        let r = Repo::new();
+        r.git(&["config", "grep.fullName", "true"]);
+        assert_eq!(
+            unfreeze_in(&r, "proj/x", "cards2.yaml", &["."]),
+            vec![UNFROZEN]
+        );
+    }
+
+    /// Fifth-review counterexample: a frozen block written with an escaped
+    /// key (`"card\x2dsha256"`) parses to the same card but escaped a
+    /// literal search. Every file is parsed now, so it is a recorded freeze.
+    // rivet: verifies REQ-430
+    #[test]
+    fn an_escaped_frozen_key_is_still_a_recorded_freeze() {
+        let r = Repo::new();
+        r.commit("init");
+        let schema = crate::schema::Schema::merge(&[
+            crate::embedded::load_embedded_schema("common").unwrap(),
+            crate::embedded::load_embedded_schema("experiment").unwrap(),
+        ]);
+        freeze_card_in_file(
+            "EXP-1",
+            "exp-1",
+            &r.root().join("cards.yaml"),
+            &r.store(),
+            &schema,
+            r.root(),
+            &[".".to_string()],
+        )
+        .unwrap();
+        let s = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
+        assert!(s.contains("card-sha256:"), "{s}");
+        // Same parsed card, but no literal `card-sha256` in the file.
+        r.write(
+            "cards.yaml",
+            &s.replace("card-sha256:", "\"card\\x2dsha256\":"),
+        );
+        r.commit("freeze, key escaped");
+        r.git(&["tag", "exp-1"]);
+        assert!(
+            errors(&r.validate(), RULE_FROZEN).is_empty(),
+            "{:?}",
+            r.validate()
+        );
+        r.write("cards.yaml", CARD);
+        r.commit("back to the draft");
+        assert_eq!(errors(&r.validate(), RULE_FROZEN), vec![UNFROZEN]);
+    }
+
+    /// Fifth-review false error: a frozen card in another project of the
+    /// same repository is outside this project's sources and is not read;
+    /// a file under the sources that does not parse at a tag is an error,
+    /// not a skip, and freeze refuses until it is resolved.
+    // rivet: verifies REQ-430
+    #[test]
+    fn the_scan_reads_only_the_sources_and_fails_closed_on_a_broken_file() {
+        let r = Repo::new();
+        // A sibling project's frozen card, recorded at its own tag.
+        assert_eq!(unfreeze_in(&r, "sub", "cards.yaml", &["."]), vec![UNFROZEN]);
+        let arts = r.load();
+        assert!(
+            errors(
+                &validate_experiments(arts.iter(), r.root(), Some(&["cards.yaml".to_string()])),
+                RULE_FROZEN
+            )
+            .is_empty()
+        );
+
+        let r = Repo::new();
+        r.commit("init");
+        r.write("broken.yaml", "artifacts: [\n");
+        r.commit("a broken file");
+        r.git(&["tag", "old"]);
+        r.git(&["tag", "older"]);
+        // One error per broken file version, however many tags reach it.
+        let e = errors(&r.validate(), RULE_FROZEN);
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert!(
+            e[0].starts_with(
+                "`broken.yaml` at tag `old` does not parse, so the freezes in it cannot be checked"
+            ),
+            "{e:?}"
+        );
+        let schema = crate::schema::Schema::merge(&[
+            crate::embedded::load_embedded_schema("common").unwrap(),
+            crate::embedded::load_embedded_schema("experiment").unwrap(),
+        ]);
+        let err = freeze_card_in_file(
+            "EXP-1",
+            "exp-1",
+            &r.root().join("cards.yaml"),
+            &r.store(),
+            &schema,
+            r.root(),
+            &[".".to_string()],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("cannot be frozen while an earlier freeze could be hidden"),
+            "{err}"
+        );
+    }
+
+    /// Only generic-yaml sources are scanned for freezes: cards live there,
+    /// and other formats do not parse as generic YAML.
+    // rivet: verifies REQ-430
+    #[test]
+    fn the_scan_covers_the_generic_yaml_sources_only() {
+        let src = |path: &str, format: &str| crate::model::SourceConfig {
+            path: path.to_string(),
+            format: format.to_string(),
+            adapter: None,
+            layout: Default::default(),
+            config: Default::default(),
+        };
+        assert_eq!(
+            generic_yaml_sources(&[
+                src("artifacts", "generic-yaml"),
+                src("stpa", "stpa-yaml"),
+                src("legacy", "generic"),
+                src("reqs.reqif", "reqif"),
+            ]),
+            vec!["artifacts".to_string(), "legacy".to_string()]
+        );
+        assert!(generic_yaml_sources(&[]).is_empty());
     }
 
     /// `run-commit` must be a full sha: `HEAD` or a short sha resolves today
@@ -1375,6 +1634,7 @@ mod tests {
             &r.store(),
             &schema,
             r.root(),
+            &[".".to_string()],
         )
         .unwrap_err()
         .to_string();
@@ -1452,18 +1712,42 @@ mod tests {
         ]);
         let file = r.root().join("cards.yaml");
         r.git(&["tag", "taken"]);
-        let e = freeze_card_in_file("EXP-1", "taken", &file, &r.store(), &schema, r.root())
-            .unwrap_err();
+        let e = freeze_card_in_file(
+            "EXP-1",
+            "taken",
+            &file,
+            &r.store(),
+            &schema,
+            r.root(),
+            &[".".to_string()],
+        )
+        .unwrap_err();
         assert!(e.to_string().contains("tag `taken` already exists"), "{e}");
-        let e =
-            freeze_card_in_file("EXP-1", "-x", &file, &r.store(), &schema, r.root()).unwrap_err();
+        let e = freeze_card_in_file(
+            "EXP-1",
+            "-x",
+            &file,
+            &r.store(),
+            &schema,
+            r.root(),
+            &[".".to_string()],
+        )
+        .unwrap_err();
         assert!(e.to_string().contains("not an accepted tag name"), "{e}");
         r.write(
             "cards.yaml",
             &CARD.replace("      kill-rule: stop if either arm crashes twice\n", ""),
         );
-        let e = freeze_card_in_file("EXP-1", "exp-1", &file, &r.store(), &schema, r.root())
-            .unwrap_err();
+        let e = freeze_card_in_file(
+            "EXP-1",
+            "exp-1",
+            &file,
+            &r.store(),
+            &schema,
+            r.root(),
+            &[".".to_string()],
+        )
+        .unwrap_err();
         assert!(
             e.to_string().contains("`kill-rule` is missing or empty"),
             "{e}"
@@ -1609,15 +1893,31 @@ mod tests {
             crate::embedded::load_embedded_schema("experiment").unwrap(),
         ]);
         let file = r.root().join("cards.yaml");
-        let e =
-            freeze_card_in_file("EXP-9", "t", &file, &r.store(), &schema, r.root()).unwrap_err();
+        let e = freeze_card_in_file(
+            "EXP-9",
+            "t",
+            &file,
+            &r.store(),
+            &schema,
+            r.root(),
+            &[".".to_string()],
+        )
+        .unwrap_err();
         assert!(e.to_string().contains("no artifact `EXP-9`"), "{e}");
         r.write(
             "cards.yaml",
             &CARD.replace("type: experiment-card", "type: requirement"),
         );
-        let e =
-            freeze_card_in_file("EXP-1", "t", &file, &r.store(), &schema, r.root()).unwrap_err();
+        let e = freeze_card_in_file(
+            "EXP-1",
+            "t",
+            &file,
+            &r.store(),
+            &schema,
+            r.root(),
+            &[".".to_string()],
+        )
+        .unwrap_err();
         assert!(
             e.to_string()
                 .contains("is a requirement, not an experiment-card"),
@@ -1691,6 +1991,7 @@ mod tests {
             &r.store(),
             &schema,
             r.root(),
+            &[".".to_string()],
         )
         .unwrap();
         r.git(&["commit", "-qm", "freeze", "--", "cards.yaml"]);

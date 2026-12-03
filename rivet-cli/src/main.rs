@@ -4383,7 +4383,9 @@ fn run_validation(cli: &Cli, opts: &ValidateOptions<'_>) -> Result<ValidationRun
         &cli.project,
         schema
             .artifact_type(rivet_core::experiment::CARD_TYPE)
-            .is_some(),
+            .is_some()
+            .then(|| rivet_core::experiment::generic_yaml_sources(&config.sources))
+            .as_deref(),
     ));
 
     // REQ-062 / F2a: surface malformed artifact files as Error diagnostics.
