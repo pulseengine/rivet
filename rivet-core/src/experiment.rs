@@ -194,56 +194,43 @@ fn frozen_before(root: &Path, commit: &str, rel: &Path, id: &str) -> bool {
     })
 }
 
-/// The commit a frozen card's tag names. Only the exact ref
-/// `refs/tags/<tag>` counts, with no fallback through git's name lookup: a
-/// branch of that name, or a branch or tag spelled `refs/tags/<tag>`, is not
-/// the tag, so it cannot anchor a freeze.
-pub fn tag_commit(root: &Path, tag: &str) -> Result<String, String> {
-    let not_a_tag = || format!("`{tag}` is not a tag in this repository");
-    if !valid_tag(tag) {
-        return Err(format!("`{tag}` is not an accepted tag name"));
-    }
-    let full = format!("refs/tags/{tag}");
-    let out = git(root, &["show-ref", "--verify", "--hash", &full]).map_err(|_| not_a_tag())?;
-    let object = String::from_utf8_lossy(&out).trim().to_string();
-    if object.is_empty() {
-        return Err(not_a_tag());
-    }
-    commit_of(root, &object).map_err(|_| not_a_tag())
-}
-
-/// The repository's tags and the cards committed at them, read once per
-/// run: `git for-each-ref` lists every tag with its commit, and each card
-/// file is read at most once per tag commit.
+/// The repository's tags and the freezes they record, read once per run.
 struct TagScan<'r> {
     root: &'r Path,
     tags: Option<Vec<(String, String)>>,
-    files: BTreeMap<(String, PathBuf), Option<Vec<Artifact>>>,
+}
+
+/// A freeze a tag records: the card `id` as committed at tag `tag` carries
+/// a `frozen` block naming that same tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Recorded {
+    id: String,
+    frozen: Frozen,
 }
 
 impl<'r> TagScan<'r> {
     fn new(root: &'r Path) -> Self {
-        TagScan {
-            root,
-            tags: None,
-            files: BTreeMap::new(),
-        }
+        TagScan { root, tags: None }
     }
 
-    /// (tag name, commit) for every tag; an annotated tag is peeled to its
-    /// commit.
+    /// (tag name, object it points at, peeled) for every tag, exactly as
+    /// git stores the ref name. A symbolic ref under `refs/tags/` is not a
+    /// tag and is skipped.
     fn tags(&mut self) -> &[(String, String)] {
         let root = self.root;
         self.tags.get_or_insert_with(|| {
-            let fmt = "--format=%(refname) %(objectname) %(*objectname)";
+            let fmt = "--format=%(refname)%00%(symref)%00%(objectname)%00%(*objectname)";
             let Ok(out) = git(root, &["for-each-ref", fmt, "refs/tags"]) else {
                 return Vec::new();
             };
             String::from_utf8_lossy(&out)
                 .lines()
                 .filter_map(|l| {
-                    let mut f = l.split(' ');
+                    let mut f = l.split('\0');
                     let tag = f.next()?.strip_prefix("refs/tags/")?.to_string();
+                    if !f.next()?.is_empty() {
+                        return None; // symbolic ref
+                    }
                     let object = f.next()?;
                     let peeled = f.next().filter(|p| !p.is_empty()).unwrap_or(object);
                     Some((tag, peeled.to_string()))
@@ -252,40 +239,85 @@ impl<'r> TagScan<'r> {
         })
     }
 
-    /// Every freeze of card `id` that a tag records: each tag whose commit
-    /// has the card in `rel` with a `frozen` block naming that same tag. This
-    /// is what lets a removed `frozen` block, or a second freeze under a new
-    /// tag, be seen. A deleted tag, or a card moved to another file or given
-    /// another id, is not seen.
-    fn freezes(&mut self, rel: &Path, id: &str) -> Vec<Frozen> {
+    /// The commit tag `tag` names. Only a tag whose stored ref name is
+    /// exactly `refs/tags/<tag>` counts, with no fallback through git's
+    /// name lookup and no case folding: a branch of that name, a ref spelled
+    /// `refs/tags/<tag>`, a tag differing only in case, or a symbolic ref is
+    /// not the tag, so it cannot anchor a freeze.
+    fn commit(&mut self, tag: &str) -> Result<String, String> {
+        let not_a_tag = || format!("`{tag}` is not a tag in this repository");
+        if !valid_tag(tag) {
+            return Err(format!("`{tag}` is not an accepted tag name"));
+        }
+        let root = self.root;
+        let object = self
+            .tags()
+            .iter()
+            .find(|(t, _)| t == tag)
+            .map(|(_, o)| o.clone())
+            .ok_or_else(not_a_tag)?;
+        commit_of(root, &object).map_err(|_| not_a_tag())
+    }
+
+    /// Every freeze any tag records, whatever the card's file, type or
+    /// current state: at each tag, every file under the project holding
+    /// `card-sha256` is read, and each artifact in it whose `frozen` block
+    /// names that tag is a recorded freeze.
+    fn recorded(&mut self) -> Vec<Recorded> {
+        let root = self.root;
         let tags = self.tags().to_vec();
-        let mut out = Vec::new();
-        for (tag, commit) in tags {
-            let root = self.root;
-            let arts = self
-                .files
-                .entry((commit.clone(), rel.to_path_buf()))
-                .or_insert_with(|| {
-                    let bytes = file_at(root, &commit, rel).ok()?;
-                    crate::formats::generic::parse_generic_yaml(
-                        &String::from_utf8_lossy(&bytes),
-                        None,
-                    )
-                    .ok()
-                });
-            let Some(f) = arts
-                .as_ref()
-                .and_then(|a| a.iter().find(|a| a.id == id))
-                .and_then(|a| frozen_of(a).ok().flatten())
-            else {
-                continue;
-            };
-            if f.tag == tag {
-                out.push(f);
+        // Frozen artifacts per tagged object, read once however many tags
+        // point at it.
+        let mut frozen_at: BTreeMap<String, Vec<(String, Frozen)>> = BTreeMap::new();
+        let mut out: Vec<Recorded> = Vec::new();
+        for (tag, object) in tags {
+            let found = frozen_at
+                .entry(object.clone())
+                .or_insert_with(|| frozen_in(root, &object));
+            for (id, f) in found.iter() {
+                let r = Recorded {
+                    id: id.clone(),
+                    frozen: f.clone(),
+                };
+                if r.frozen.tag == tag && !out.contains(&r) {
+                    out.push(r);
+                }
             }
         }
         out
     }
+}
+
+/// Every artifact with a `frozen` block in the files under `root` that hold
+/// `card-sha256` at `object`.
+fn frozen_in(root: &Path, object: &str) -> Vec<(String, Frozen)> {
+    let Ok(hits) = git(
+        root,
+        &["grep", "-l", "-F", "-e", "card-sha256", object, "--", "."],
+    ) else {
+        return Vec::new(); // no match (exit 1) or not a tree-ish
+    };
+    let prefix = format!("{object}:");
+    let mut out = Vec::new();
+    for line in String::from_utf8_lossy(&hits).lines() {
+        let Some(path) = line.strip_prefix(&prefix) else {
+            continue;
+        };
+        let Ok(bytes) = file_at(root, object, Path::new(path)) else {
+            continue;
+        };
+        let Ok(arts) =
+            crate::formats::generic::parse_generic_yaml(&String::from_utf8_lossy(&bytes), None)
+        else {
+            continue;
+        };
+        for a in arts {
+            if let Ok(Some(f)) = frozen_of(&a) {
+                out.push((a.id, f));
+            }
+        }
+    }
+    out
 }
 
 /// `path` relative to `root` (for `git show <rev>:./<rel>`).
@@ -313,9 +345,14 @@ fn diag(sev: Severity, id: &str, rule: &str, msg: String) -> Diagnostic {
 
 /// Check every experiment card and verdict. `project_root` is where judge,
 /// held-out and evidence paths resolve and where git runs.
+///
+/// `experiment_schema` says whether the project loads the `experiment`
+/// schema. Only then are the repository's tags read for recorded freezes
+/// (one `git grep` per tagged commit), so a project without experiments pays nothing.
 pub fn validate_experiments<'a>(
     artifacts: impl IntoIterator<Item = &'a Artifact>,
     project_root: &Path,
+    experiment_schema: bool,
 ) -> Vec<Diagnostic> {
     let all: Vec<&Artifact> = artifacts.into_iter().collect();
     let cards: BTreeMap<&str, &Artifact> = all
@@ -337,23 +374,6 @@ pub fn validate_experiments<'a>(
                 format!("experiment card: {p}"),
             ));
         }
-        if let Some(src) = card.source_file.as_deref() {
-            let current = frozen_of(card).ok().flatten();
-            for earlier in scan.freezes(&relative_to(project_root, src), id) {
-                if current.as_ref() != Some(&earlier) {
-                    out.push(diag(
-                        Severity::Error,
-                        id,
-                        RULE_FROZEN,
-                        format!(
-                            "{id} was frozen at tag `{}`, and the card no longer carries that freeze; \
-                             a frozen card is never edited or re-frozen: write a new card that supersedes it",
-                            earlier.tag
-                        ),
-                    ));
-                }
-            }
-        }
         let frozen = match frozen_of(card) {
             Ok(Some(f)) => f,
             Ok(None) => continue,
@@ -367,9 +387,41 @@ pub fn validate_experiments<'a>(
                 continue;
             }
         };
-        let commit = tag_commit(project_root, &frozen.tag);
+        let commit = scan.commit(&frozen.tag);
         tag_commits.insert(id, commit.clone());
         out.extend(check_frozen(card, &frozen, commit, project_root));
+    }
+
+    // Every freeze a tag records must still be there, unchanged, on an
+    // experiment-card of that id: a removed `frozen` block, a second freeze
+    // under another tag, a changed type and a removed card are all seen.
+    if experiment_schema {
+        let by_id: BTreeMap<&str, &Artifact> = all.iter().map(|a| (a.id.as_str(), *a)).collect();
+        for r in scan.recorded() {
+            let id = r.id.as_str();
+            let tag = &r.frozen.tag;
+            let problem = match by_id.get(id) {
+                None => Some(format!(
+                    "{id} was frozen at tag `{tag}` and is no longer in the project; \
+                     a frozen card stays, and a follow-up is a new card that supersedes it"
+                )),
+                Some(a) if a.artifact_type != CARD_TYPE => Some(format!(
+                    "{id} was frozen at tag `{tag}` as an {CARD_TYPE} and is now a {}; \
+                     a frozen card is never edited",
+                    a.artifact_type
+                )),
+                Some(a) if frozen_of(a).ok().flatten().as_ref() != Some(&r.frozen) => {
+                    Some(format!(
+                        "{id} was frozen at tag `{tag}`, and the card no longer carries that freeze; \
+                     a frozen card is never edited or re-frozen: write a new card that supersedes it"
+                    ))
+                }
+                Some(_) => None,
+            };
+            if let Some(m) = problem {
+                out.push(diag(Severity::Error, id, RULE_FROZEN, m));
+            }
+        }
     }
 
     for (id, card) in &cards {
@@ -668,16 +720,15 @@ pub fn freeze_card_in_file(
             "`{id}` is already frozen; a frozen card is never re-frozen: write a new card that supersedes it"
         )));
     }
-    if let Some(src) = card.source_file.as_deref() {
-        if let Some(earlier) = TagScan::new(project_root)
-            .freezes(&relative_to(project_root, src), id)
-            .first()
-        {
-            return Err(fail(format!(
-                "`{id}` was frozen at tag `{}`; a frozen card is never re-frozen: write a new card that supersedes it",
-                earlier.tag
-            )));
-        }
+    if let Some(earlier) = TagScan::new(project_root)
+        .recorded()
+        .into_iter()
+        .find(|r| r.id == id)
+    {
+        return Err(fail(format!(
+            "`{id}` was frozen at tag `{}`; a frozen card is never re-frozen: write a new card that supersedes it",
+            earlier.frozen.tag
+        )));
     }
     let problems = card_problems(card);
     if !problems.is_empty() {
@@ -817,7 +868,7 @@ mod tests {
         }
         fn validate(&self) -> Vec<Diagnostic> {
             let arts = self.load();
-            validate_experiments(arts.iter(), self.root())
+            validate_experiments(arts.iter(), self.root(), true)
         }
         /// Freeze EXP-1 at `tag`, commit and tag; return the tag's commit.
         fn freeze(&self, tag: &str) -> String {
@@ -1140,6 +1191,118 @@ mod tests {
         );
     }
 
+    /// Fourth-review counterexample: changing a frozen card's type hid it
+    /// from every check. A freeze a tag records is checked whatever the
+    /// artifact's type is now, and a removed card is reported too.
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_retyped_or_removed_frozen_card_fails_validate() {
+        let r = Repo::new();
+        r.commit("init");
+        r.freeze("exp-1");
+        let s = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
+        r.write(
+            "cards.yaml",
+            &s.replace("type: experiment-card", "type: requirement")
+                .replace("at least 20% faster on every seed", "at least 10% faster"),
+        );
+        r.commit("retype");
+        assert_eq!(
+            errors(&r.validate(), RULE_FROZEN),
+            vec![
+                "EXP-1 was frozen at tag `exp-1` as an experiment-card and is now a requirement; \
+                 a frozen card is never edited"
+                    .to_string()
+            ]
+        );
+        r.write("cards.yaml", "artifacts: []\n");
+        r.commit("remove");
+        assert_eq!(
+            errors(&r.validate(), RULE_FROZEN),
+            vec![
+                "EXP-1 was frozen at tag `exp-1` and is no longer in the project; \
+                 a frozen card stays, and a follow-up is a new card that supersedes it"
+                    .to_string()
+            ]
+        );
+        // Without the experiment schema the tag scan does not run.
+        let arts = r.load();
+        assert!(validate_experiments(arts.iter(), r.root(), false).is_empty());
+    }
+
+    /// Fourth-review counterexamples: a tag differing only in case (one ref
+    /// file on a case-insensitive file system) and a symbolic ref under
+    /// `refs/tags/` are not the tag.
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_case_variant_or_symbolic_tag_does_not_anchor_a_freeze() {
+        let schema = crate::schema::Schema::merge(&[
+            crate::embedded::load_embedded_schema("common").unwrap(),
+            crate::embedded::load_embedded_schema("experiment").unwrap(),
+        ]);
+        for how in ["case", "symref"] {
+            let r = Repo::new();
+            r.commit("init");
+            freeze_card_in_file(
+                "EXP-1",
+                "exp-1",
+                &r.root().join("cards.yaml"),
+                &r.store(),
+                &schema,
+                r.root(),
+            )
+            .unwrap();
+            r.commit("freeze");
+            if how == "case" {
+                r.git(&["tag", "EXP-1"]);
+            } else {
+                r.git(&["branch", "frz"]);
+                r.git(&["symbolic-ref", "refs/tags/exp-1", "refs/heads/frz"]);
+            }
+            assert_eq!(
+                errors(&r.validate(), RULE_FROZEN),
+                vec!["frozen tag `exp-1`: `exp-1` is not a tag in this repository".to_string()],
+                "{how}"
+            );
+        }
+    }
+
+    /// A `frozen` block that no tag of its name records is not a recorded
+    /// freeze: written and committed under another tag, then removed, it
+    /// leaves nothing to check, and the card can still be frozen.
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_frozen_block_under_another_tag_is_not_a_recorded_freeze() {
+        let r = Repo::new();
+        r.commit("init");
+        let schema = crate::schema::Schema::merge(&[
+            crate::embedded::load_embedded_schema("common").unwrap(),
+            crate::embedded::load_embedded_schema("experiment").unwrap(),
+        ]);
+        let freeze = |tag: &str| {
+            freeze_card_in_file(
+                "EXP-1",
+                tag,
+                &r.root().join("cards.yaml"),
+                &r.store(),
+                &schema,
+                r.root(),
+            )
+        };
+        let draft = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
+        freeze("exp-1").unwrap();
+        r.commit("freeze, never tagged exp-1");
+        r.git(&["tag", "other"]);
+        r.write("cards.yaml", &draft);
+        r.commit("back to the draft");
+        assert!(
+            errors(&r.validate(), RULE_FROZEN).is_empty(),
+            "{:?}",
+            r.validate()
+        );
+        freeze("exp-2").unwrap();
+    }
+
     /// `run-commit` must be a full sha: `HEAD` or a short sha resolves today
     /// but names a different commit once history moves (#1385 review).
     // rivet: verifies REQ-430
@@ -1180,13 +1343,13 @@ mod tests {
         let e = errors(&r.validate(), RULE_FROZEN);
         assert_eq!(e.len(), 2, "{e:?}");
         assert!(
-            e[0].contains(
-                "EXP-1 was frozen at tag `exp-1`, and the card no longer carries that freeze"
-            ),
+            e[0].contains("tag `exp-2` is not on the commit that froze the card"),
             "{e:?}"
         );
         assert!(
-            e[1].contains("tag `exp-2` is not on the commit that froze the card"),
+            e[1].contains(
+                "EXP-1 was frozen at tag `exp-1`, and the card no longer carries that freeze"
+            ),
             "{e:?}"
         );
         // Editing the frozen block without committing it differs from the tag.
@@ -1363,10 +1526,10 @@ mod tests {
         assert_eq!(
             e,
             vec![
+                "frozen card: `frozen.card-sha256` is missing or not a string".to_string(),
                 "EXP-1 was frozen at tag `exp-1`, and the card no longer carries that freeze; \
                  a frozen card is never edited or re-frozen: write a new card that supersedes it"
-                    .to_string(),
-                "frozen card: `frozen.card-sha256` is missing or not a string".to_string()
+                    .to_string()
             ]
         );
     }

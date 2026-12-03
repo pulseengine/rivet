@@ -68,20 +68,22 @@ script's bytes.
 
 From then on `rivet validate` reports `experiment-frozen` errors when:
 
-- the tag is not a tag: only the exact ref `refs/tags/<tag>` counts, so a
-  branch of that name, or a branch or tag spelled `refs/tags/<tag>`, does
-  not;
+- the tag is not a tag: only a ref stored exactly as `refs/tags/<tag>`
+  counts, so a branch of that name, a ref spelled `refs/tags/<tag>`, a tag
+  differing only in case, or a symbolic ref does not;
 - the card in the working tree, or the card as committed at the tag, does
   not match `card-sha256` (the card was edited after freezing);
 - the `frozen` block differs from the one at the tag;
 - the card was already frozen in any parent of the tag commit (a merge's
-  side parent included), so the tag is not
-  on the freeze commit (it was moved one commit later, or the card
-  re-frozen in the next commit);
-- any tag records an earlier freeze of the card (the card as committed at
-  that tag carries a `frozen` block naming it) that the card no longer
-  carries: its `frozen` block was removed, or it was frozen again under a
-  new tag. This check runs for unfrozen cards too;
+  side parent included), so the tag is not on the freeze commit (it was
+  moved one commit later, or the card re-frozen in the next commit);
+- a freeze that any tag records is no longer in place: at every tag,
+  rivet reads each file holding `card-sha256`, and each card there whose
+  `frozen` block names that tag must still exist, still be an
+  `experiment-card`, and still carry exactly that `frozen` block. So a removed
+  `frozen` block, a second freeze under a new tag, a changed type, a changed
+  id and a removed card all fail. This scan runs only when the project loads
+  the `experiment` schema, with one `git grep` per tagged commit;
 - the judge script at the tag or in the working tree does not match
   `judge-sha256`;
 - a `held-out` file does not match its `sha256`.
@@ -109,11 +111,11 @@ to the old one. `supersedes` must name a frozen card.
 ```
 
 `rivet validate` reports `experiment-verdict` errors when the card it judges
-is not frozen, when `run-commit` is not the full sha of a commit (`HEAD`, a tag name
-or a short sha would name another commit once history moves, and an
-annotated tag's object sha is not a commit), when it is not
-the commit of the card's tag (only runs from the tag count), and when the judge output or an evidence file is
-missing or does not match its sha256.
+is not frozen, when `run-commit` is not the full sha of a commit (`HEAD`, a
+tag name or a short sha would name another commit once history moves, and an
+annotated tag's object sha is not a commit), when it is not the commit of
+the card's tag (only runs from the tag count), and when the judge output or
+an evidence file is missing or does not match its sha256.
 
 ## What this does not check
 
@@ -124,12 +126,11 @@ missing or does not match its sha256.
   tag, since runs must come from the tag's commit.
 - Who read a held-out file, and when, is not visible to rivet; only the
   file's integrity is checked.
-- An earlier freeze is found through the tags that exist in the local
-  clone, at the card's current file path and id. A deleted tag, a tag
-  re-pointed with `git tag -f`, or a card moved to another file or given
-  another id hides it. Push signed tags, so that a deleted or moved tag is
-  visible
-  on the remote.
+- rivet reads the refs of the local clone. Deleting a tag, re-pointing it
+  with `git tag -f`, or rewriting refs by hand hides the freeze it
+  recorded. Push signed tags, so that the remote keeps the record.
+- A frozen card stays in the file it was frozen in: at the tag it is read
+  from its current path, so moving it to another file fails validate.
 - The checks run in `rivet validate` on the command line. They need git and
   the tag in the local clone; a missing tag is an error, not a skip.
 

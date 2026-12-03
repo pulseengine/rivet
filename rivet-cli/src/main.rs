@@ -4376,11 +4376,14 @@ fn run_validation(cli: &Cli, opts: &ValidateOptions<'_>) -> Result<ValidationRun
 
     // REQ-430 / #1385: experiment cards and verdicts. A frozen card is
     // checked against its git tag; a verdict needs a frozen card and runs
-    // from that tag. Projects that do not load the experiment schema have
-    // no such artifacts, so this adds nothing for them.
+    // from that tag, and every freeze a tag records must still be in place.
+    // Projects that do not load the experiment schema skip the tag scan.
     diagnostics.extend(rivet_core::experiment::validate_experiments(
         store.iter(),
         &cli.project,
+        schema
+            .artifact_type(rivet_core::experiment::CARD_TYPE)
+            .is_some(),
     ));
 
     // REQ-062 / F2a: surface malformed artifact files as Error diagnostics.
