@@ -155,9 +155,11 @@ A freeze that is not committed yet only warns that its tag does not exist,
 so the pre-commit hook lets the freeze commit through; once the freeze is
 committed, a missing tag is an error. A freeze either card loader reads at
 a tag is recorded. At its tag the project is loaded the way `rivet validate` loads it: the
-tag's tree is checked out (through a scratch index; the repository is not
-touched), and its `rivet.yaml`, schemas and every source are read by
-rivet's own loaders. The card must be there exactly once, in every source
+tag's tree is written to a temporary directory from git's raw blobs (no
+filter such as LFS runs, nothing is fetched, the repository is not
+touched; an absolute source path or link target under the repository is
+read in that copy, and a link out of it is not followed), and its
+`rivet.yaml`, schemas and every source are read by rivet's own loaders. The card must be there exactly once, in every source
 format, and match its digest and frozen block. A tag whose `rivet.yaml`
 does not load, or holds none where the project is, is an error. Only
 a tag of that name blocks `freeze`; a branch of that name does not, and a

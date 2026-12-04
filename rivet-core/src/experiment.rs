@@ -313,43 +313,39 @@ fn temp_tree() -> Result<TempTree, String> {
     Ok(TempTree(dir))
 }
 
-/// The tree of `commit` written out under `into`, through a scratch index
-/// (the repository's own index, worktrees and refs are not touched, and
-/// unlike `git archive` no `export-ignore` attribute leaves a file out).
-fn check_out_tree(top: &Path, commit: &str, into: &Path) -> Result<(), String> {
-    let index = into.join("index");
-    let tree = into.join("tree");
-    let run = |args: &[&str]| -> Result<(), String> {
-        let out = Command::new("git")
-            .arg("--no-replace-objects")
-            .arg("-C")
-            .arg(top)
-            .args(["-c", "core.quotePath=false"])
-            .args(args)
-            .env("GIT_INDEX_FILE", &index)
-            .env("LC_ALL", "C")
-            .output()
-            .map_err(|e| format!("cannot run git: {e}"))?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
-        }
-    };
-    run(&["read-tree", commit])?;
-    let prefix = format!("{}/", tree.display());
-    run(&["checkout-index", "-a", "-f", &format!("--prefix={prefix}")])
-}
-
-/// Every entry for card `id` the project in `dir` loads: its rivet.yaml,
+/// Every entry for card `id` the project in `dir` (a checkout under `tree`
+/// of the repository at `top`) loads: its rivet.yaml,
 /// its schemas and every source, through the loaders `rivet validate`
 /// uses, before the store keeps one entry per id. `Ok(None)` when the
 /// config there does not parse as a ProjectConfig (an older shape, read
 /// only by the plain-YAML scan).
-fn project_entries(dir: &Path, id: &str) -> Result<Option<Vec<Artifact>>, String> {
-    let Ok(config) = crate::load_project_config(&dir.join("rivet.yaml")) else {
+fn project_entries(
+    dir: &Path,
+    id: &str,
+    top: &Path,
+    tree: &Path,
+) -> Result<Option<Vec<Artifact>>, String> {
+    let Ok(mut config) = crate::load_project_config(&dir.join("rivet.yaml")) else {
         return Ok(None);
     };
+    // An absolute source path names the machine that committed it: under
+    // the repository it is the same path in the checkout; elsewhere it
+    // cannot be read from the tag.
+    for source in &mut config.sources {
+        let p = Path::new(&source.path);
+        if p.is_absolute() {
+            let rel = resolved(p)
+                .strip_prefix(top)
+                .map(Path::to_path_buf)
+                .map_err(|_| {
+                    format!(
+                        "source `{}` is an absolute path outside the repository",
+                        source.path
+                    )
+                })?;
+            source.path = tree.join(rel).to_string_lossy().to_string();
+        }
+    }
     let schemas_dir = crate::resolve_schemas_dir_for(dir);
     let schema = crate::load_schemas(&config.project.schemas, &schemas_dir)
         .map_err(|e| format!("its schemas do not load: {e}"))?;
@@ -1156,15 +1152,60 @@ impl TagScan<'_> {
         }
         let dir = prefix.clone();
         let tmp = temp_tree()?;
-        check_out_tree(&top, commit, &tmp.0)?;
+        let tree = tmp.0.join("tree");
+        self.write_tree(&listing, &top, &tree)?;
         let project = if dir.is_empty() {
-            tmp.0.join("tree")
+            tree.clone()
         } else {
-            tmp.0.join("tree").join(&dir)
+            tree.join(&dir)
         };
-        project_entries(&project, id)?
+        let top_canon = top.canonicalize().unwrap_or_else(|_| top.clone());
+        project_entries(&project, id, &top_canon, &tree)?
             .map(Some)
             .ok_or_else(|| "its rivet.yaml does not load as a project config".to_string())
+    }
+
+    /// The tree `listing` describes, written under `tree` from git's raw
+    /// blobs: no filter (LFS, ident, eol) runs, nothing is fetched, and the
+    /// repository is not touched. A symbolic link stays inside the
+    /// checkout: an absolute target under the repository points to the
+    /// same path in the checkout, and a link out of it is not written (the
+    /// loader reads nothing through it; the tag scan reports it).
+    fn write_tree(&mut self, listing: &[Entry], top: &Path, tree: &Path) -> Result<(), String> {
+        let top_canon = top.canonicalize().unwrap_or_else(|_| top.to_path_buf());
+        for (oid, path, link) in listing {
+            let dest = tree.join(path);
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot write {}: {e}", parent.display()))?;
+            }
+            let bytes = self.blob(oid)?;
+            if !*link {
+                std::fs::write(&dest, &bytes)
+                    .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+                continue;
+            }
+            let target = String::from_utf8_lossy(&bytes).to_string();
+            let dir = path.rsplit_once('/').map_or("", |(d, _)| d);
+            let inside = if Path::new(&target).is_absolute() {
+                resolved(Path::new(&target))
+                    .strip_prefix(&top_canon)
+                    .ok()
+                    .map(|rel| join_path("", &rel.to_string_lossy()))
+            } else {
+                Some(join_path(dir, &target))
+            };
+            // Out of the checkout: not written.
+            let Some(inside) = inside.filter(|p| p != ".." && !p.starts_with("../")) else {
+                continue;
+            };
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(tree.join(&inside), &dest)
+                .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+            #[cfg(not(unix))]
+            let _ = inside;
+        }
+        Ok(())
     }
 }
 
@@ -6313,5 +6354,117 @@ mod tests {
             ),
             "{e:?}"
         );
+    }
+
+    /// Freeze EXP-1 in `card` (relative to the repository), commit a tag
+    /// whose card is edited (its frozen block kept), put the frozen text
+    /// back; return validate's frozen-rule errors for `scope`.
+    fn tag_holds_an_edited_card(r: &Repo, card: &str, scope: &ExperimentScope) -> Vec<String> {
+        let path = r.root().join(card);
+        freeze_card_in_file(
+            "EXP-1",
+            "exp-1",
+            &path,
+            &store_of(load_file(&path)),
+            &experiment_schema(),
+            r.root(),
+            scope,
+        )
+        .unwrap();
+        let frozen = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, frozen.replace("at least 20%", "at least 5%")).unwrap();
+        r.commit("freeze, with an edited card");
+        r.git(&["tag", "exp-1"]);
+        std::fs::write(&path, &frozen).unwrap();
+        r.commit("the frozen text back");
+        let arts = load_file(&path);
+        errors(
+            &validate_experiments(arts.iter(), r.root(), Some(scope)),
+            RULE_FROZEN,
+        )
+    }
+
+    const AT_TAG_EDITED: &str = "the card at tag `exp-1` does not match the frozen digest; the tag was made from another version of the card";
+
+    /// Twenty-fourth-review counterexample 1: an absolute source path is
+    /// read in the checkout of the tag, not in the working tree.
+    // rivet: verifies REQ-430
+    #[test]
+    fn an_absolute_source_is_read_from_the_tag() {
+        let r = Repo::new();
+        r.write("cards.yaml", "artifacts: []\n");
+        std::fs::create_dir_all(r.root().join("artifacts")).unwrap();
+        r.write("artifacts/cards.yaml", CARD);
+        let abs = r.root().join("artifacts").to_string_lossy().to_string();
+        r.write(
+            "rivet.yaml",
+            &format!("project:\n  name: p\nsources:\n  - path: {abs}\n    format: generic-yaml\n"),
+        );
+        r.commit("init");
+        let e = tag_holds_an_edited_card(
+            &r,
+            "artifacts/cards.yaml",
+            &ExperimentScope::of(&[abs.as_str()]),
+        );
+        assert!(e.contains(&AT_TAG_EDITED.to_string()), "{e:?}");
+    }
+
+    /// Twenty-fourth-review counterexample 2: a source directory linked by
+    /// an absolute path is read in the checkout of the tag.
+    // rivet: verifies REQ-430
+    #[cfg(unix)]
+    #[test]
+    fn an_absolutely_linked_source_is_read_from_the_tag() {
+        let r = Repo::new();
+        r.write("cards.yaml", "artifacts: []\n");
+        std::fs::create_dir_all(r.root().join("real")).unwrap();
+        r.write("real/cards.yaml", CARD);
+        std::os::unix::fs::symlink(r.root().join("real"), r.root().join("artifacts")).unwrap();
+        r.write(
+            "rivet.yaml",
+            "project:\n  name: p\nsources:\n  - path: artifacts\n    format: generic-yaml\n",
+        );
+        r.commit("init");
+        let e = tag_holds_an_edited_card(
+            &r,
+            "artifacts/cards.yaml",
+            &ExperimentScope::of(&["artifacts"]),
+        );
+        assert!(e.contains(&AT_TAG_EDITED.to_string()), "{e:?}");
+    }
+
+    /// Twenty-fourth-review side effect: the tag is written from raw blobs,
+    /// so no filter runs (here one that would fail, as LFS does offline).
+    // rivet: verifies REQ-430
+    #[test]
+    fn no_filter_runs_when_the_tag_is_loaded() {
+        let r = Repo::new();
+        r.write(".gitattributes", "*.bin filter=boom\n");
+        r.git(&["config", "filter.boom.clean", "cat"]);
+        r.git(&["config", "filter.boom.smudge", "false"]);
+        r.git(&["config", "filter.boom.required", "true"]);
+        r.write("data.bin", "payload\n");
+        r.commit("init");
+        r.freeze("exp-1");
+        assert!(
+            errors(&r.validate(), RULE_FROZEN).is_empty(),
+            "{:?}",
+            r.validate()
+        );
+    }
+
+    /// A relative link that leaves the repository is not written into the
+    /// tag's copy, so it reads nothing outside it (and no dangling link
+    /// trips the loader).
+    // rivet: verifies REQ-430
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_link_out_of_the_repository_is_not_followed_at_the_tag() {
+        let r = Repo::new();
+        std::os::unix::fs::symlink("../outside.yaml", r.root().join("outside.yaml")).unwrap();
+        r.commit("init");
+        r.freeze("exp-1");
+        let e = errors(&r.validate(), RULE_FROZEN);
+        assert!(!e.iter().any(|m| m.contains("cannot be loaded")), "{e:?}");
     }
 }
