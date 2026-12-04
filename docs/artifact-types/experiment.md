@@ -117,6 +117,10 @@ From then on `rivet validate` reports `experiment-frozen` errors when:
 - a `held-out` file does not match its `sha256` (either the file's own or
   that of its text with CRLF read as LF, as a `core.autocrlf` checkout
   writes it; the same holds for a verdict's files);
+- a frozen card is not found at its tag through the `rivet.yaml` committed
+  there alone (the freeze commit left out the config change that names the
+  card's source), since such a freeze is lost once the sources move;
+  `freeze` refuses while `rivet.yaml` is not committed as it is;
 - `rivet.yaml` (or the file it links to) is not committed while the
   repository has tags: older tags are read through the config committed
   with them; at a tag, a `rivet.yaml` link that cannot be followed within
@@ -174,8 +178,14 @@ an evidence file is missing or does not match its sha256.
   has nothing recorded to check. Deleting a tag,
   re-pointing it with `git tag -f`, or rewriting tag refs by hand hides the
   freeze it recorded.
-- A project found at a tag by its path or its `project.name`: renaming the
-  project and moving it in the same change hides its earlier freezes. Push signed tags, so that the remote keeps the record.
+- A project is found at a tag by its path or its `project.name`: once it
+  has both been renamed and moved (in one change or several), its earlier
+  freezes are hidden. Push signed tags, so that the remote keeps the record.
+- An artifact file under the sources that did not parse at an old tag
+  stays an error once the experiment schema is loaded, even if it was
+  fixed later, since a freeze in it could not be checked: adopting
+  experiments in a repository with such a tag needs that file fixed at a
+  new tag and the old tag removed from the local clone.
 - Project names are unique within a repository: two projects with the
   same `project.name` read each other's freezes, since a project is found
   at a tag by its path or its name.

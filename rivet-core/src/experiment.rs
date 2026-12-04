@@ -128,6 +128,19 @@ fn path_in(a: &Artifact, field: &str) -> Option<String> {
 #[must_use]
 pub fn card_problems(card: &Artifact) -> Vec<String> {
     let mut p = Vec::new();
+    if let Some(held) = card.fields.get("held-out") {
+        let has = |k: &str| {
+            held.get(k)
+                .and_then(|v| v.as_str())
+                .is_some_and(|v| !v.trim().is_empty())
+        };
+        if !has("path") || !has("sha256") {
+            p.push(
+                "`held-out` needs a `path` and its `sha256`, so the data is fixed by the card"
+                    .to_string(),
+            );
+        }
+    }
     for f in [
         "question",
         "prediction",
@@ -608,7 +621,7 @@ impl<'r> TagScan<'r> {
         }
         let mut seen_errors: Vec<String> = Vec::new();
         for (tag, object) in tags {
-            let (found, errs) = self.freezes_in(&top, &prefix, &object, &tag);
+            let (found, errs) = self.freezes_in(&top, &prefix, &object, &tag, true);
             for (key, e) in errs {
                 if !seen_errors.contains(&key) {
                     seen_errors.push(key);
@@ -627,6 +640,25 @@ impl<'r> TagScan<'r> {
 }
 
 impl TagScan<'_> {
+    /// Whether the freeze of card `id` is found in the tree of `commit`
+    /// (its tag's) through the config committed there alone, without
+    /// today's sources: only then does the record survive a later move of
+    /// the sources. `None` when the repository cannot be read (reported
+    /// elsewhere).
+    fn found_through_tag_config(
+        &mut self,
+        commit: &str,
+        tag: &str,
+        id: &str,
+        frozen: &Frozen,
+    ) -> Option<bool> {
+        let Ok(Some((top, prefix))) = self.repo() else {
+            return None;
+        };
+        let (found, _) = self.freezes_in(&top, &prefix, commit, tag, false);
+        Some(found.iter().any(|(i, f)| i == id && f == frozen))
+    }
+
     /// Whether card `id` already carried a `frozen` block in any parent of
     /// `commit` (every parent, so a merge cannot bring a freeze in from a
     /// side branch), in whatever file of the project's sources it sat
@@ -644,7 +676,7 @@ impl TagScan<'_> {
             .map(|l| l.trim().to_string())
             .collect();
         parents.iter().any(|p| {
-            self.freezes_in(&top, &prefix, p, p)
+            self.freezes_in(&top, &prefix, p, p, true)
                 .0
                 .iter()
                 .any(|(i, _)| i == id)
@@ -658,18 +690,28 @@ impl TagScan<'_> {
     /// path or naming this project; with no such config in the tree, the
     /// whole tree is read, and a file outside today's sources that does not
     /// parse is skipped (the loader read no config there to load it from).
-    fn freezes_in(&mut self, top: &Path, prefix: &str, object: &str, label: &str) -> TreeFreezes {
+    fn freezes_in(
+        &mut self,
+        top: &Path,
+        prefix: &str,
+        object: &str,
+        label: &str,
+        with_today: bool,
+    ) -> TreeFreezes {
         let tag = label;
         let mut found: Vec<(String, Frozen)> = Vec::new();
         // (key, message): a file that does not parse is keyed by its blob,
         // so each version is reported once however many tags reach it.
         let mut errors: Vec<(String, String)> = Vec::new();
-        let today: Vec<String> = self
-            .scope
-            .sources
-            .iter()
-            .map(|s| join_path(prefix, &source_in_repo(self.root, s)))
-            .collect();
+        let today: Vec<String> = if with_today {
+            self.scope
+                .sources
+                .iter()
+                .map(|s| join_path(prefix, &source_in_repo(self.root, s)))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let top_canon = top.canonicalize().unwrap_or_else(|_| top.to_path_buf());
         let listing = self
             .listings
@@ -894,6 +936,29 @@ fn config_committed(root: &Path, top: &Path) -> bool {
         Some(rel) => tracked(&top, &rel),
         None => false,
     }
+}
+
+/// Whether the project's rivet.yaml is committed and unchanged since the
+/// last commit (its link target too). No rivet.yaml on disk: nothing to
+/// check.
+fn config_clean(root: &Path, top: &Path) -> bool {
+    let config = root.join("rivet.yaml");
+    if !config.exists() {
+        return true;
+    }
+    if !config_committed(root, top) {
+        return false;
+    }
+    let mut paths = vec![config.clone()];
+    if let Ok(t) = config.canonicalize() {
+        paths.push(t);
+    }
+    paths.iter().all(|p| {
+        let Some(p) = p.to_str() else {
+            return false;
+        };
+        git(root, &["status", "--porcelain", "--", p]).is_ok_and(|out| out.is_empty())
+    })
 }
 
 /// `path` with its longest existing ancestor resolved (`/var` is
@@ -1241,6 +1306,20 @@ pub fn validate_experiments<'a>(
         };
         let commit = scan.commit(&frozen.tag);
         tag_commits.insert(id, commit.clone());
+        if let (Some(_), Ok(c)) = (scope, &commit) {
+            if scan.found_through_tag_config(c, &frozen.tag, id, &frozen) == Some(false) {
+                out.push(diag(
+                    Severity::Error,
+                    id,
+                    RULE_FROZEN,
+                    format!(
+                        "the freeze is not where the rivet.yaml committed at tag `{}` loads cards from, \
+                         so it would be lost once the sources move; commit rivet.yaml with the freeze",
+                        frozen.tag
+                    ),
+                ));
+            }
+        }
         out.extend(check_frozen(card, &frozen, commit, project_root, &mut scan));
     }
 
@@ -1458,6 +1537,13 @@ fn check_verdict(
     let mut out = Vec::new();
     let mut err = |m: String| out.push(diag(Severity::Error, id, RULE_VERDICT, m));
 
+    match text_field(v, "verdict") {
+        Some("keep" | "tie" | "inconclusive" | "invalid") => {}
+        other => err(format!(
+            "`verdict` is {}; it is one of keep, tie, inconclusive, invalid",
+            other.map_or("missing".to_string(), |o| format!("`{o}`"))
+        )),
+    }
     for (field, entry) in files_of(v) {
         match entry {
             Err(e) => err(format!("`{field}`: {e}")),
@@ -1661,7 +1747,16 @@ pub fn freeze_card_in_file(
             file.display()
         )));
     }
-    let (recorded, unreadable) = TagScan::new(project_root, scope).recorded();
+    let mut scan = TagScan::new(project_root, scope);
+    if let Ok(Some((top, _))) = scan.repo() {
+        if !config_clean(project_root, &top) {
+            return Err(fail(format!(
+                "`{id}` cannot be frozen while `rivet.yaml` (or the file it links to) is not committed \
+                 as it is: a freeze is found later through the config committed with its tag; commit it first"
+            )));
+        }
+    }
+    let (recorded, unreadable) = scan.recorded();
     if !unreadable.is_empty() {
         return Err(fail(format!(
             "`{id}` cannot be frozen while an earlier freeze could be hidden: {}",
@@ -1774,9 +1869,14 @@ mod tests {
             r.git(&["config", "tag.gpgsign", "false"]);
             r.write("judge.sh", "#!/bin/sh\necho keep\n");
             r.write("cards.yaml", CARD);
-            // A committed config with no sources: a tree with no rivet.yaml
-            // at all is read whole, which would mask what a test checks.
-            r.write("rivet.yaml", "project:\n  name: p\n");
+            // A committed config naming the cards' source, as a project's
+            // does: a tree with no rivet.yaml at all is read whole, which
+            // would mask what a test checks, and a freeze must be found
+            // through the config committed with its tag.
+            r.write(
+                "rivet.yaml",
+                "project:\n  name: p\nsources:\n  - path: .\n    format: generic-yaml\n",
+            );
             r
         }
         fn root(&self) -> &Path {
@@ -2739,6 +2839,10 @@ mod tests {
     #[test]
     fn other_projects_configs_are_not_read() {
         let r = Repo::new();
+        r.write(
+            "rivet.yaml",
+            "project:\n  name: cache-study\nsources:\n  - path: cards.yaml\n    format: generic-yaml\n",
+        );
         let config = |name: &str, dir: &str| {
             format!(
                 "project:\n  name: {name}\nsources:\n  - path: {dir}\n    format: generic-yaml\n"
@@ -4584,6 +4688,102 @@ mod tests {
         assert_eq!(
             errors(&r.validate(), RULE_VERDICT),
             vec!["judges 2 cards; a verdict judges exactly one".to_string()]
+        );
+    }
+
+    /// Fifteenth-review counterexample: a freeze committed with a rivet.yaml
+    /// that does not name the card's source would be lost once the sources
+    /// move. freeze refuses a config that is not committed as it is, and a
+    /// freeze not found through its tag's config fails validate at once.
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_freeze_must_be_found_through_the_config_committed_with_its_tag() {
+        let config = |srcs: &str| format!("project:\n  name: p\nsources:\n{srcs}");
+        let both = "  - path: artifacts\n    format: generic-yaml\n  - path: experiments\n    format: generic-yaml\n";
+        let old = "  - path: artifacts\n    format: generic-yaml\n";
+        let r = Repo::new();
+        r.write("cards.yaml", "artifacts: []\n");
+        r.write("rivet.yaml", &config(old));
+        std::fs::create_dir_all(r.root().join("experiments")).unwrap();
+        let card = r.root().join("experiments/exp.yaml");
+        std::fs::write(&card, CARD).unwrap();
+        r.commit("init");
+        let scope = ExperimentScope::of(&["artifacts", "experiments"]);
+        let freeze = || {
+            freeze_card_in_file(
+                "EXP-1",
+                "exp-1",
+                &card,
+                &store_of(load_file(&card)),
+                &experiment_schema(),
+                r.root(),
+                &scope,
+            )
+        };
+        // The config naming the new source is not committed: refused.
+        r.write("rivet.yaml", &config(both));
+        let err = freeze().unwrap_err().to_string();
+        assert!(err.contains("is not committed as it is"), "{err}");
+        // Committed, the freeze goes ahead; the freeze commit then carries
+        // the old config (as a commit of only the card would).
+        r.commit("name the experiments source");
+        freeze().unwrap();
+        // Another card with the same frozen block, where the old config
+        // does load from: a match is on id and block together.
+        let frozen = std::fs::read_to_string(&card).unwrap();
+        std::fs::create_dir_all(r.root().join("artifacts")).unwrap();
+        r.write("artifacts/other.yaml", &frozen.replace("EXP-1", "EXP-9"));
+        r.write("rivet.yaml", &config(old));
+        r.commit("freeze, with the config that does not name the source");
+        r.git(&["tag", "exp-1"]);
+        r.write("rivet.yaml", &config(both));
+        r.commit("name it again");
+        let arts = load_file(&card);
+        let e = errors(
+            &validate_experiments(arts.iter(), r.root(), Some(&scope)),
+            RULE_FROZEN,
+        );
+        let lost = "the freeze is not where the rivet.yaml committed at tag `exp-1` loads cards from, \
+                    so it would be lost once the sources move; commit rivet.yaml with the freeze";
+        assert!(e.contains(&lost.to_string()), "{e:?}");
+    }
+
+    /// Fifteenth-review weak spots: held-out data needs its sha256, and a
+    /// verdict value is one of the four.
+    // rivet: verifies REQ-430
+    #[test]
+    fn held_out_needs_a_sha256_and_a_verdict_one_of_four_values() {
+        let mut card = parse_generic_yaml_card(CARD);
+        card.fields.insert(
+            "held-out".to_string(),
+            rivet_yaml::from_str::<rivet_yaml::Value>("{path: held.csv}").unwrap(),
+        );
+        assert_eq!(
+            card_problems(&card),
+            vec![
+                "`held-out` needs a `path` and its `sha256`, so the data is fixed by the card"
+                    .to_string()
+            ]
+        );
+        let r = Repo::new();
+        r.commit("init");
+        let tagged = r.freeze("exp-1");
+        r.verdict(&tagged);
+        assert!(
+            errors(&r.validate(), RULE_VERDICT).is_empty(),
+            "{:?}",
+            r.validate()
+        );
+        let v = std::fs::read_to_string(r.root().join("verdicts.yaml")).unwrap();
+        r.write(
+            "verdicts.yaml",
+            &v.replace("verdict: keep", "verdict: passed"),
+        );
+        assert_eq!(
+            errors(&r.validate(), RULE_VERDICT),
+            vec![
+                "`verdict` is `passed`; it is one of keep, tie, inconclusive, invalid".to_string()
+            ]
         );
     }
 }
