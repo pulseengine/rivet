@@ -132,7 +132,9 @@ From then on `rivet validate` reports `experiment-frozen` errors when:
   freezes); `freeze` refuses it too;
 - a card has more than one entry in its file (overlapping sources would
   load one of them without a duplicate-id error), or more than one entry
-  in all the files the loader reads at its tag;
+  in the project as loaded at its tag;
+- a tag holds a frozen card, its `frozen` block naming another tag, that
+  no longer matches its digest (edited after the freeze, then reverted);
 - a frozen card is not found at its tag through the `rivet.yaml` committed
   there alone (the freeze commit left out the config change that names the
   card's source), since such a freeze is lost once the sources move;
@@ -148,12 +150,12 @@ From then on `rivet validate` reports `experiment-frozen` errors when:
 A freeze that is not committed yet only warns that its tag does not exist,
 so the pre-commit hook lets the freeze commit through; once the freeze is
 committed, a missing tag is an error. A freeze either card loader reads at
-a tag is recorded. A card at its tag is read by the loader that loads it (the
-generic or the stpa-yaml one; the latter keeps a scalar such as `-1` as its
-text), exactly as that loader reads a file (strictly, as UTF-8, and for
-the generic loader under its size limit), so text another loader reads
-differently, or a file the loader refuses, cannot stand in for the frozen
-card. Only
+a tag is recorded. At its tag the project is loaded the way `rivet validate` loads it: the
+tag's tree is checked out (through a scratch index; the repository is not
+touched), and its `rivet.yaml`, schemas and every source are read by
+rivet's own loaders. The card must be there exactly once, in every source
+format, and match its digest and frozen block. A tag whose `rivet.yaml`
+does not load, or holds none where the project is, is an error. Only
 a tag of that name blocks `freeze`; a branch of that name does not, and a
 name git itself refuses (`x.lock`, `a//b`) is refused.
 
@@ -226,9 +228,6 @@ an evidence file is missing or does not match its sha256.
   that `fields:` overrides, can still change on a frozen card. A judge
   script should read the card through rivet (`rivet get <id> --format
   json`), not by parsing the YAML itself.
-- The loader a card is read with at its tag is the one today's config
-  uses for it; switching a source between generic-yaml and stpa-yaml
-  around a freeze is not followed.
 - A card written with `provenance.created-by: ai-assisted` warns after it
   is frozen until it is marked reviewed; `rivet stamp <id> --reviewed-by
   <who>` does that without touching the digest, which leaves provenance out.
