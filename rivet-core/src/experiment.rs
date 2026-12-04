@@ -438,10 +438,6 @@ fn artifacts_in(text: &str) -> Result<Vec<Artifact>, String> {
 pub struct ExperimentScope {
     pub project_name: String,
     pub sources: Vec<String>,
-    /// The schemas directory this run resolved (`--schemas`, else the
-    /// project's or the binary's); a tag's project is loaded with it, so
-    /// the tag load and the working-tree run read the same schemas.
-    pub schemas_dir: Option<PathBuf>,
 }
 
 impl ExperimentScope {
@@ -451,7 +447,6 @@ impl ExperimentScope {
         ExperimentScope {
             project_name: "p".to_string(),
             sources: sources.iter().map(|s| s.to_string()).collect(),
-            schemas_dir: None,
         }
     }
 
@@ -460,7 +455,6 @@ impl ExperimentScope {
         ExperimentScope {
             project_name: config.project.name.clone(),
             sources: card_sources(&config.sources),
-            schemas_dir: None,
         }
     }
 
@@ -577,6 +571,8 @@ struct TagScan<'r> {
     /// One written copy per commit, shared by every card frozen there and
     /// removed when the scan drops.
     trees: BTreeMap<String, TempTree>,
+    /// The schemas directory this run uses, for loading a tag's project.
+    schemas_dir: Option<PathBuf>,
 }
 
 /// A freeze a tag records: the card `id` as committed at tag `tag` carries
@@ -609,6 +605,7 @@ impl<'r> TagScan<'r> {
             listings: BTreeMap::new(),
             loaded: Vec::new(),
             trees: BTreeMap::new(),
+            schemas_dir: None,
         }
     }
 
@@ -1186,7 +1183,7 @@ impl TagScan<'_> {
             tree.join(&dir)
         };
         let top_canon = top.canonicalize().unwrap_or_else(|_| top.clone());
-        let schemas_dir = self.scope.schemas_dir.clone();
+        let schemas_dir = self.schemas_dir.clone();
         project_entries(&project, id, &top_canon, &tree, schemas_dir.as_deref())?
             .map(Some)
             .ok_or_else(|| "its rivet.yaml does not load as a project config".to_string())
@@ -1656,6 +1653,19 @@ pub fn validate_experiments<'a>(
     project_root: &Path,
     scope: Option<&ExperimentScope>,
 ) -> Vec<Diagnostic> {
+    validate_experiments_with_schemas(artifacts, project_root, scope, None)
+}
+
+/// [`validate_experiments`], loading a frozen card's tag with the schemas
+/// directory this run uses (`--schemas`, else the project's or the
+/// binary's), so the tag load and the working-tree run read the same
+/// schemas. `None` resolves it from the tag's own tree.
+pub fn validate_experiments_with_schemas<'a>(
+    artifacts: impl IntoIterator<Item = &'a Artifact>,
+    project_root: &Path,
+    scope: Option<&ExperimentScope>,
+    schemas_dir: Option<&Path>,
+) -> Vec<Diagnostic> {
     let all: Vec<&Artifact> = artifacts.into_iter().collect();
     let cards: BTreeMap<&str, &Artifact> = all
         .iter()
@@ -1666,6 +1676,7 @@ pub fn validate_experiments<'a>(
     // Card id -> its frozen tag's commit, computed once per card.
     let mut tag_commits: BTreeMap<&str, Result<String, String>> = BTreeMap::new();
     let mut scan = TagScan::new(project_root, scope.unwrap_or(&ExperimentScope::default()));
+    scan.schemas_dir = schemas_dir.map(Path::to_path_buf);
     if scope.is_some_and(|s| s.project_name.trim().is_empty()) {
         out.push(Diagnostic::new(
             Severity::Error,
@@ -3360,7 +3371,6 @@ mod tests {
         let scope = ExperimentScope {
             project_name: "cache-study".to_string(),
             sources: vec!["artifacts".to_string()],
-            schemas_dir: None,
         };
         freeze_card_in_file(
             "EXP-1",
@@ -3408,7 +3418,6 @@ mod tests {
         let scope = ExperimentScope {
             project_name: "cache-study".to_string(),
             sources: vec!["artifacts".to_string()],
-            schemas_dir: None,
         };
         let project = r.root().join("proj");
         freeze_card_in_file(
@@ -3484,7 +3493,6 @@ mod tests {
         let scope = ExperimentScope {
             project_name: "cache-study".to_string(),
             sources: vec!["cards.yaml".to_string()],
-            schemas_dir: None,
         };
         let arts = r.load();
         let d = validate_experiments(arts.iter(), r.root(), Some(&scope));
@@ -3504,7 +3512,6 @@ mod tests {
             ExperimentScope {
                 project_name: "cache-study".to_string(),
                 sources: vec!["artifacts".to_string(), "stpa".to_string()],
-                schemas_dir: None,
             }
         );
     }
@@ -3621,7 +3628,6 @@ mod tests {
         let scope = ExperimentScope {
             project_name: "2024".to_string(),
             sources: vec!["artifacts".to_string()],
-            schemas_dir: None,
         };
         freeze_card_in_file(
             "EXP-1",
@@ -5540,7 +5546,6 @@ mod tests {
         let unnamed = ExperimentScope {
             project_name: " ".to_string(),
             sources: vec![".".to_string()],
-            schemas_dir: None,
         };
         let arts = r.load();
         assert_eq!(
@@ -6626,15 +6631,16 @@ mod tests {
         r.commit("init");
         r.freeze("exp-1");
         let arts = r.load();
-        let with = ExperimentScope {
-            schemas_dir: Some(outside.path().to_path_buf()),
-            ..ExperimentScope::of(&["."])
-        };
-        let d = validate_experiments(arts.iter(), r.root(), Some(&with));
+        let scope = ExperimentScope::of(&["."]);
+        let d = validate_experiments_with_schemas(
+            arts.iter(),
+            r.root(),
+            Some(&scope),
+            Some(outside.path()),
+        );
         assert!(errors(&d, RULE_FROZEN).is_empty(), "{d:?}");
-        let without = ExperimentScope::of(&["."]);
         let e = errors(
-            &validate_experiments(arts.iter(), r.root(), Some(&without)),
+            &validate_experiments(arts.iter(), r.root(), Some(&scope)),
             RULE_FROZEN,
         );
         assert!(e.iter().any(|m| m.contains("cannot be loaded")), "{e:?}");
