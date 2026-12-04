@@ -1102,9 +1102,32 @@ fn frozen_in_bytes(bytes: &[u8]) -> Result<Vec<(String, Frozen)>, String> {
     if !text.contains(FROZEN_FIELD) && !text.contains('\\') {
         return Ok(Vec::new());
     }
+    // Both card loaders' readings: the generic loader lets `fields:` win
+    // over a top-level key, the stpa-yaml loader the later key; a freeze
+    // either one loads is recorded.
+    let mut found = generic_freezes(&text)?;
+    if let Some(schema) = card_schema() {
+        for a in crate::yaml_hir::extract_schema_driven(&text, schema, None)
+            .artifacts
+            .into_iter()
+            .map(|sa| sa.artifact)
+        {
+            if let Ok(Some(f)) = frozen_of(&a) {
+                let entry = (a.id, f);
+                if !found.contains(&entry) {
+                    found.push(entry);
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The freezes in a file as the generic loader reads it, or as plain YAML.
+fn generic_freezes(text: &str) -> Result<Vec<(String, Frozen)>, String> {
     // As the generic loader reads it first: ids keep their text (`0x1F`),
     // and a repeated key in a map field is accepted, as there.
-    if let Ok(arts) = crate::formats::generic::parse_generic_yaml(&text, None) {
+    if let Ok(arts) = crate::formats::generic::parse_generic_yaml(text, None) {
         return Ok(arts
             .into_iter()
             .filter_map(|a| match frozen_of(&a) {
@@ -1118,7 +1141,7 @@ fn frozen_in_bytes(bytes: &[u8]) -> Result<Vec<(String, Frozen)>, String> {
     // that list (bindings.yaml, feature-model.yaml, a near-miss
     // `requirements:` key) holds no card, as the loaders skip it. A file
     // that is not YAML at all could still have held a freeze: an error.
-    let v: rivet_yaml::Value = rivet_yaml::from_str(&text).map_err(|e| e.to_string())?;
+    let v: rivet_yaml::Value = rivet_yaml::from_str(text).map_err(|e| e.to_string())?;
     let Some(rivet_yaml::Value::Sequence(items)) = v.get("artifacts") else {
         return Ok(Vec::new());
     };
@@ -1291,6 +1314,25 @@ pub fn validate_experiments<'a>(
                 format!("experiment card: {p}"),
             ));
         }
+        // One entry per card in its file: overlapping sources keep one of
+        // two and report no duplicate id, so an edited copy beside a frozen
+        // card would pass unseen.
+        if let Some(src) = card.source_file.as_deref() {
+            if let Ok(text) = std::fs::read_to_string(src) {
+                let n = entries_for(&text, id);
+                if n > 1 {
+                    out.push(diag(
+                        Severity::Error,
+                        id,
+                        RULE_FROZEN,
+                        format!(
+                            "{id} has {n} entries in `{}`; a card is one entry",
+                            relative_to(project_root, src).display()
+                        ),
+                    ));
+                }
+            }
+        }
         let frozen = match frozen_of(card) {
             Ok(Some(f)) => f,
             Ok(None) => continue,
@@ -1422,7 +1464,33 @@ fn check_frozen(
     let commit = match commit {
         Ok(c) => c,
         Err(e) => {
-            err(format!("frozen tag `{}`: {e}", frozen.tag));
+            // A freeze not committed yet has no tag yet: the commit rivet
+            // prints comes first, then the tag.
+            let committed = card.source_file.as_deref().is_some_and(|src| {
+                file_at(root, "HEAD", &relative_to(root, src)).is_ok_and(|b| {
+                    readings_of(&String::from_utf8_lossy(&b), id)
+                        .iter()
+                        .any(|a| frozen_of(a).ok().flatten().as_ref() == Some(frozen))
+                })
+            });
+            if committed {
+                out.push(diag(
+                    Severity::Error,
+                    id,
+                    RULE_FROZEN,
+                    format!("frozen tag `{}`: {e}", frozen.tag),
+                ));
+            } else {
+                out.push(diag(
+                    Severity::Warning,
+                    id,
+                    RULE_FROZEN,
+                    format!(
+                        "frozen for tag `{}`, which does not exist yet: commit the freeze, then tag that commit",
+                        frozen.tag
+                    ),
+                ));
+            }
             return out;
         }
     };
@@ -1657,24 +1725,46 @@ fn round_trips(written: &str, id: &str, frozen: &Frozen) -> bool {
     })
 }
 
+/// The embedded common and experiment schemas, for reading a file as the
+/// stpa-yaml loader does.
+fn card_schema() -> Option<&'static crate::schema::Schema> {
+    static SCHEMA: std::sync::OnceLock<Option<crate::schema::Schema>> = std::sync::OnceLock::new();
+    SCHEMA
+        .get_or_init(|| {
+            let common = crate::embedded::load_embedded_schema("common").ok()?;
+            let experiment = crate::embedded::load_embedded_schema("experiment").ok()?;
+            Some(crate::schema::Schema::merge(&[common, experiment]))
+        })
+        .as_ref()
+}
+
+/// How many entries for `id` a file holds, by either loader's reading.
+fn entries_for(text: &str, id: &str) -> usize {
+    let generic = artifacts_in(text)
+        .map(|a| a.iter().filter(|a| a.id == id).count())
+        .unwrap_or(0);
+    let cst = card_schema().map_or(0, |schema| {
+        crate::yaml_hir::extract_schema_driven(text, schema, None)
+            .artifacts
+            .iter()
+            .filter(|sa| sa.artifact.id == id)
+            .count()
+    });
+    generic.max(cst)
+}
+
 /// Card `id` in a file's text as each card loader reads it: the generic
 /// loader, and the stpa-yaml loader, which keeps a scalar such as `-1` or
 /// `0x1F` as its text. A card is the frozen one when either reading
 /// matches its digest, since the card in the working tree is checked
 /// through the loader that loaded it.
 fn readings_of(text: &str, id: &str) -> Vec<Artifact> {
-    static SCHEMA: std::sync::OnceLock<Option<crate::schema::Schema>> = std::sync::OnceLock::new();
     let mut out: Vec<Artifact> = artifacts_in(text)
         .ok()
         .and_then(|arts| arts.into_iter().find(|a| a.id == id))
         .into_iter()
         .collect();
-    let schema = SCHEMA.get_or_init(|| {
-        let common = crate::embedded::load_embedded_schema("common").ok()?;
-        let experiment = crate::embedded::load_embedded_schema("experiment").ok()?;
-        Some(crate::schema::Schema::merge(&[common, experiment]))
-    });
-    if let Some(schema) = schema {
+    if let Some(schema) = card_schema() {
         if let Some(a) = crate::yaml_hir::extract_schema_driven(text, schema, None)
             .artifacts
             .into_iter()
@@ -1793,6 +1883,14 @@ pub fn freeze_card_in_file(
     }
     let judge = path_in(card, "judge").unwrap_or_default();
     let judge_sha256 = judge_of_file(project_root, &judge).map_err(fail)?;
+    let judge_clean = git(project_root, &["ls-files", "--error-unmatch", "--", &judge]).is_ok()
+        && git(project_root, &["status", "--porcelain", "--", &judge]).is_ok_and(|o| o.is_empty());
+    if !judge_clean {
+        return Err(fail(format!(
+            "`{id}` cannot be frozen while judge `{judge}` is not committed as it is: \
+             the tag must hold the judge the freeze hashes; commit it first"
+        )));
+    }
 
     let mut approved = card.clone();
     approved.status = Some("approved".to_string());
@@ -3587,25 +3685,38 @@ mod tests {
     fn a_judge_that_differs_at_the_tag_fails_validate() {
         let r = Repo::new();
         r.commit("init");
-        // Freeze with an uncommitted judge edit, then commit only the card:
-        // the tag holds the old judge, the working tree the frozen one.
-        r.write("judge.sh", "#!/bin/sh\necho tie\n");
         let schema = crate::schema::Schema::merge(&[
             crate::embedded::load_embedded_schema("common").unwrap(),
             crate::embedded::load_embedded_schema("experiment").unwrap(),
         ]);
-        freeze_card_in_file(
-            "EXP-1",
-            "exp-1",
-            &r.root().join("cards.yaml"),
-            &r.store(),
-            &schema,
-            r.root(),
-            &ExperimentScope::of(&["."]),
-        )
-        .unwrap();
-        r.git(&["commit", "-qm", "freeze", "--", "cards.yaml"]);
+        let freeze = || {
+            freeze_card_in_file(
+                "EXP-1",
+                "exp-1",
+                &r.root().join("cards.yaml"),
+                &r.store(),
+                &schema,
+                r.root(),
+                &ExperimentScope::of(&["."]),
+            )
+        };
+        // An uncommitted judge edit: freeze refuses, since the tag would
+        // hold another judge than the one it hashes.
+        r.write("judge.sh", "#!/bin/sh\necho tie\n");
+        let err = freeze().unwrap_err().to_string();
+        assert!(
+            err.contains("judge `judge.sh` is not committed as it is"),
+            "{err}"
+        );
+        // Frozen with the committed judge, then a changed judge committed
+        // with the freeze, and the frozen one back in the working tree: the
+        // tag holds another judge.
+        r.write("judge.sh", "#!/bin/sh\necho keep\n");
+        freeze().unwrap();
+        r.write("judge.sh", "#!/bin/sh\necho tie\n");
+        r.commit("freeze, with a changed judge");
         r.git(&["tag", "exp-1"]);
+        r.write("judge.sh", "#!/bin/sh\necho keep\n");
         let e = errors(&r.validate(), RULE_FROZEN);
         assert_eq!(
             e,
@@ -4784,6 +4895,117 @@ mod tests {
             vec![
                 "`verdict` is `passed`; it is one of keep, tie, inconclusive, invalid".to_string()
             ]
+        );
+    }
+
+    /// Sixteenth-review counterexample: a second `frozen` key that only the
+    /// stpa-yaml loader reads (a later top-level key, with `fields:` holding
+    /// a non-block) is still a recorded freeze.
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_freeze_either_loader_reads_is_recorded() {
+        let r = Repo::new();
+        r.commit("init");
+        freeze_card_in_file(
+            "EXP-1",
+            "exp-1",
+            &r.root().join("cards.yaml"),
+            &r.store(),
+            &experiment_schema(),
+            r.root(),
+            &ExperimentScope::of(&["."]),
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
+        let line = text
+            .lines()
+            .find(|l| l.trim_start().starts_with("frozen:"))
+            .unwrap()
+            .to_string();
+        let shadowed = format!(
+            "{}    {}\n",
+            text.replace(&line, "      frozen: pending"),
+            line.trim_start()
+        );
+        // The generic loader sees no freeze here; the stpa-yaml loader does.
+        assert!(generic_freezes(&shadowed).unwrap().is_empty());
+        assert_eq!(frozen_in_bytes(shadowed.as_bytes()).unwrap().len(), 1);
+        r.write("cards.yaml", &shadowed);
+        r.commit("freeze, shadowed");
+        r.git(&["tag", "exp-1"]);
+        r.write("cards.yaml", "artifacts: []\n");
+        r.commit("remove the card");
+        assert_eq!(
+            errors(&r.validate(), RULE_FROZEN),
+            vec![
+                "EXP-1 was frozen at tag `exp-1` and is no longer in the project; \
+                 a frozen card stays, and a follow-up is a new card that supersedes it"
+                    .to_string()
+            ]
+        );
+    }
+
+    /// Sixteenth-review weak spot: a second entry for a frozen card in its
+    /// file (which overlapping sources would not report as a duplicate id)
+    /// is an error.
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_frozen_card_is_one_entry_in_its_file() {
+        let r = Repo::new();
+        r.commit("init");
+        r.freeze("exp-1");
+        let text = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
+        // Other entries in the file are not the card's.
+        let others = "  - id: REQ-7\n    type: requirement\n    title: a\n  - id: REQ-8\n    type: requirement\n    title: b\n";
+        r.write("cards.yaml", &format!("{text}{others}"));
+        assert!(
+            !errors(&r.validate(), RULE_FROZEN)
+                .iter()
+                .any(|m| m.contains("entries in")),
+            "{:?}",
+            r.validate()
+        );
+        let edited = CARD
+            .trim_start_matches("artifacts:\n")
+            .replace("at least 20%", "at least 5%");
+        r.write("cards.yaml", &format!("{text}{edited}"));
+        let e = errors(&r.validate(), RULE_FROZEN);
+        assert!(
+            e.contains(&"EXP-1 has 2 entries in `cards.yaml`; a card is one entry".to_string()),
+            "{e:?}"
+        );
+    }
+
+    /// Sixteenth-review false error: rivet's pre-commit hook runs validate
+    /// before the freeze commit, when the tag cannot exist yet. A freeze not
+    /// committed yet warns; once committed, a missing tag is an error.
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_freeze_not_committed_yet_only_warns_that_its_tag_is_missing() {
+        let r = Repo::new();
+        r.commit("init");
+        freeze_card_in_file(
+            "EXP-1",
+            "exp-1",
+            &r.root().join("cards.yaml"),
+            &r.store(),
+            &experiment_schema(),
+            r.root(),
+            &ExperimentScope::of(&["."]),
+        )
+        .unwrap();
+        let d = r.validate();
+        assert!(errors(&d, RULE_FROZEN).is_empty(), "{d:?}");
+        assert!(
+            d.iter().any(|d| d.severity == Severity::Warning
+                && d.message
+                    == "frozen for tag `exp-1`, which does not exist yet: commit the freeze, then tag that commit"),
+            "{d:?}"
+        );
+        r.commit("freeze");
+        assert_eq!(
+            errors(&r.validate(), RULE_FROZEN),
+            vec!["frozen tag `exp-1`: `exp-1` is not a tag in this repository".to_string()]
         );
     }
 }

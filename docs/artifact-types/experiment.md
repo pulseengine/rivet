@@ -117,17 +117,23 @@ From then on `rivet validate` reports `experiment-frozen` errors when:
 - a `held-out` file does not match its `sha256` (either the file's own or
   that of its text with CRLF read as LF, as a `core.autocrlf` checkout
   writes it; the same holds for a verdict's files);
+- a card has more than one entry in its file (overlapping sources would
+  load one of them without a duplicate-id error);
 - a frozen card is not found at its tag through the `rivet.yaml` committed
   there alone (the freeze commit left out the config change that names the
   card's source), since such a freeze is lost once the sources move;
-  `freeze` refuses while `rivet.yaml` is not committed as it is;
+  `freeze` refuses while `rivet.yaml` or the judge is not committed as it
+  is;
 - `rivet.yaml` (or the file it links to) is not committed while the
   repository has tags: older tags are read through the config committed
   with them; at a tag, a `rivet.yaml` link that cannot be followed within
   the repository is an error too (link it by a relative path).
 
-A card at its tag is compared as the generic loader and as the stpa-yaml
-loader read it (the latter keeps a scalar such as `-1` as its text). Only
+A freeze that is not committed yet only warns that its tag does not exist,
+so the pre-commit hook lets the freeze commit through; once the freeze is
+committed, a missing tag is an error. A freeze either card loader reads at
+a tag is recorded. A card at its tag is compared as the generic loader and
+as the stpa-yaml loader read it (the latter keeps a scalar such as `-1` as its text). Only
 a tag of that name blocks `freeze`; a branch of that name does not.
 
 A frozen card is never edited or re-frozen. A follow-up, for example adding
@@ -186,6 +192,8 @@ an evidence file is missing or does not match its sha256.
   fixed later, since a freeze in it could not be checked: adopting
   experiments in a repository with such a tag needs that file fixed at a
   new tag and the old tag removed from the local clone.
+- A project that takes over another project's former path reads that
+  project's freezes at its old tags, as its own.
 - Project names are unique within a repository: two projects with the
   same `project.name` read each other's freezes, since a project is found
   at a tag by its path or its name.
