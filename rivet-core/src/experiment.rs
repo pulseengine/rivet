@@ -1650,21 +1650,48 @@ fn check_frozen(
                         ),
                     })
                 });
+            // The loader that loads this card: the readings of its file in
+            // the working tree that give the card as loaded. At the tag, the
+            // card is read the same way (both, if neither or both match), so
+            // text another loader reads differently cannot stand in for it.
+            let loaded = card_digest(card);
+            let mut by = std::fs::read_to_string(src)
+                .map(|t| {
+                    readings_by_loader(&t, &card.id)
+                        .map(|r| r.is_some_and(|a| card_digest(&a) == loaded))
+                })
+                .unwrap_or([true, true]);
+            if by == [false, false] {
+                by = [true, true];
+            }
             match at_tag {
                 Err(e) => err(e),
-                Ok(readings) => {
-                    if !readings
+                Ok(_) => {
+                    let text = file_at(root, &commit, &rel)
+                        .map(|b| String::from_utf8_lossy(&b).to_string())
+                        .unwrap_or_default();
+                    let tagged = readings_by_loader(&text, &card.id);
+                    let readings: Vec<&Artifact> = tagged
                         .iter()
-                        .any(|t| card_digest(t) == frozen.card_sha256)
+                        .zip(by)
+                        .filter(|(_, used)| *used)
+                        .filter_map(|(r, _)| r.as_ref())
+                        .collect();
+                    let wanted = by.iter().filter(|u| **u).count();
+                    if readings.len() < wanted
+                        || !readings
+                            .iter()
+                            .all(|t| card_digest(t) == frozen.card_sha256)
                     {
                         err(format!(
                             "the card at tag `{}` does not match the frozen digest; the tag was made from another version of the card",
                             frozen.tag
                         ));
                     }
-                    if !readings
-                        .iter()
-                        .any(|t| frozen_of(t).ok().flatten().as_ref() == Some(frozen))
+                    if readings.len() < wanted
+                        || !readings
+                            .iter()
+                            .all(|t| frozen_of(t).ok().flatten().as_ref() == Some(frozen))
                     {
                         err(format!(
                             "the frozen block differs from the one at tag `{}`; a card is frozen once",
@@ -1891,22 +1918,22 @@ fn entries_for(text: &str, id: &str) -> usize {
 /// matches its digest, since the card in the working tree is checked
 /// through the loader that loaded it.
 fn readings_of(text: &str, id: &str) -> Vec<Artifact> {
-    let mut out: Vec<Artifact> = artifacts_in(text)
+    readings_by_loader(text, id).into_iter().flatten().collect()
+}
+
+/// Card `id` as [the generic loader, the stpa-yaml loader] read it.
+fn readings_by_loader(text: &str, id: &str) -> [Option<Artifact>; 2] {
+    let generic = artifacts_in(text)
         .ok()
-        .and_then(|arts| arts.into_iter().find(|a| a.id == id))
-        .into_iter()
-        .collect();
-    if let Some(schema) = card_schema() {
-        if let Some(a) = crate::yaml_hir::extract_schema_driven(text, schema, None)
+        .and_then(|arts| arts.into_iter().find(|a| a.id == id));
+    let stpa = card_schema().and_then(|schema| {
+        crate::yaml_hir::extract_schema_driven(text, schema, None)
             .artifacts
             .into_iter()
             .map(|sa| sa.artifact)
             .find(|a| a.id == id)
-        {
-            out.push(a);
-        }
-    }
-    out
+    });
+    [generic, stpa]
 }
 
 /// The result of a freeze: what was written into the card.
@@ -5415,6 +5442,91 @@ mod tests {
         assert!(
             e.iter()
                 .any(|m| m.starts_with("`more.yml` at tag `v0.1.0` links to")),
+            "{e:?}"
+        );
+    }
+
+    /// Nineteenth-review counterexample: at the tag the card is read by the
+    /// loader that loads it. A prediction written both under `fields:` (B)
+    /// and later at the item's top level (A) reads as B to the generic
+    /// loader and A to the stpa-yaml one; a generic-yaml project's tag that
+    /// pre-registers B does not pass for a card frozen with A.
+    // rivet: verifies REQ-430
+    #[test]
+    fn the_card_at_the_tag_is_read_by_its_own_loader() {
+        let r = Repo::new();
+        r.commit("init");
+        freeze_card_in_file(
+            "EXP-1",
+            "exp-1",
+            &r.root().join("cards.yaml"),
+            &r.store(),
+            &experiment_schema(),
+            r.root(),
+            &ExperimentScope::of(&["."]),
+        )
+        .unwrap();
+        let frozen = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
+        let a = "The cached arm is at least 20% faster on every seed.";
+        let shadowed = format!(
+            "{}    prediction: {a}\n",
+            frozen.replace(a, "The cached arm is slower.")
+        );
+        // The two loaders now disagree on the prediction.
+        let [generic, stpa] = readings_by_loader(&shadowed, "EXP-1");
+        assert_ne!(card_digest(&generic.unwrap()), card_digest(&stpa.unwrap()));
+        r.write("cards.yaml", &shadowed);
+        r.commit("freeze, the tag holds prediction B for the generic loader");
+        r.git(&["tag", "exp-1"]);
+        r.write("cards.yaml", &frozen);
+        r.commit("the frozen text back");
+        let e = errors(&r.validate(), RULE_FROZEN);
+        assert!(
+            e.contains(
+                &"the card at tag `exp-1` does not match the frozen digest; the tag was made from another version of the card"
+                    .to_string()
+            ),
+            "{e:?}"
+        );
+    }
+
+    /// A card the loader that loads it cannot read at the tag fails, even
+    /// when the other loader finds it unchanged there: an untitled entry
+    /// beside it makes the generic loader reject the file, not the
+    /// stpa-yaml one.
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_card_its_own_loader_cannot_read_at_the_tag_fails() {
+        let r = Repo::new();
+        r.commit("init");
+        freeze_card_in_file(
+            "EXP-1",
+            "exp-1",
+            &r.root().join("cards.yaml"),
+            &r.store(),
+            &experiment_schema(),
+            r.root(),
+            &ExperimentScope::of(&["."]),
+        )
+        .unwrap();
+        let frozen = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
+        let broken = format!("{frozen}  - id: REQ-9\n    type: requirement\n");
+        let [generic, stpa] = readings_by_loader(&broken, "EXP-1");
+        assert!(generic.is_none());
+        assert!(stpa.is_some());
+        r.write("cards.yaml", &broken);
+        r.commit("freeze, beside an untitled entry");
+        r.git(&["tag", "exp-1"]);
+        r.write("cards.yaml", &frozen);
+        r.commit("the entry removed");
+        let e = errors(&r.validate(), RULE_FROZEN);
+        assert!(
+            e.contains(
+                &"the card at tag `exp-1` does not match the frozen digest; the tag was made from another version of the card"
+                    .to_string()
+            ) && e.contains(
+                &"the frozen block differs from the one at tag `exp-1`; a card is frozen once".to_string()
+            ),
             "{e:?}"
         );
     }

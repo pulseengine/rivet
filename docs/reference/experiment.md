@@ -148,8 +148,10 @@ From then on `rivet validate` reports `experiment-frozen` errors when:
 A freeze that is not committed yet only warns that its tag does not exist,
 so the pre-commit hook lets the freeze commit through; once the freeze is
 committed, a missing tag is an error. A freeze either card loader reads at
-a tag is recorded. A card at its tag is compared as the generic loader and
-as the stpa-yaml loader read it (the latter keeps a scalar such as `-1` as its text). Only
+a tag is recorded. A card at its tag is read by the loader that loads it (the
+generic or the stpa-yaml one; the latter keeps a scalar such as `-1` as its
+text), so text another loader reads differently cannot stand in for the
+frozen card. Only
 a tag of that name blocks `freeze`; a branch of that name does not, and a
 name git itself refuses (`x.lock`, `a//b`) is refused.
 
