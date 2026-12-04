@@ -60,8 +60,72 @@ pub fn card_digest(card: &Artifact) -> String {
     c.fields.remove(FROZEN_FIELD);
     c.provenance = None;
     c.source_file = None;
-    let json = serde_json::to_vec(&c).unwrap_or_default();
-    sha256_hex(&json)
+    // The YAML values go through a typed encoding that cannot fail or
+    // collide: serde_json refuses a null map key and writes `.inf`, `-.inf`
+    // and `.nan` alike as `null`, so it would hash different cards alike.
+    let fields = std::mem::take(&mut c.fields);
+    let per_variant = std::mem::take(&mut c.fields_per_variant);
+    // What is left is text and lists of text, which serde_json encodes.
+    let mut doc = serde_json::to_value(&c)
+        .unwrap_or_else(|e| serde_json::json!({ "unencodable": e.to_string() }));
+    if let serde_json::Value::Object(o) = &mut doc {
+        o.insert(
+            "fields".to_string(),
+            serde_json::Value::Array(
+                fields
+                    .iter()
+                    .map(|(k, v)| serde_json::json!([k, canonical(v)]))
+                    .collect(),
+            ),
+        );
+        o.insert(
+            "fields-per-variant".to_string(),
+            serde_json::Value::Array(
+                per_variant
+                    .iter()
+                    .map(|(variant, fs)| {
+                        let fs: Vec<serde_json::Value> = fs
+                            .iter()
+                            .map(|(k, v)| serde_json::json!([k, canonical(v)]))
+                            .collect();
+                        serde_json::json!([variant, fs])
+                    })
+                    .collect(),
+            ),
+        );
+    }
+    sha256_hex(doc.to_string().as_bytes())
+}
+
+/// A YAML value as JSON that keeps every distinction YAML makes: each
+/// scalar carries its type, a float its bit pattern, and a map its keys as
+/// encoded values, in order.
+fn canonical(v: &rivet_yaml::Value) -> serde_json::Value {
+    use rivet_yaml::Value as Y;
+    use serde_json::json;
+    match v {
+        Y::Null => json!(["null"]),
+        Y::Bool(b) => json!(["bool", b]),
+        Y::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                json!(["int", u.to_string()])
+            } else if let Some(i) = n.as_i64() {
+                json!(["int", i.to_string()])
+            } else {
+                let bits = n.as_f64().map_or(0, f64::to_bits);
+                json!(["float", format!("{bits:016x}")])
+            }
+        }
+        Y::String(s) => json!(["str", s]),
+        Y::Sequence(items) => json!(["seq", items.iter().map(canonical).collect::<Vec<_>>()]),
+        Y::Mapping(m) => json!([
+            "map",
+            m.iter()
+                .map(|(k, v)| json!([canonical(k), canonical(v)]))
+                .collect::<Vec<_>>()
+        ]),
+        Y::Tagged(t) => json!(["tagged", t.tag.to_string(), canonical(&t.value)]),
+    }
 }
 
 /// Read a card's `frozen` block. `Ok(None)` when absent; `Err` when present
@@ -71,6 +135,28 @@ pub fn frozen_of(card: &Artifact) -> Result<Option<Frozen>, String> {
     match card.fields.get(FROZEN_FIELD) {
         None => Ok(None),
         Some(v) => frozen_from_value(v).map(Some),
+    }
+}
+
+/// Digest text of a recorded freeze whose block is malformed: never a
+/// sha256, so no card matches it.
+const MALFORMED: &str = "malformed frozen block";
+
+/// The freeze a `frozen` block records: the block itself, or, when it is
+/// malformed but names a tag, that tag with digests no card matches (so a
+/// malformed freeze at a tag still counts as one).
+fn recorded_freeze(block: &rivet_yaml::Value) -> Option<Frozen> {
+    match frozen_from_value(block) {
+        Ok(f) => Some(f),
+        Err(_) => block
+            .get("tag")
+            .and_then(|t| t.as_str())
+            .filter(|t| !t.trim().is_empty())
+            .map(|t| Frozen {
+                tag: t.to_string(),
+                card_sha256: MALFORMED.to_string(),
+                judge_sha256: MALFORMED.to_string(),
+            }),
     }
 }
 
@@ -188,6 +274,9 @@ fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
         .arg("-C")
         .arg(root)
         .args(["-c", "color.ui=never", "-c", "core.quotePath=false"])
+        // Untranslated messages: `outside_any_repository` reads git's text.
+        .env("LC_ALL", "C")
+        .env("LANGUAGE", "C")
         .args(args)
         .output()
         .map_err(|e| format!("cannot run git: {e}"))?;
@@ -663,24 +752,29 @@ impl TagScan<'_> {
     /// `commit` (every parent, so a merge cannot bring a freeze in from a
     /// side branch), in whatever file of the project's sources it sat
     /// there: then the tag was moved past the freeze commit (or re-frozen).
-    fn frozen_before(&mut self, commit: &str, id: &str) -> bool {
+    fn frozen_before(&mut self, commit: &str, id: &str) -> Result<bool, String> {
         let Ok(Some((top, prefix))) = self.repo() else {
-            return false;
+            return Ok(false);
         };
         let spec = format!("{commit}^@");
         let Ok(out) = git(self.root, &["rev-parse", &spec]) else {
-            return false; // root commit
+            return Ok(false); // root commit
         };
         let parents: Vec<String> = String::from_utf8_lossy(&out)
             .lines()
             .map(|l| l.trim().to_string())
             .collect();
-        parents.iter().any(|p| {
-            self.freezes_in(&top, &prefix, p, p, true)
-                .0
-                .iter()
-                .any(|(i, _)| i == id)
-        })
+        for p in &parents {
+            let (found, errors) = self.freezes_in(&top, &prefix, p, p, true);
+            if found.iter().any(|(i, _)| i == id) {
+                return Ok(true);
+            }
+            // A parent whose files cannot be read could hold the freeze.
+            if let Some((_, e)) = errors.first() {
+                return Err(e.clone());
+            }
+        }
+        Ok(false)
     }
 
     /// Every (id, frozen block) in the files the loader would load for this
@@ -873,6 +967,17 @@ impl TagScan<'_> {
                 let target = self.link_target(oid);
                 let dir = path.rsplit_once('/').map_or("", |(d, _)| d);
                 let Some(full) = in_tree(dir, &target) else {
+                    // A link out of the repository to a file the loader does
+                    // not read (not .yaml or .yml) hides nothing.
+                    let local = if Path::new(&target).is_absolute() {
+                        PathBuf::from(&target)
+                    } else {
+                        top.join(dir).join(&target)
+                    };
+                    let yaml = |p: &Path| p.extension().is_some_and(|e| e == "yaml" || e == "yml");
+                    if local.is_file() && !yaml(&local) && !yaml(Path::new(path.as_str())) {
+                        continue;
+                    }
                     let m = format!(
                         "`{path}` at tag `{tag}` links to `{target}`, outside the repository, \
                          so the freezes behind it cannot be checked"
@@ -1112,7 +1217,7 @@ fn frozen_in_bytes(bytes: &[u8]) -> Result<Vec<(String, Frozen)>, String> {
             .into_iter()
             .map(|sa| sa.artifact)
         {
-            if let Ok(Some(f)) = frozen_of(&a) {
+            if let Some(f) = a.fields.get(FROZEN_FIELD).and_then(recorded_freeze) {
                 let entry = (a.id, f);
                 if !found.contains(&entry) {
                     found.push(entry);
@@ -1130,9 +1235,9 @@ fn generic_freezes(text: &str) -> Result<Vec<(String, Frozen)>, String> {
     if let Ok(arts) = crate::formats::generic::parse_generic_yaml(text, None) {
         return Ok(arts
             .into_iter()
-            .filter_map(|a| match frozen_of(&a) {
-                Ok(Some(f)) => Some((a.id, f)),
-                _ => None,
+            .filter_map(|a| {
+                let f = a.fields.get(FROZEN_FIELD).and_then(recorded_freeze)?;
+                Some((a.id, f))
             })
             .collect());
     }
@@ -1155,7 +1260,7 @@ fn generic_freezes(text: &str) -> Result<Vec<(String, Frozen)>, String> {
                 .get("fields")
                 .and_then(|f| f.get(FROZEN_FIELD))
                 .or_else(|| item.get(FROZEN_FIELD))?;
-            frozen_from_value(block).ok().map(|f| (id, f))
+            recorded_freeze(block).map(|f| (id, f))
         })
         .collect())
 }
@@ -1571,12 +1676,19 @@ fn check_frozen(
                             "whether the card was frozen before tag `{}` cannot be checked: {e}",
                             frozen.tag
                         ));
-                    } else if scan.frozen_before(&commit, &card.id) {
-                        err(format!(
-                            "tag `{}` is not on the commit that froze the card (the card was already frozen in its parent); \
-                             a card is frozen once, and the tag goes on the freeze commit",
-                            frozen.tag
-                        ));
+                    } else {
+                        match scan.frozen_before(&commit, &card.id) {
+                            Ok(false) => {}
+                            Ok(true) => err(format!(
+                                "tag `{}` is not on the commit that froze the card (the card was already frozen in its parent); \
+                                 a card is frozen once, and the tag goes on the freeze commit",
+                                frozen.tag
+                            )),
+                            Err(e) => err(format!(
+                                "whether the card was frozen before tag `{}` cannot be checked: {e}",
+                                frozen.tag
+                            )),
+                        }
                     }
                 }
             }
@@ -1913,9 +2025,12 @@ pub fn freeze_card_in_file(
     }
     let judge = path_in(card, "judge").unwrap_or_default();
     let judge_sha256 = judge_of_file(project_root, &judge).map_err(fail)?;
-    let judge_clean = git(project_root, &["ls-files", "--error-unmatch", "--", &judge]).is_ok()
-        && git(project_root, &["status", "--porcelain", "--", &judge]).is_ok_and(|o| o.is_empty());
-    if !judge_clean {
+    // What the freeze commit will hold: the judge at HEAD, read through
+    // links as validate reads it at the tag. An untracked, modified or
+    // staged judge, or one linked to a file git does not hold, differs.
+    let at_head = file_through_links(project_root, "HEAD", &judge)
+        .is_ok_and(|b| judge_digest(&b) == judge_sha256);
+    if !at_head {
         return Err(fail(format!(
             "`{id}` cannot be frozen while judge `{judge}` is not committed as it is: \
              the tag must hold the judge the freeze hashes; commit it first"
@@ -5138,6 +5253,169 @@ mod tests {
         assert!(
             err.contains("`exp-1.lock` is not a tag name git accepts"),
             "{err}"
+        );
+    }
+
+    /// Eighteenth-review counterexamples C1 and C2: the card digest cannot
+    /// fail or collide. A null map key once made every version of a card
+    /// hash as empty input, and `.inf`, `-.inf`, `.nan` and `~` hashed
+    /// alike.
+    // rivet: verifies REQ-430
+    #[test]
+    fn the_card_digest_neither_fails_nor_collides() {
+        let empty = sha256_hex(b"");
+        let with = |extra: &str, prediction: &str| {
+            let text = CARD
+                .replace(
+                    "config: base.toml}",
+                    &format!("config: base.toml, {extra}}}"),
+                )
+                .replace(
+                    "The cached arm is at least 20% faster on every seed.",
+                    prediction,
+                );
+            parse_generic_yaml_card(&text)
+        };
+        let a = with("opts: {null: on}", "one");
+        let b = with("opts: {null: on}", "two");
+        assert_ne!(card_digest(&a), empty);
+        assert_ne!(card_digest(&a), card_digest(&b));
+        let digests: Vec<String> = [".inf", "-.inf", ".nan", "~", "1.0", "1", "'1'"]
+            .iter()
+            .map(|v| card_digest(&with(&format!("bound: {v}"), "one")))
+            .collect();
+        for (i, d) in digests.iter().enumerate() {
+            for e in &digests[i + 1..] {
+                assert_ne!(d, e, "{digests:?}");
+            }
+        }
+    }
+
+    /// Eighteenth-review counterexample C3: a frozen block with an extra
+    /// key at a tag is still a recorded freeze, so removing it is caught
+    /// and the card is not frozen again.
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_malformed_frozen_block_at_a_tag_is_recorded() {
+        let r = Repo::new();
+        r.commit("init");
+        freeze_card_in_file(
+            "EXP-1",
+            "exp-1",
+            &r.root().join("cards.yaml"),
+            &r.store(),
+            &experiment_schema(),
+            r.root(),
+            &ExperimentScope::of(&["."]),
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
+        r.write(
+            "cards.yaml",
+            &text.replacen("tag: ", "note: pilot, tag: ", 1),
+        );
+        r.commit("freeze, with a note in the block");
+        r.git(&["tag", "exp-1"]);
+        r.write("cards.yaml", CARD);
+        r.commit("back to the draft");
+        assert_eq!(errors(&r.validate(), RULE_FROZEN), vec![UNFROZEN]);
+        let err = freeze_card_in_file(
+            "EXP-1",
+            "exp-2",
+            &r.root().join("cards.yaml"),
+            &r.store(),
+            &experiment_schema(),
+            r.root(),
+            &ExperimentScope::of(&["."]),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("was frozen at tag `exp-1`"), "{err}");
+    }
+
+    /// Eighteenth-review counterexample C4: when a parent of the tag commit
+    /// holds a file that does not parse, whether the card was frozen there
+    /// cannot be known; that is an error, not a pass.
+    // rivet: verifies REQ-430
+    #[test]
+    fn an_unreadable_parent_fails_the_frozen_before_check() {
+        let r = Repo::new();
+        r.commit("init");
+        freeze_card_in_file(
+            "EXP-1",
+            "exp-1",
+            &r.root().join("cards.yaml"),
+            &r.store(),
+            &experiment_schema(),
+            r.root(),
+            &ExperimentScope::of(&["."]),
+        )
+        .unwrap();
+        let frozen = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
+        r.write("cards.yaml", &format!("{frozen}oops: [\n"));
+        r.commit("freeze, with a typo in the file");
+        r.write("cards.yaml", &frozen);
+        r.commit("fix the typo");
+        r.git(&["tag", "exp-1"]);
+        let e = errors(&r.validate(), RULE_FROZEN);
+        assert!(
+            e.iter().any(|m| m.starts_with(
+                "whether the card was frozen before tag `exp-1` cannot be checked: `cards.yaml` at tag"
+            )),
+            "{e:?}"
+        );
+    }
+
+    /// Eighteenth-review false errors: freeze refuses a judge that the tag
+    /// could not hold (a link out of the repository), and a link out of the
+    /// repository to a file the loader does not read is no error.
+    // rivet: verifies REQ-430
+    #[cfg(unix)]
+    #[test]
+    fn freeze_needs_the_judge_at_head_and_a_non_yaml_link_out_is_no_error() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("judge.sh"), "#!/bin/sh\necho keep\n").unwrap();
+        std::fs::write(outside.path().join("hosts"), "127.0.0.1 localhost\n").unwrap();
+        let r = Repo::new();
+        std::fs::remove_file(r.root().join("judge.sh")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("judge.sh"), r.root().join("judge.sh"))
+            .unwrap();
+        std::os::unix::fs::symlink(outside.path().join("hosts"), r.root().join("hosts.txt"))
+            .unwrap();
+        r.commit("init");
+        r.git(&["tag", "v0.1.0"]);
+        assert!(
+            errors(&r.validate(), RULE_FROZEN).is_empty(),
+            "{:?}",
+            r.validate()
+        );
+        let err = freeze_card_in_file(
+            "EXP-1",
+            "exp-1",
+            &r.root().join("cards.yaml"),
+            &r.store(),
+            &experiment_schema(),
+            r.root(),
+            &ExperimentScope::of(&["."]),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("judge `judge.sh` is not committed as it is"),
+            "{err}"
+        );
+        // A link out to a .yml file is read by the loader: an error.
+        let r = Repo::new();
+        std::fs::write(outside.path().join("more.yml"), "artifacts: []\n").unwrap();
+        std::os::unix::fs::symlink(outside.path().join("more.yml"), r.root().join("more.yml"))
+            .unwrap();
+        r.commit("init");
+        r.git(&["tag", "v0.1.0"]);
+        let e = errors(&r.validate(), RULE_FROZEN);
+        assert!(
+            e.iter()
+                .any(|m| m.starts_with("`more.yml` at tag `v0.1.0` links to")),
+            "{e:?}"
         );
     }
 }
