@@ -43,10 +43,10 @@ pub(crate) fn cmd_experiment_freeze(cli: &Cli, id: &str, tag: &str, format: &str
         println!("  card-sha256:  {}", f.card_sha256);
         println!("  judge-sha256: {}", f.judge_sha256);
         println!("next: commit the card, then tag that commit (runs count only from it):");
-        println!(
-            "  git commit -S -m \"experiment: freeze {id}\" -- {}",
-            file.display()
-        );
+        // Quoted for a shell; `git add` first, so a new file is committed too.
+        let quoted = format!("'{}'", file.display().to_string().replace('\'', "'\\''"));
+        println!("  git add -- {quoted}");
+        println!("  git commit -S -m \"experiment: freeze {id}\" -- {quoted}");
         println!("  git tag -s {} -m \"experiment {id}\"", f.tag);
     }
     Ok(true)

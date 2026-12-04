@@ -267,11 +267,11 @@ pub struct ExperimentScope {
 }
 
 impl ExperimentScope {
-    /// A scope with no project name over `sources` (tests).
+    /// A scope of project `p` over `sources` (tests).
     #[cfg(test)]
     fn of(sources: &[&str]) -> Self {
         ExperimentScope {
-            project_name: String::new(),
+            project_name: "p".to_string(),
             sources: sources.iter().map(|s| s.to_string()).collect(),
         }
     }
@@ -1274,6 +1274,16 @@ pub fn validate_experiments<'a>(
     // Card id -> its frozen tag's commit, computed once per card.
     let mut tag_commits: BTreeMap<&str, Result<String, String>> = BTreeMap::new();
     let mut scan = TagScan::new(project_root, scope.unwrap_or(&ExperimentScope::default()));
+    if scope.is_some_and(|s| s.project_name.trim().is_empty()) {
+        out.push(Diagnostic::new(
+            Severity::Error,
+            None,
+            RULE_CARD,
+            "`project.name` is empty: a project that loads the experiment schema is found at \
+             earlier tags by its path or its name, so it needs a name"
+                .to_string(),
+        ));
+    }
 
     for a in all
         .iter()
@@ -1292,8 +1302,14 @@ pub fn validate_experiments<'a>(
         }
     }
     for (id, card) in &cards {
-        if let (Some(scope), Some(src)) = (scope, card.source_file.as_deref()) {
-            if !scope.holds(project_root, src) {
+        if let Some(scope) = scope {
+            // A card with no source file (a reqif source sets none) is not
+            // in a card source either.
+            let held = card
+                .source_file
+                .as_deref()
+                .is_some_and(|src| scope.holds(project_root, src));
+            if !held {
                 out.push(diag(
                     Severity::Error,
                     id,
@@ -1301,7 +1317,11 @@ pub fn validate_experiments<'a>(
                     format!(
                         "experiment card in `{}`, which is not in a generic-yaml or stpa-yaml source; \
                          cards live there, where recorded freezes are checked",
-                        relative_to(project_root, src).display()
+                        card.source_file
+                            .as_deref()
+                            .map_or("a source with no file".into(), |src| relative_to(project_root, src)
+                                .display()
+                                .to_string())
                     ),
                 ));
             }
@@ -1837,6 +1857,12 @@ pub fn freeze_card_in_file(
             file.display()
         )));
     }
+    if scope.project_name.trim().is_empty() {
+        return Err(fail(format!(
+            "`{id}` cannot be frozen while `project.name` is empty: the project is found at \
+             earlier tags by its path or its name"
+        )));
+    }
     let mut scan = TagScan::new(project_root, scope);
     if let Ok(Some((top, _))) = scan.repo() {
         if !config_clean(project_root, &top) {
@@ -1869,8 +1895,12 @@ pub fn freeze_card_in_file(
     if !valid_tag(tag) {
         return Err(fail(format!("`{tag}` is not an accepted tag name")));
     }
-    // Only a tag counts (a branch of that name is no tag, as in validate).
+    // A name git itself refuses (`x.lock`, `a//b`) could never be tagged.
     let tag_ref = format!("refs/tags/{tag}");
+    if git(project_root, &["check-ref-format", &tag_ref]).is_err() {
+        return Err(fail(format!("`{tag}` is not a tag name git accepts")));
+    }
+    // Only a tag counts (a branch of that name is no tag, as in validate).
     if git(
         project_root,
         &["rev-parse", "--verify", "--quiet", &tag_ref],
@@ -5006,6 +5036,108 @@ mod tests {
         assert_eq!(
             errors(&r.validate(), RULE_FROZEN),
             vec!["frozen tag `exp-1`: `exp-1` is not a tag in this repository".to_string()]
+        );
+    }
+
+    /// Seventeenth-review counterexample: with an empty `project.name` a
+    /// project is found at a tag only by its path, so moving it hid its
+    /// freezes. An empty name is an error, and freeze refuses it.
+    // rivet: verifies REQ-430
+    #[test]
+    fn an_empty_project_name_is_refused() {
+        let r = Repo::new();
+        r.commit("init");
+        let unnamed = ExperimentScope {
+            project_name: " ".to_string(),
+            sources: vec![".".to_string()],
+        };
+        let arts = r.load();
+        assert_eq!(
+            errors(
+                &validate_experiments(arts.iter(), r.root(), Some(&unnamed)),
+                RULE_CARD
+            ),
+            vec![
+                "`project.name` is empty: a project that loads the experiment schema is found at \
+                 earlier tags by its path or its name, so it needs a name"
+                    .to_string()
+            ]
+        );
+        let err = freeze_card_in_file(
+            "EXP-1",
+            "exp-1",
+            &r.root().join("cards.yaml"),
+            &r.store(),
+            &experiment_schema(),
+            r.root(),
+            &unnamed,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("while `project.name` is empty"), "{err}");
+    }
+
+    /// Seventeenth-review counterexample: a card with no source file (a
+    /// reqif source sets none) is not in a card source.
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_card_with_no_source_file_is_not_in_a_card_source() {
+        let r = Repo::new();
+        r.commit("init");
+        let mut arts = r.load();
+        arts[0].source_file = None;
+        assert_eq!(
+            errors(
+                &validate_experiments(arts.iter(), r.root(), Some(&ExperimentScope::of(&["."]))),
+                RULE_CARD
+            ),
+            vec![
+                "experiment card in `a source with no file`, which is not in a generic-yaml or stpa-yaml source; \
+                 cards live there, where recorded freezes are checked"
+                    .to_string()
+            ]
+        );
+    }
+
+    /// Seventeenth-review false error: a tag name git refuses would freeze
+    /// a card that can never be tagged; freeze refuses it.
+    // rivet: verifies REQ-430
+    #[test]
+    fn freeze_refuses_a_tag_name_git_refuses() {
+        let r = Repo::new();
+        r.commit("init");
+        for bad in ["exp-1.lock", "exp.", "a//b", ".exp", "x/"] {
+            let err = freeze_card_in_file(
+                "EXP-1",
+                bad,
+                &r.root().join("cards.yaml"),
+                &r.store(),
+                &experiment_schema(),
+                r.root(),
+                &ExperimentScope::of(&["."]),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("not a tag name git accepts")
+                    || err.contains("not an accepted tag name"),
+                "{bad}: {err}"
+            );
+        }
+        let err = freeze_card_in_file(
+            "EXP-1",
+            "exp-1.lock",
+            &r.root().join("cards.yaml"),
+            &r.store(),
+            &experiment_schema(),
+            r.root(),
+            &ExperimentScope::of(&["."]),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("`exp-1.lock` is not a tag name git accepts"),
+            "{err}"
         );
     }
 }

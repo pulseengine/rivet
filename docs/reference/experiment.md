@@ -116,11 +116,16 @@ From then on `rivet validate` reports `experiment-frozen` errors when:
 - the judge script at the tag or in the working tree does not match
   `judge-sha256` (a linked judge is read through its link in both);
 - an experiment card is loaded from a source that is not generic-yaml or
-  stpa-yaml (reqif, aadl, needs-json, wasm), where freezes are not scanned
+  stpa-yaml (reqif, aadl, needs-json, wasm; a reqif artifact, which has
+  no source file, is this project's even when its id has a declared
+  external prefix), where freezes are not scanned
   (an `experiment-card` error); `freeze` refuses such a card;
 - a `held-out` file does not match its `sha256` (either the file's own or
   that of its text with CRLF read as LF, as a `core.autocrlf` checkout
   writes it; the same holds for a verdict's files);
+- `project.name` is empty (a project is found at earlier tags by its
+  path or its name, so a project with no name that moves would lose its
+  freezes); `freeze` refuses it too;
 - a card has more than one entry in its file (overlapping sources would
   load one of them without a duplicate-id error);
 - a frozen card is not found at its tag through the `rivet.yaml` committed
@@ -138,7 +143,8 @@ so the pre-commit hook lets the freeze commit through; once the freeze is
 committed, a missing tag is an error. A freeze either card loader reads at
 a tag is recorded. A card at its tag is compared as the generic loader and
 as the stpa-yaml loader read it (the latter keeps a scalar such as `-1` as its text). Only
-a tag of that name blocks `freeze`; a branch of that name does not.
+a tag of that name blocks `freeze`; a branch of that name does not, and a
+name git itself refuses (`x.lock`, `a//b`) is refused.
 
 A frozen card is never edited or re-frozen. A follow-up, for example adding
 a seed after an inconclusive verdict, is a new card with a `supersedes` link

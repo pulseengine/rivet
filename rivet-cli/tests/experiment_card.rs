@@ -341,3 +341,113 @@ fn the_recorded_freeze_scan_runs_on_the_whole_project_only() {
         .count();
     assert_eq!(recorded, 0, "{v}");
 }
+
+/// A card or verdict loaded from a reqif source carries no source file.
+/// It is this project's (not an external's, even with a declared prefix),
+/// so it is checked: a reqif source is not a card source, and an id with
+/// `:` is an error (seventeenth review of REQ-430).
+#[test]
+fn a_card_from_a_reqif_source_is_checked_as_this_projects() {
+    let (tmp, _) = frozen_project();
+    let d = tmp.path();
+    // A reqif file holding a card `ext:EXP-9`, made by rivet's own export.
+    let src = d.join("gen");
+    std::fs::create_dir_all(src.join("artifacts")).unwrap();
+    std::fs::write(
+        src.join("rivet.yaml"),
+        "project:\n  name: gen\n  schemas: [common, dev, experiment]\nsources:\n  - path: artifacts\n    format: generic-yaml\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("artifacts/cards.yaml"),
+        CARDS.replace("id: EXP-1", "id: ext:EXP-9"),
+    )
+    .unwrap();
+    let reqif = d.join("local.reqif");
+    let out = rivet(
+        &src,
+        &[
+            "export",
+            "--format",
+            "reqif",
+            "--output",
+            reqif.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::remove_dir_all(&src).unwrap();
+    // An external with that prefix, and the reqif file as a source.
+    std::fs::create_dir_all(d.join("ext-lab/artifacts")).unwrap();
+    std::fs::write(
+        d.join("ext-lab/rivet.yaml"),
+        "project:\n  name: lab\n  schemas: [common, dev]\nsources:\n  - path: artifacts\n    format: generic-yaml\n",
+    )
+    .unwrap();
+    std::fs::write(d.join("ext-lab/artifacts/reqs.yaml"), "artifacts: []\n").unwrap();
+    let cfg = std::fs::read_to_string(d.join("rivet.yaml")).unwrap();
+    std::fs::write(
+        d.join("rivet.yaml"),
+        format!(
+            "{cfg}  - path: local.reqif\n    format: reqif\nexternals:\n  ext:\n    path: ext-lab\n    prefix: ext\n"
+        ),
+    )
+    .unwrap();
+    commit(d, "a reqif source");
+    let (ok, errs) = experiment_errors(d);
+    assert!(!ok, "validate must fail");
+    assert!(
+        errs.iter().any(
+            |e| e.starts_with("ext:EXP-9: an experiment card or verdict id cannot contain `:`")
+        ),
+        "{errs:?}"
+    );
+    assert!(
+        errs.iter().any(|e| e.contains(
+            "experiment card in `a source with no file`, which is not in a generic-yaml or stpa-yaml source"
+        )),
+        "{errs:?}"
+    );
+}
+
+/// The steps freeze prints work for a new card file and a path with a
+/// space: `git add` first, the path quoted.
+#[test]
+fn freeze_prints_steps_that_commit_a_new_card_file() {
+    let (tmp, _) = frozen_project();
+    let d = tmp.path();
+    let dir = d.join("artifacts/new dir");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("exp.yaml"),
+        CARDS
+            .replace("id: EXP-1", "id: EXP-2")
+            .replace("  - id: REQ-1\n    type: requirement\n    title: validate stays under one second\n    status: draft\n", ""),
+    )
+    .unwrap();
+    let out = rivet(d, &["experiment", "freeze", "EXP-2", "--tag", "exp-2"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let file = dir.join("exp.yaml").display().to_string();
+    assert!(
+        stdout.contains(&format!("  git add -- '{file}'")),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "  git commit -S -m \"experiment: freeze EXP-2\" -- '{file}'"
+        )),
+        "{stdout}"
+    );
+    // The printed add and commit (unsigned here) do commit the new file.
+    git(d, &["add", "--", &file]);
+    git(d, &["commit", "-qm", "freeze EXP-2", "--", &file]);
+    assert_eq!(git(d, &["status", "--porcelain", "--", &file]), "");
+}

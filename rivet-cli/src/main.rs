@@ -4389,13 +4389,14 @@ fn run_validation(cli: &Cli, opts: &ValidateOptions<'_>) -> Result<ValidationRun
         .map(|e| e.prefix.as_str())
         .collect();
     let experiment_scope = rivet_core::experiment::ExperimentScope::of_config(&config);
+    // An artifact with no source file (a reqif source sets none) was
+    // loaded by this project.
     let is_external = |a: &rivet_core::model::Artifact| {
         a.id.split_once(':')
             .is_some_and(|(p, _)| external_prefixes.contains(&p))
-            && !a
-                .source_file
+            && a.source_file
                 .as_deref()
-                .is_some_and(|f| experiment_scope.holds(&cli.project, f))
+                .is_some_and(|f| !experiment_scope.holds(&cli.project, f))
     };
     diagnostics.extend(rivet_core::experiment::validate_experiments(
         store.iter().filter(|a| !is_external(a)),
