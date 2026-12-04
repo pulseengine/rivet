@@ -529,3 +529,48 @@ fn a_tag_loads_with_the_schemas_flag() {
         .collect();
     assert!(errs.is_empty(), "{errs:?}");
 }
+
+/// A verdict is checked under `--baseline` too, against the whole
+/// project: its card may sit outside the baseline (twenty-sixth review of
+/// REQ-430).
+#[test]
+fn a_verdict_is_checked_under_a_baseline() {
+    let (tmp, _) = frozen_project();
+    let d = tmp.path();
+    let cfg = std::fs::read_to_string(d.join("rivet.yaml")).unwrap();
+    std::fs::write(
+        d.join("rivet.yaml"),
+        format!("{cfg}baselines:\n  - name: b1\n"),
+    )
+    .unwrap();
+    write_verdict(d, "0000000000000000000000000000000000000000");
+    let v = std::fs::read_to_string(d.join("artifacts/verdicts.yaml")).unwrap();
+    std::fs::write(
+        d.join("artifacts/verdicts.yaml"),
+        v.replace(
+            "    fields:\n      verdict: keep",
+            "    fields:\n      baseline: b1\n      verdict: keep",
+        ),
+    )
+    .unwrap();
+    commit(d, "a verdict in baseline b1");
+    let out = rivet(d, &["validate", "--baseline", "b1", "--format", "json"]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
+    let errs: Vec<String> = v["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["severity"] == "error" && d["rule"] == "experiment-verdict")
+        .map(|d| d["message"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        !out.status.success(),
+        "validate --baseline b1 must fail: {errs:?}"
+    );
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("names no commit in this repository")),
+        "{errs:?}"
+    );
+}

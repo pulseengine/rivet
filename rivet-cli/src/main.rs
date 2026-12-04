@@ -4072,8 +4072,10 @@ fn run_validation(cli: &Cli, opts: &ValidateOptions<'_>) -> Result<ValidationRun
         &overlapped_files,
     );
 
-    // Apply baseline scoping if requested
+    // Apply baseline scoping if requested. The experiment checks read the
+    // whole project: a verdict's card may sit outside the baseline.
     let unscoped_len = store.len();
+    let whole_store = baseline_name.map(|_| store.clone());
     let (store, graph) = if let Some(bl) = baseline_name {
         if let Some(ref baselines) = config.baselines {
             let scoped = store.scoped(bl, baselines);
@@ -4402,7 +4404,11 @@ fn run_validation(cli: &Cli, opts: &ValidateOptions<'_>) -> Result<ValidationRun
     // The tag load reads the schemas this run reads (`--schemas` included).
     let schemas_dir = resolve_schemas_dir(cli);
     diagnostics.extend(rivet_core::experiment::validate_experiments_with_schemas(
-        store.iter().filter(|a| !is_external(a)),
+        whole_store
+            .as_ref()
+            .unwrap_or(&store)
+            .iter()
+            .filter(|a| !is_external(a)),
         &cli.project,
         // A baseline or variant view holds part of the project, so a
         // recorded freeze outside it would read as a removed card. A

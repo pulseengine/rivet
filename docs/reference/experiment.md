@@ -121,6 +121,8 @@ From then on `rivet validate` reports `experiment-frozen` errors when:
   so the scan runs); each
   tagged commit costs one tree listing, and each distinct file version is
   parsed once;
+- a card sets `judge` or `held-out` under `fields-per-variant` (both are
+  checked from the default fields only);
 - the judge script at the tag or in the working tree does not match
   `judge-sha256` (a linked judge is read through its link in both);
 - an experiment card is loaded from a source that is not generic-yaml or
@@ -137,13 +139,17 @@ From then on `rivet validate` reports `experiment-frozen` errors when:
 - a card has more than one entry in its file (overlapping sources would
   load one of them without a duplicate-id error), or more than one entry
   in the project as loaded at its tag;
-- a tag holds a frozen card, its `frozen` block naming another tag, that
-  no longer matches its digest (edited after the freeze, then reverted);
+- a tag holds a copy of a card whose `frozen` block names another tag,
+  and that copy is not the freeze that tag records (the block differs, or
+  the card no longer matches the recorded digest), or names a tag that
+  records no such freeze;
 - a frozen card is not found at its tag through the `rivet.yaml` committed
   there alone (the freeze commit left out the config change that names the
   card's source), since such a freeze is lost once the sources move;
-  `freeze` refuses a card without a description (it sets the card
-  approved, and a description added later would edit it), and refuses
+  `freeze` refuses a card without a description or an `informs` link (it
+  sets the card approved, and adding either later would edit it), a tag
+  name that clashes with an existing tag's path (`exp/1` beside `exp`),
+  and refuses
   while `rivet.yaml` or the judge is not committed as it is (the judge at HEAD, read through links, must match the digest it
   writes);
 - `rivet.yaml` (or the file it links to) is not committed while the
@@ -159,7 +165,9 @@ tag's tree is written to a temporary directory from git's raw blobs (no
 filter such as LFS runs, nothing is fetched, the repository is not
 touched; an absolute source path or link target under the repository is
 read in that copy, and a link out of it is not followed), and its
-`rivet.yaml`, schemas (from the schemas directory this run uses, so
+`rivet.yaml`, schemas (git runs with `GIT_NO_LAZY_FETCH`, so a partial
+clone fetches nothing and a missing object is an error; schemas come from
+the schemas directory this run uses, so
 `--schemas` applies) and every source are read by rivet's own loaders.
 The copy, one per tagged commit with frozen cards, is readable by its
 owner only and removed when validate finishes; a validate that is killed

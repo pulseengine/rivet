@@ -214,6 +214,17 @@ fn path_in(a: &Artifact, field: &str) -> Option<String> {
 #[must_use]
 pub fn card_problems(card: &Artifact) -> Vec<String> {
     let mut p = Vec::new();
+    // The judge and held-out data are checked by digest from the default
+    // fields only; a variant may not set its own.
+    for (variant, fields) in &card.fields_per_variant {
+        for key in ["judge", "held-out"] {
+            if fields.contains_key(key) {
+                p.push(format!(
+                    "`fields-per-variant.{variant}` sets `{key}`; a card's {key} does not vary by variant"
+                ));
+            }
+        }
+    }
     if let Some(held) = card.fields.get("held-out") {
         let has = |k: &str| {
             held.get(k)
@@ -276,6 +287,9 @@ fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
         .args(["-c", "color.ui=never", "-c", "core.quotePath=false"])
         // Untranslated messages: `outside_any_repository` reads git's text.
         .env("LC_ALL", "C")
+        // A partial clone fetches no missing object: the check reads the
+        // repository as it is, and fails closed on what it lacks.
+        .env("GIT_NO_LAZY_FETCH", "1")
         .env("LANGUAGE", "C")
         .args(args)
         .output()
@@ -396,22 +410,36 @@ fn file_at(root: &Path, commit: &str, rel: &Path) -> Result<Vec<u8>, String> {
 /// A file's bytes at `commit`, following symbolic links in that tree as
 /// the filesystem follows them in a checkout (at most 16 hops).
 fn file_through_links(root: &Path, commit: &str, rel: &str) -> Result<Vec<u8>, String> {
-    let mut rel = join_path("", rel);
-    for _ in 0..16 {
-        let spec = format!("{commit}:./{rel}");
-        let out = git(root, &["cat-file", "-t", &spec])?;
-        if String::from_utf8_lossy(&out).trim() != "blob" {
-            return file_at(root, commit, Path::new(&rel));
+    // Resolve a link in any component (a linked directory too), left to
+    // right, as the filesystem would; at most 16 links.
+    let mut rest: Vec<String> = join_path("", rel).split('/').map(str::to_string).collect();
+    let mut done = String::new();
+    let mut hops = 0;
+    while !rest.is_empty() {
+        let part = rest.remove(0);
+        let here = if done.is_empty() {
+            part
+        } else {
+            format!("{done}/{part}")
+        };
+        let listing = git(root, &["ls-tree", commit, "--", &here])?;
+        if String::from_utf8_lossy(&listing).starts_with("120000 ") {
+            hops += 1;
+            if hops > 16 {
+                return Err(format!("`{rel}` passes more than 16 links"));
+            }
+            let target = file_at(root, commit, Path::new(&here))?;
+            let dir = here.rsplit_once('/').map_or("", |(d, _)| d).to_string();
+            let resolved = join_path(&dir, &String::from_utf8_lossy(&target));
+            let mut again: Vec<String> = resolved.split('/').map(str::to_string).collect();
+            again.extend(rest);
+            rest = again;
+            done = String::new();
+            continue;
         }
-        let listing = git(root, &["ls-tree", commit, "--", &rel])?;
-        if !String::from_utf8_lossy(&listing).starts_with("120000 ") {
-            return file_at(root, commit, Path::new(&rel));
-        }
-        let target = file_at(root, commit, Path::new(&rel))?;
-        let dir = rel.rsplit_once('/').map_or("", |(d, _)| d).to_string();
-        rel = join_path(&dir, &String::from_utf8_lossy(&target));
+        done = here;
     }
-    Err(format!("`{rel}` is a chain of more than 16 links"))
+    file_at(root, commit, Path::new(&done))
 }
 
 /// The artifacts of a committed file, as the generic loader reads them. An
@@ -504,6 +532,7 @@ impl BlobReader {
             .arg("-C")
             .arg(root)
             .args(["cat-file", "--batch"])
+            .env("GIT_NO_LAZY_FETCH", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -805,29 +834,25 @@ impl<'r> TagScan<'r> {
             );
         }
         let mut seen_errors: Vec<String> = Vec::new();
+        // Copies of a frozen card held at a tag other than the one its
+        // block names: (tag, blob, path, id, block, digests).
+        let mut copies: Vec<(String, String, String, String, Frozen, Vec<String>)> = Vec::new();
+        let tag_names: Vec<String> = tags.iter().map(|(t, _)| t.clone()).collect();
         for (tag, object) in tags {
-            let (found, mut errs) = self.freezes_in(&top, &prefix, &object, &tag, true);
-            // A card frozen at another tag, held here in edited form.
-            for (oid, path) in std::mem::take(&mut self.loaded) {
+            let (found, errs) = self.freezes_in(&top, &prefix, &object, &tag, true);
+            for (oid, path) in self.loaded.clone() {
                 let Ok(bytes) = self.blob(&oid) else {
                     continue;
                 };
                 let Ok(text) = String::from_utf8(bytes) else {
                     continue;
                 };
-                if !text.contains(FROZEN_FIELD) {
+                if !text.contains(FROZEN_FIELD) && !text.contains('\\') {
                     continue;
                 }
-                for (id, f) in stale_freezes(&text) {
-                    if f.tag != tag {
-                        errs.push((
-                            format!("stale {oid} {id}"),
-                            format!(
-                                "`{path}` at tag `{tag}` holds {id}, frozen at tag `{}`, changed since its freeze; \
-                                 a frozen card is never edited",
-                                f.tag
-                            ),
-                        ));
+                for (id, block, digests) in freeze_copies(&text) {
+                    if block.tag != tag {
+                        copies.push((tag.clone(), oid.clone(), path.clone(), id, block, digests));
                     }
                 }
             }
@@ -841,6 +866,31 @@ impl<'r> TagScan<'r> {
                 let r = Recorded { id, frozen: f };
                 if r.frozen.tag == tag && !out.contains(&r) {
                     out.push(r);
+                }
+            }
+        }
+        // A copy at another tag of a card frozen at the tag its block names
+        // must be that freeze: the same block and the recorded digest.
+        // A block naming an existing tag that recorded no such freeze is a
+        // freeze that never was; one naming a tag not yet made waits for it.
+        for (tag, oid, path, id, block, digests) in copies {
+            let key = (id.as_str(), block.tag.as_str());
+            let recorded = out
+                .iter()
+                .find(|r| (r.id.as_str(), r.frozen.tag.as_str()) == key);
+            let changed = match recorded {
+                Some(r) => block != r.frozen || !digests.contains(&r.frozen.card_sha256),
+                None => tag_names.contains(&block.tag),
+            };
+            if changed {
+                let key = format!("copy {oid} {id}");
+                if !seen_errors.contains(&key) {
+                    seen_errors.push(key);
+                    errors.push(format!(
+                        "`{path}` at tag `{tag}` holds {id}, frozen at tag `{}`, changed since its freeze; \
+                         a frozen card is never edited",
+                        block.tag
+                    ));
                 }
             }
         }
@@ -1482,9 +1532,10 @@ fn frozen_in_bytes(bytes: &[u8]) -> Result<Vec<(String, Frozen)>, String> {
     Ok(found)
 }
 
-/// Cards in a file that carry a valid `frozen` block but match its digest
-/// by neither loader's reading: a frozen card edited since its freeze.
-fn stale_freezes(text: &str) -> Vec<(String, Frozen)> {
+/// Every card in a file that carries a `frozen` block naming a tag (a
+/// malformed block included), with the digests its readings give: (id,
+/// block, digests).
+fn freeze_copies(text: &str) -> Vec<(String, Frozen, Vec<String>)> {
     let mut readings: Vec<Artifact> =
         crate::formats::generic::parse_generic_yaml(text, None).unwrap_or_default();
     if let Some(schema) = card_schema() {
@@ -1495,21 +1546,18 @@ fn stale_freezes(text: &str) -> Vec<(String, Frozen)> {
                 .map(|sa| sa.artifact),
         );
     }
-    let mut seen: Vec<(String, Frozen, bool)> = Vec::new();
+    let mut out: Vec<(String, Frozen, Vec<String>)> = Vec::new();
     for a in &readings {
-        let Ok(Some(f)) = frozen_of(a) else {
+        let Some(f) = a.fields.get(FROZEN_FIELD).and_then(recorded_freeze) else {
             continue;
         };
-        let ok = card_digest(a) == f.card_sha256;
-        match seen.iter_mut().find(|(i, g, _)| *i == a.id && *g == f) {
-            Some(entry) => entry.2 |= ok,
-            None => seen.push((a.id.clone(), f, ok)),
+        let d = card_digest(a);
+        match out.iter_mut().find(|(i, g, _)| *i == a.id && *g == f) {
+            Some(entry) => entry.2.push(d),
+            None => out.push((a.id.clone(), f, vec![d])),
         }
     }
-    seen.into_iter()
-        .filter(|(_, _, ok)| !ok)
-        .map(|(id, f, _)| (id, f))
-        .collect()
+    out
 }
 
 /// The freezes in a file as the generic loader reads it, or as plain YAML.
@@ -2368,10 +2416,37 @@ pub fn freeze_card_in_file(
     if !valid_tag(tag) {
         return Err(fail(format!("`{tag}` is not an accepted tag name")));
     }
+    if card.links_of_type("informs").is_empty() {
+        return Err(fail(format!(
+            "`{id}` cannot be frozen without an `informs` link: the schema requires one, \
+             and adding it later would edit the frozen card"
+        )));
+    }
     // A name git itself refuses (`x.lock`, `a//b`) could never be tagged.
     let tag_ref = format!("refs/tags/{tag}");
     if git(project_root, &["check-ref-format", &tag_ref]).is_err() {
         return Err(fail(format!("`{tag}` is not a tag name git accepts")));
+    }
+    // A tag named like a directory of an existing tag (`exp/1` beside
+    // `exp`), or an existing tag below this name, cannot be created.
+    let mut prefix = String::new();
+    for part in tag.split('/') {
+        if !prefix.is_empty() {
+            let r = format!("refs/tags/{prefix}");
+            if git(project_root, &["rev-parse", "--verify", "--quiet", &r]).is_ok() {
+                return Err(fail(format!(
+                    "tag `{tag}` cannot be created beside the existing tag `{prefix}`"
+                )));
+            }
+            prefix.push('/');
+        }
+        prefix.push_str(part);
+    }
+    let below = format!("refs/tags/{tag}/");
+    if git(project_root, &["for-each-ref", "--count=1", &below]).is_ok_and(|o| !o.is_empty()) {
+        return Err(fail(format!(
+            "tag `{tag}` cannot be created: tags already exist below `{tag}/`"
+        )));
     }
     // Only a tag counts (a branch of that name is no tag, as in validate).
     if git(
@@ -6680,6 +6755,182 @@ mod tests {
                 "`fields-per-variant.v1` sets `verdict`; a verdict's verdict does not vary by variant".to_string(),
                 "`fields-per-variant.v1` sets `run-commit`; a verdict's run-commit does not vary by variant".to_string(),
             ]
+        );
+    }
+
+    /// Twenty-sixth-review counterexample 1: a later tag holding an edited
+    /// copy whose frozen block was rewritten (a fresh digest, or an extra
+    /// key) still names the earlier freeze; it must be that freeze.
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_later_tag_holding_a_rewritten_freeze_fails() {
+        for rewrite in ["digest", "malformed", "block only"] {
+            let r = Repo::new();
+            r.commit("init");
+            r.freeze("exp-1");
+            let frozen = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
+            let edited = frozen.replace("at least 20%", "at least 5%");
+            let copy = match rewrite {
+                "digest" => {
+                    let card = parse_generic_yaml_card(&edited);
+                    let old = frozen_of(&card).unwrap().unwrap().card_sha256;
+                    edited.replace(&old, &card_digest(&card))
+                }
+                "malformed" => edited.replacen("tag: ", "note: x, tag: ", 1),
+                // The card unchanged (its digest still matches), only the
+                // block altered: caught by comparing the block itself.
+                _ => frozen.replacen("tag: ", "note: x, tag: ", 1),
+            };
+            r.write("cards.yaml", &copy);
+            r.commit("an edited copy, its block rewritten");
+            r.git(&["tag", "t2"]);
+            r.write("cards.yaml", &frozen);
+            r.commit("restore");
+            let e = errors(&r.validate(), RULE_FROZEN);
+            assert!(
+                e.contains(
+                    &"`cards.yaml` at tag `t2` holds EXP-1, frozen at tag `exp-1`, changed since its freeze; \
+                      a frozen card is never edited"
+                        .to_string()
+                ),
+                "{rewrite}: {e:?}"
+            );
+        }
+    }
+
+    /// Twenty-sixth-review counterexample 2: a card's judge and held-out
+    /// data do not vary by variant (they are checked from the defaults).
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_card_judge_varied_by_variant_is_a_problem() {
+        let mut card = parse_generic_yaml_card(CARD);
+        card.fields_per_variant.insert(
+            "fast".to_string(),
+            BTreeMap::from([(
+                "judge".to_string(),
+                rivet_yaml::from_str::<rivet_yaml::Value>("{path: judge-fast.sh}").unwrap(),
+            )]),
+        );
+        assert_eq!(
+            card_problems(&card),
+            vec![
+                "`fields-per-variant.fast` sets `judge`; a card's judge does not vary by variant"
+                    .to_string()
+            ]
+        );
+    }
+
+    /// Twenty-sixth-review minor items: freeze refuses a card without an
+    /// `informs` link, and a tag name that clashes with an existing tag's
+    /// path; a judge reached through a linked directory freezes and checks
+    /// clean.
+    // rivet: verifies REQ-430
+    #[test]
+    fn freeze_refuses_no_informs_and_a_clashing_tag_and_reads_a_linked_judge_dir() {
+        let r = Repo::new();
+        r.write(
+            "cards.yaml",
+            &CARD.replace(
+                "    links:\n      - type: informs\n        target: REQ-1\n",
+                "",
+            ),
+        );
+        r.commit("init");
+        let freeze = |r: &Repo, tag: &str| {
+            freeze_card_in_file(
+                "EXP-1",
+                tag,
+                &r.root().join("cards.yaml"),
+                &r.store(),
+                &experiment_schema(),
+                r.root(),
+                &ExperimentScope::of(&["."]),
+            )
+        };
+        let err = freeze(&r, "exp-1").unwrap_err().to_string();
+        assert!(err.contains("without an `informs` link"), "{err}");
+
+        let r = Repo::new();
+        r.commit("init");
+        r.git(&["tag", "exp"]);
+        let err = freeze(&r, "exp/1").unwrap_err().to_string();
+        assert!(err.contains("beside the existing tag `exp`"), "{err}");
+        r.git(&["tag", "-d", "exp"]);
+        r.git(&["tag", "run/1"]);
+        let err = freeze(&r, "run").unwrap_err().to_string();
+        assert!(err.contains("tags already exist below `run/`"), "{err}");
+
+        #[cfg(unix)]
+        {
+            let r = Repo::new();
+            std::fs::create_dir_all(r.root().join("scripts")).unwrap();
+            r.write("scripts/judge.sh", "#!/bin/sh\necho keep\n");
+            std::os::unix::fs::symlink("scripts", r.root().join("tools")).unwrap();
+            r.write(
+                "cards.yaml",
+                &CARD.replace("judge: {path: judge.sh}", "judge: {path: tools/judge.sh}"),
+            );
+            r.commit("init");
+            r.freeze("exp-1");
+            assert!(
+                errors(&r.validate(), RULE_FROZEN).is_empty(),
+                "{:?}",
+                r.validate()
+            );
+        }
+    }
+
+    /// A link chain of 16 is followed to its file; one more, or a cycle, is
+    /// refused instead of looping.
+    #[cfg(unix)]
+    #[test]
+    fn links_are_followed_up_to_sixteen() {
+        let r = Repo::new();
+        r.write("j0.sh", "#!/bin/sh\necho keep\n");
+        for i in 1..=17 {
+            std::os::unix::fs::symlink(format!("j{}.sh", i - 1), r.root().join(format!("j{i}.sh")))
+                .unwrap();
+        }
+        std::os::unix::fs::symlink("c2.sh", r.root().join("c1.sh")).unwrap();
+        std::os::unix::fs::symlink("c1.sh", r.root().join("c2.sh")).unwrap();
+        let head = r.commit("links");
+        assert_eq!(
+            file_through_links(r.root(), &head, "j16.sh").unwrap(),
+            b"#!/bin/sh\necho keep\n"
+        );
+        let e = file_through_links(r.root(), &head, "j17.sh").unwrap_err();
+        assert!(e.contains("more than 16 links"), "{e}");
+        let e = file_through_links(r.root(), &head, "c1.sh").unwrap_err();
+        assert!(e.contains("more than 16 links"), "{e}");
+    }
+
+    /// A copy at a later tag whose frozen key is written escaped (no
+    /// literal "frozen" in the file) is still compared with the freeze.
+    // rivet: verifies REQ-430
+    #[test]
+    fn an_escaped_copy_at_a_later_tag_is_checked() {
+        let r = Repo::new();
+        r.commit("init");
+        r.freeze("exp-1");
+        let frozen = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
+        let copy =
+            frozen
+                .replace("at least 20%", "at least 5%")
+                .replacen("frozen:", "\"\\x66rozen\":", 1);
+        assert!(!copy.contains("frozen"));
+        r.write("cards.yaml", &copy);
+        r.commit("an escaped, edited copy");
+        r.git(&["tag", "t2"]);
+        r.write("cards.yaml", &frozen);
+        r.commit("restore");
+        let e = errors(&r.validate(), RULE_FROZEN);
+        assert!(
+            e.contains(
+                &"`cards.yaml` at tag `t2` holds EXP-1, frozen at tag `exp-1`, changed since its freeze; \
+                  a frozen card is never edited"
+                    .to_string()
+            ),
+            "{e:?}"
         );
     }
 }
