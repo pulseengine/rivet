@@ -54,8 +54,9 @@ git commit -S -m "experiment: freeze EXP-1" -- artifacts/experiments.yaml
 git tag -s exp-1 -m "experiment EXP-1"
 ```
 
-`freeze` refuses a card that is incomplete, already frozen, or whose tag
-already exists. It sets `status: approved` and writes
+`freeze` refuses a card that is incomplete, already frozen, frozen at an
+existing tag before (even if its `frozen` block was since removed), or whose
+tag already exists. It sets `status: approved` and writes
 
 ```yaml
 frozen: {tag: "exp-1", card-sha256: "<sha256>", judge-sha256: "<sha256>"}
@@ -63,19 +64,87 @@ frozen: {tag: "exp-1", card-sha256: "<sha256>", judge-sha256: "<sha256>"}
 
 `card-sha256` covers the whole card except the `frozen` field and
 `provenance`; status and links are covered. `judge-sha256` is the judging
-script's bytes.
+script's bytes with line endings read as LF, so a checkout with
+`core.autocrlf` matches. A card or verdict id may not contain `:`, which
+marks an external artifact.
 
 From then on `rivet validate` reports `experiment-frozen` errors when:
 
-- the tag names no commit;
+- the tag is not a tag: only a ref stored exactly as `refs/tags/<tag>`
+  counts, so a branch of that name, a ref spelled `refs/tags/<tag>`, a tag
+  differing only in case, or a symbolic ref does not;
 - the card in the working tree, or the card as committed at the tag, does
   not match `card-sha256` (the card was edited after freezing);
-- the `frozen` block differs from the one at the tag;
-- the card was already frozen in the tag commit's parent, so the tag is not
-  on the freeze commit (it was moved to later code, or the card re-frozen);
+- the `frozen` block differs from the one at the tag, or holds a key other
+  than `tag`, `card-sha256` and `judge-sha256`;
+- the card was already frozen in any parent of the tag commit (a merge's
+  side parent included, in whatever file of the sources it sat there), so the tag is not on the freeze commit (it was
+  moved one commit later, or the card re-frozen in the next commit);
+- a freeze that any tag records is no longer in place: at every tag, rivet
+  lists the whole tree once and parses the files the loader would load from
+  the project's card sources there (generic-yaml and stpa-yaml, the loaders
+  that read an `artifacts:` list; today's, and those of every
+  `rivet.yaml` at the project's current path or with the project's name,
+  read as the loader reads it and named in any case, so moving the sources
+  or the whole project does not hide a freeze; a linked `rivet.yaml` is
+  read through its link, an absolute source path or link target is read
+  under the repository (outside it, it is an error), a tag whose tree
+  holds no `rivet.yaml` at all is read whole, symbolic links under the sources
+  are followed to their targets, `..` in a source path is resolved, a
+  numeric path is read as its text, and paths are compared ignoring case,
+  as a case-insensitive filesystem loads them, and a non-ASCII name in
+  either Unicode normalization). Each card there whose `frozen` block names that
+  tag must still exist, still be an `experiment-card`, and still carry
+  exactly that `frozen` block. So a removed `frozen` block, a second freeze
+  under a new tag, a changed type, a changed id and a removed card all fail.
+  Each file's `artifacts:` list is read, whatever other sections an
+  stpa-yaml file holds beside it; YAML without that list (`bindings.yaml`,
+  `feature-model.yaml`, a near-miss `requirements:` key) is skipped, as the
+  loader skips it, and so is a file with neither the text `frozen` nor a backslash,
+  which cannot hold a `frozen` key; a malformed artifact file at a tag, or a
+  repository git cannot read, is an error, since a freeze could not be
+  checked, and `freeze` refuses until it is resolved. A frozen card in a
+  shallow clone is an error too, since the history stops before the
+  commits its tag is checked against: a CI checkout of a project with
+  frozen cards needs the full history (for actions/checkout,
+  `fetch-depth: 0`). Git runs without
+  replace objects, so `git replace` does not change what a tag shows. This
+  scan runs only when the project loads the `experiment` schema and
+  validates the whole project (not `--baseline` or a variant view); each
+  tagged commit costs one tree listing, and each distinct file version is
+  parsed once;
 - the judge script at the tag or in the working tree does not match
-  `judge-sha256`;
-- a `held-out` file does not match its `sha256`.
+  `judge-sha256` (a linked judge is read through its link in both);
+- an experiment card is loaded from a source that is not generic-yaml or
+  stpa-yaml (reqif, aadl, needs-json, wasm; a reqif artifact, which has
+  no source file, is this project's even when its id has a declared
+  external prefix), where freezes are not scanned
+  (an `experiment-card` error); `freeze` refuses such a card;
+- a `held-out` file does not match its `sha256` (either the file's own or
+  that of its text with CRLF read as LF, as a `core.autocrlf` checkout
+  writes it; the same holds for a verdict's files);
+- `project.name` is empty (a project is found at earlier tags by its
+  path or its name, so a project with no name that moves would lose its
+  freezes); `freeze` refuses it too;
+- a card has more than one entry in its file (overlapping sources would
+  load one of them without a duplicate-id error);
+- a frozen card is not found at its tag through the `rivet.yaml` committed
+  there alone (the freeze commit left out the config change that names the
+  card's source), since such a freeze is lost once the sources move;
+  `freeze` refuses while `rivet.yaml` or the judge is not committed as it
+  is;
+- `rivet.yaml` (or the file it links to) is not committed while the
+  repository has tags: older tags are read through the config committed
+  with them; at a tag, a `rivet.yaml` link that cannot be followed within
+  the repository is an error too (link it by a relative path).
+
+A freeze that is not committed yet only warns that its tag does not exist,
+so the pre-commit hook lets the freeze commit through; once the freeze is
+committed, a missing tag is an error. A freeze either card loader reads at
+a tag is recorded. A card at its tag is compared as the generic loader and
+as the stpa-yaml loader read it (the latter keeps a scalar such as `-1` as its text). Only
+a tag of that name blocks `freeze`; a branch of that name does not, and a
+name git itself refuses (`x.lock`, `a//b`) is refused.
 
 A frozen card is never edited or re-frozen. A follow-up, for example adding
 a seed after an inconclusive verdict, is a new card with a `supersedes` link
@@ -100,9 +169,11 @@ to the old one. `supersedes` must name a frozen card.
 ```
 
 `rivet validate` reports `experiment-verdict` errors when the card it judges
-is not frozen, when `run-commit` is not the commit of the card's tag (only
-runs from the tag count), and when the judge output or an evidence file is
-missing or does not match its sha256.
+is not frozen, when `run-commit` is not the full sha of a commit (`HEAD`, a
+tag name or a short sha would name another commit once history moves, and an
+annotated tag's object sha is not a commit), when it is not the commit of
+the card's tag (only runs from the tag count), and when the judge output or
+an evidence file is missing or does not match its sha256.
 
 ## What this does not check
 
@@ -113,6 +184,34 @@ missing or does not match its sha256.
   tag, since runs must come from the tag's commit.
 - Who read a held-out file, and when, is not visible to rivet; only the
   file's integrity is checked.
+- Removing the `experiment` schema from the project removes the card types
+  and these checks with them, and `rivet validate --structural` hides them,
+  as it hides every rule that is not structural.
+- A card of a declared external (`prefix:ID`, loaded from that project) is
+  its own project's to check; a verdict judging it, or a card superseding
+  it, is an error here, since it is not frozen in this repository.
+- rivet reads the tag refs of the local clone, so a clone without the tags
+  has nothing recorded to check. Deleting a tag,
+  re-pointing it with `git tag -f`, or rewriting tag refs by hand hides the
+  freeze it recorded.
+- A project is found at a tag by its path or its `project.name`: once it
+  has both been renamed and moved (in one change or several), its earlier
+  freezes are hidden. Push signed tags, so that the remote keeps the record.
+- An artifact file under the sources that did not parse at an old tag
+  stays an error once the experiment schema is loaded, even if it was
+  fixed later, since a freeze in it could not be checked: adopting
+  experiments in a repository with such a tag needs that file fixed at a
+  new tag and the old tag removed from the local clone.
+- A project that takes over another project's former path reads that
+  project's freezes at its old tags, as its own.
+- Project names are unique within a repository: two projects with the
+  same `project.name` read each other's freezes, since a project is found
+  at a tag by its path or its name.
+- git must be able to read the repository: where it refuses one (a CI
+  container that does not list it in `safe.directory`), validate fails
+  rather than skip the checks.
+- A frozen card stays in the file it was frozen in: at the tag it is read
+  from its current path, so moving it to another file fails validate.
 - The checks run in `rivet validate` on the command line. They need git and
   the tag in the local clone; a missing tag is an error, not a skip.
 
@@ -134,13 +233,14 @@ missing or does not match its sha256.
 # What `rivet validate` checks (rule names in brackets):
 #   - a card has a non-empty prediction and kill rule, at least two arms and
 #     at least one seed                                  [experiment-card]
-#   - a frozen card's tag exists; the card at the tag and in the working
-#     tree both match the frozen digest, and the frozen block is unchanged
+#   - a frozen card's tag is a tag (refs/tags); the card at the tag and in the working
+#     tree both match the frozen digest, and the frozen block is unchanged;
+#     no tag records an earlier freeze the card no longer carries
 #                                                       [experiment-frozen]
 #   - the judge script at the tag and in the working tree match its digest,
 #     and a held-out file matches its digest           [experiment-frozen]
-#   - a verdict judges a frozen card, its run-commit is the commit of the
-#     card's tag, and its judge output and evidence files match their
+#   - a verdict judges a frozen card, its run-commit is a full sha and the
+#     commit of the card's tag, and its judge output and evidence files match their
 #     digests                                          [experiment-verdict]
 # Blind spot: rivet cannot prove the verdict field was copied from the judge
 # output rather than typed; a project that needs that re-runs the judge in
@@ -239,7 +339,7 @@ artifact-types:
       - name: run-commit
         type: string
         required: true
-        description: The commit the runs were made from; must be the card's frozen tag.
+        description: The full sha of the commit the runs were made from; must be the commit of the card's frozen tag.
       - name: judge-output
         type: mapping
         required: true

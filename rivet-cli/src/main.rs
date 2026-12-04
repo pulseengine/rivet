@@ -4376,11 +4376,38 @@ fn run_validation(cli: &Cli, opts: &ValidateOptions<'_>) -> Result<ValidationRun
 
     // REQ-430 / #1385: experiment cards and verdicts. A frozen card is
     // checked against its git tag; a verdict needs a frozen card and runs
-    // from that tag. Projects that do not load the experiment schema have
-    // no such artifacts, so this adds nothing for them.
+    // from that tag, and every freeze a tag records must still be in place.
+    // Projects that do not load the experiment schema skip the tag scan.
+    // Declared externals (`prefix:ID`) are another project's: an artifact
+    // with a declared prefix that is not loaded from this project's card
+    // sources. Everything else is checked, and its diagnostics survive the
+    // external filter below.
+    let external_prefixes: Vec<&str> = config
+        .externals
+        .iter()
+        .flat_map(|m| m.values())
+        .map(|e| e.prefix.as_str())
+        .collect();
+    let experiment_scope = rivet_core::experiment::ExperimentScope::of_config(&config);
+    // An artifact with no source file (a reqif source sets none) was
+    // loaded by this project.
+    let is_external = |a: &rivet_core::model::Artifact| {
+        a.id.split_once(':')
+            .is_some_and(|(p, _)| external_prefixes.contains(&p))
+            && a.source_file
+                .as_deref()
+                .is_some_and(|f| !experiment_scope.holds(&cli.project, f))
+    };
     diagnostics.extend(rivet_core::experiment::validate_experiments(
-        store.iter(),
+        store.iter().filter(|a| !is_external(a)),
         &cli.project,
+        // A baseline or variant view holds part of the project, so a
+        // recorded freeze outside it would read as a removed card.
+        (schema
+            .artifact_type(rivet_core::experiment::CARD_TYPE)
+            .is_some()
+            && !is_scoped)
+            .then_some(&experiment_scope),
     ));
 
     // REQ-062 / F2a: surface malformed artifact files as Error diagnostics.

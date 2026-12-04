@@ -316,15 +316,17 @@ impl Evidence {
     /// nothing about `rpi5`. A pass recorded with no environment matches no
     /// required one. `Failing` and `NoResults` keep their state, since they
     /// already withhold the artifact. An empty `required` changes nothing.
-    pub fn require_environments(&mut self, required: &[String]) -> Vec<String> {
+    /// An entry that was not written as text never matches.
+    pub fn require_environments(&mut self, required: &[RequiredEnvironment]) -> Vec<String> {
         let missing: Vec<String> = required
             .iter()
             .filter(|env| {
-                !self
-                    .passing()
-                    .any(|h| h.environment.as_deref() == Some(env.as_str()))
+                !(env.is_text
+                    && self
+                        .passing()
+                        .any(|h| h.environment.as_deref() == Some(env.name.as_str())))
             })
-            .cloned()
+            .map(|env| env.name.clone())
             .collect();
         if self.state == EvidenceState::Passing && !missing.is_empty() {
             self.state = EvidenceState::NotExercised;
@@ -336,16 +338,23 @@ impl Evidence {
 /// The environments `artifact` declares it must pass on: its
 /// `fields: { verify-on: [macos-arm64, rpi5] }`, or one name as a string
 /// (#1241). The names are matched against a results file's
-/// `run.environment` exactly. A non-text entry is kept as its YAML text, so
-/// it matches no environment and withholds the artifact instead of being
-/// dropped: a malformed declaration fails closed.
-pub fn verify_on(artifact: &crate::model::Artifact) -> Vec<String> {
+/// `run.environment` exactly. A non-text entry (`1`, `true`, a mapping) is
+/// kept, named by its YAML text, with `is_text` false: it matches no
+/// environment, even one recorded as `"1"`, and withholds the artifact
+/// instead of being dropped, so a malformed declaration fails closed.
+pub fn verify_on(artifact: &crate::model::Artifact) -> Vec<RequiredEnvironment> {
     use rivet_yaml::Value;
     let text = |v: &Value| match v {
-        Value::String(s) => s.clone(),
-        other => rivet_yaml::to_string(other)
-            .map(|t| t.trim_end().to_string())
-            .unwrap_or_default(),
+        Value::String(s) => RequiredEnvironment {
+            name: s.clone(),
+            is_text: true,
+        },
+        other => RequiredEnvironment {
+            name: rivet_yaml::to_string(other)
+                .map(|t| t.trim_end().to_string())
+                .unwrap_or_default(),
+            is_text: false,
+        },
     };
     match artifact.fields.get(VERIFY_ON) {
         None | Some(Value::Null) => Vec::new(),
@@ -356,6 +365,14 @@ pub fn verify_on(artifact: &crate::model::Artifact) -> Vec<String> {
 
 /// The artifact field naming the environments it must pass on (#1241).
 pub const VERIFY_ON: &str = "verify-on";
+
+/// One `verify-on` entry (#1241): its name, and whether it was written as
+/// text. Only a text entry can be matched by a result's `run.environment`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequiredEnvironment {
+    pub name: String,
+    pub is_text: bool,
+}
 
 /// The latest recorded result of `root` ITSELF and of every artifact
 /// [`trace_test_results`] reaches from it, classified into [`EvidenceState`].
@@ -833,7 +850,7 @@ mod tests {
 
     /// `ev` after [`Evidence::require_environments`], with what it found
     /// missing.
-    fn with_envs(mut ev: Evidence, required: &[String]) -> (Evidence, Vec<String>) {
+    fn with_envs(mut ev: Evidence, required: &[RequiredEnvironment]) -> (Evidence, Vec<String>) {
         let missing = ev.require_environments(required);
         (ev, missing)
     }
@@ -844,7 +861,15 @@ mod tests {
     #[test]
     fn verify_on_needs_a_pass_in_every_listed_environment() {
         let envs = |l: &[&str]| l.iter().map(|e| e.to_string()).collect::<Vec<_>>();
-        let required = envs(&["macos-arm64", "rpi5"]);
+        let req = |l: &[&str]| {
+            l.iter()
+                .map(|n| RequiredEnvironment {
+                    name: n.to_string(),
+                    is_text: true,
+                })
+                .collect::<Vec<_>>()
+        };
+        let required = req(&["macos-arm64", "rpi5"]);
         let mut rs = ResultStore::new();
         rs.insert(run_at(
             "ci-macos",
@@ -903,7 +928,7 @@ mod tests {
         // An environment nobody ran on is still missing.
         let (ev, missing) = with_envs(
             evidence_for("REQ-1", &two_verifiers(), &rs, EVIDENCE_DEPTH),
-            &envs(&["rpi5", "renode-stm32f4"]),
+            &req(&["rpi5", "renode-stm32f4"]),
         );
         assert_eq!(ev.state, EvidenceState::NotExercised);
         assert_eq!(missing, envs(&["renode-stm32f4"]));
@@ -920,7 +945,7 @@ mod tests {
             &required,
         );
         assert_eq!(ev.state, EvidenceState::Failing);
-        assert_eq!(missing, required);
+        assert_eq!(missing, envs(&["macos-arm64", "rpi5"]));
         // No results stays no results; nothing declared changes nothing.
         let (ev, missing) = with_envs(
             evidence_for(
@@ -932,7 +957,7 @@ mod tests {
             &required,
         );
         assert_eq!(ev.state, EvidenceState::NoResults);
-        assert_eq!(missing, required);
+        assert_eq!(missing, envs(&["macos-arm64", "rpi5"]));
         let (ev, missing) = with_envs(
             evidence_for("REQ-1", &two_verifiers(), &rs, EVIDENCE_DEPTH),
             &[],
@@ -953,13 +978,54 @@ mod tests {
                     .insert(VERIFY_ON.into(), rivet_yaml::from_str(yaml).unwrap());
             }
             verify_on(&a)
+                .into_iter()
+                .map(|e| (e.name, e.is_text))
+                .collect::<Vec<_>>()
         };
-        assert_eq!(with("[macos-arm64, rpi5]"), vec!["macos-arm64", "rpi5"]);
-        assert_eq!(with("rpi5"), vec!["rpi5"]);
+        let t = |n: &str| (n.to_string(), true);
+        let raw = |n: &str| (n.to_string(), false);
+        assert_eq!(
+            with("[macos-arm64, rpi5]"),
+            vec![t("macos-arm64"), t("rpi5")]
+        );
+        assert_eq!(with("rpi5"), vec![t("rpi5")]);
         assert!(with("").is_empty());
         assert!(with("~").is_empty());
-        assert_eq!(with("[rpi5, {board: x}]")[0], "rpi5");
-        assert_eq!(with("[rpi5, {board: x}]")[1], "board: x");
-        assert_eq!(with("[1]"), vec!["1"]);
+        assert_eq!(with("[rpi5, {board: x}]"), vec![t("rpi5"), raw("board: x")]);
+        assert_eq!(with("[1]"), vec![raw("1")]);
+        assert_eq!(with("true"), vec![raw("true")]);
+        assert_eq!(with("['1']"), vec![t("1")]);
+    }
+
+    /// A non-text `verify-on` entry matches no environment, even one whose
+    /// recorded name is the entry's YAML text: `verify-on: [1]` is not
+    /// satisfied by a pass recorded as environment `"1"` (#1241 review).
+    // rivet: verifies REQ-429
+    #[test]
+    fn a_non_text_verify_on_entry_never_matches_its_own_text() {
+        let mut rs = ResultStore::new();
+        rs.insert(run_at(
+            "ci-one",
+            "2026-11-13T11:00:00Z",
+            Some("1"),
+            &[("TEST-1", TestStatus::Pass)],
+        ));
+        let required = |yaml: &str| {
+            let mut a = artifact("REQ-1", "requirement", &[]);
+            a.fields
+                .insert(VERIFY_ON.into(), rivet_yaml::from_str(yaml).unwrap());
+            verify_on(&a)
+        };
+        let ev = || evidence_for("REQ-1", &two_verifiers(), &rs, EVIDENCE_DEPTH);
+        assert_eq!(ev().state, EvidenceState::Passing);
+
+        let (unquoted, missing) = with_envs(ev(), &required("[1]"));
+        assert_eq!(unquoted.state, EvidenceState::NotExercised);
+        assert_eq!(missing, vec!["1".to_string()]);
+
+        // The same name written as text is matched.
+        let (quoted, missing) = with_envs(ev(), &required("['1']"));
+        assert_eq!(quoted.state, EvidenceState::Passing);
+        assert!(missing.is_empty());
     }
 }

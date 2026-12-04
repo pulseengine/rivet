@@ -210,3 +210,244 @@ fn a_verdict_whose_run_commit_differs_from_the_tag_fails_validate() {
         "{errs:?}"
     );
 }
+
+/// Validate drops diagnostics keyed to a `prefix:ID` id as an external
+/// artifact's. A local card whose id has `:` is not external: its errors
+/// are kept, and the `:` itself is an error (eleventh review of REQ-430).
+#[test]
+fn a_local_card_id_with_a_colon_still_fails_validate() {
+    let (tmp, _) = frozen_project();
+    let p = tmp.path().join("artifacts/cards.yaml");
+    let s = std::fs::read_to_string(&p).unwrap();
+    std::fs::write(
+        &p,
+        s.replace("id: EXP-1", "id: EXP:1")
+            .replace("at least 20% faster on every seed", "at least 10% faster"),
+    )
+    .unwrap();
+    let (ok, errs) = experiment_errors(tmp.path());
+    assert!(!ok, "validate must fail");
+    assert!(
+        errs.iter().any(|e| e
+            == "EXP:1: an experiment card or verdict id cannot contain `:`, which marks an external artifact"),
+        "{errs:?}"
+    );
+    assert!(
+        errs.iter().any(
+            |e| e.starts_with("EXP:1: frozen card was changed after `rivet experiment freeze`")
+        ),
+        "{errs:?}"
+    );
+}
+
+/// With an external `lab` declared, a LOCAL verdict whose id starts with
+/// `lab:` is still checked (it is loaded from this project's sources), and
+/// a verdict judging the external's card is an error: that card is not
+/// frozen in this repository (twelfth review of REQ-430).
+#[test]
+fn a_local_verdict_with_an_external_prefix_or_target_still_fails_validate() {
+    let (tmp, tagged) = frozen_project();
+    let d = tmp.path();
+    std::fs::create_dir_all(d.join("ext-lab/artifacts")).unwrap();
+    std::fs::write(
+        d.join("ext-lab/rivet.yaml"),
+        "project:\n  name: lab\n  schemas: [common, dev, experiment]\nsources:\n  - path: artifacts\n    format: generic-yaml\n",
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("ext-lab/artifacts/cards.yaml"),
+        CARDS.replace("target: REQ-1", "target: REQ-1\n"),
+    )
+    .unwrap();
+    let cfg = std::fs::read_to_string(d.join("rivet.yaml")).unwrap();
+    std::fs::write(
+        d.join("rivet.yaml"),
+        format!("{cfg}externals:\n  lab:\n    path: ext-lab\n    prefix: lab\n"),
+    )
+    .unwrap();
+    // Control: with the external declared, a correct verdict still passes.
+    write_verdict(d, &tagged);
+    let (ok, errs) = experiment_errors(d);
+    assert!(ok && errs.is_empty(), "{errs:?}");
+
+    let verdicts = d.join("artifacts/verdicts.yaml");
+    let good = std::fs::read_to_string(&verdicts).unwrap();
+    std::fs::write(
+        &verdicts,
+        good.replace("id: VERD-1", "id: lab:V-1")
+            .replace(&tagged, "0000000000000000000000000000000000000000"),
+    )
+    .unwrap();
+    let (ok, errs) = experiment_errors(d);
+    assert!(!ok, "validate must fail");
+    assert!(
+        errs.iter()
+            .any(|e| e.starts_with("lab:V-1: an experiment card or verdict id cannot contain `:`")),
+        "{errs:?}"
+    );
+    assert!(
+        errs.iter().any(|e| e.starts_with("lab:V-1: run-commit")),
+        "{errs:?}"
+    );
+
+    std::fs::write(
+        &verdicts,
+        good.replace("target: EXP-1", "target: lab:EXP-1"),
+    )
+    .unwrap();
+    let (ok, errs) = experiment_errors(d);
+    assert!(!ok, "validate must fail");
+    assert!(
+        errs.iter().any(
+            |e| e.contains("judges lab:EXP-1, which is not an experiment card of this project")
+        ),
+        "{errs:?}"
+    );
+}
+
+/// The recorded-freeze scan runs on a whole-project validate, so an
+/// unfrozen card fails it; a baseline or variant view holds part of the
+/// project, so the scan is skipped there (it would read a card outside the
+/// view as removed).
+#[test]
+fn the_recorded_freeze_scan_runs_on_the_whole_project_only() {
+    let (tmp, _) = frozen_project();
+    let d = tmp.path();
+    std::fs::write(d.join("artifacts/cards.yaml"), CARDS).unwrap();
+    commit(d, "back to the draft");
+    let (ok, errs) = experiment_errors(d);
+    assert!(!ok, "validate must fail");
+    assert_eq!(
+        errs,
+        vec![
+            "EXP-1 was frozen at tag `exp-1`, and the card no longer carries that freeze; \
+             a frozen card is never edited or re-frozen: write a new card that supersedes it"
+                .to_string()
+        ]
+    );
+    let out = rivet(d, &["validate", "--baseline", "any", "--format", "json"]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
+    let recorded = v["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| {
+            d["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("was frozen at tag")
+        })
+        .count();
+    assert_eq!(recorded, 0, "{v}");
+}
+
+/// A card or verdict loaded from a reqif source carries no source file.
+/// It is this project's (not an external's, even with a declared prefix),
+/// so it is checked: a reqif source is not a card source, and an id with
+/// `:` is an error (seventeenth review of REQ-430).
+#[test]
+fn a_card_from_a_reqif_source_is_checked_as_this_projects() {
+    let (tmp, _) = frozen_project();
+    let d = tmp.path();
+    // A reqif file holding a card `ext:EXP-9`, made by rivet's own export.
+    let src = d.join("gen");
+    std::fs::create_dir_all(src.join("artifacts")).unwrap();
+    std::fs::write(
+        src.join("rivet.yaml"),
+        "project:\n  name: gen\n  schemas: [common, dev, experiment]\nsources:\n  - path: artifacts\n    format: generic-yaml\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("artifacts/cards.yaml"),
+        CARDS.replace("id: EXP-1", "id: ext:EXP-9"),
+    )
+    .unwrap();
+    let reqif = d.join("local.reqif");
+    let out = rivet(
+        &src,
+        &[
+            "export",
+            "--format",
+            "reqif",
+            "--output",
+            reqif.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::remove_dir_all(&src).unwrap();
+    // An external with that prefix, and the reqif file as a source.
+    std::fs::create_dir_all(d.join("ext-lab/artifacts")).unwrap();
+    std::fs::write(
+        d.join("ext-lab/rivet.yaml"),
+        "project:\n  name: lab\n  schemas: [common, dev]\nsources:\n  - path: artifacts\n    format: generic-yaml\n",
+    )
+    .unwrap();
+    std::fs::write(d.join("ext-lab/artifacts/reqs.yaml"), "artifacts: []\n").unwrap();
+    let cfg = std::fs::read_to_string(d.join("rivet.yaml")).unwrap();
+    std::fs::write(
+        d.join("rivet.yaml"),
+        format!(
+            "{cfg}  - path: local.reqif\n    format: reqif\nexternals:\n  ext:\n    path: ext-lab\n    prefix: ext\n"
+        ),
+    )
+    .unwrap();
+    commit(d, "a reqif source");
+    let (ok, errs) = experiment_errors(d);
+    assert!(!ok, "validate must fail");
+    assert!(
+        errs.iter().any(
+            |e| e.starts_with("ext:EXP-9: an experiment card or verdict id cannot contain `:`")
+        ),
+        "{errs:?}"
+    );
+    assert!(
+        errs.iter().any(|e| e.contains(
+            "experiment card in `a source with no file`, which is not in a generic-yaml or stpa-yaml source"
+        )),
+        "{errs:?}"
+    );
+}
+
+/// The steps freeze prints work for a new card file and a path with a
+/// space: `git add` first, the path quoted.
+#[test]
+fn freeze_prints_steps_that_commit_a_new_card_file() {
+    let (tmp, _) = frozen_project();
+    let d = tmp.path();
+    let dir = d.join("artifacts/new dir");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("exp.yaml"),
+        CARDS
+            .replace("id: EXP-1", "id: EXP-2")
+            .replace("  - id: REQ-1\n    type: requirement\n    title: validate stays under one second\n    status: draft\n", ""),
+    )
+    .unwrap();
+    let out = rivet(d, &["experiment", "freeze", "EXP-2", "--tag", "exp-2"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let file = dir.join("exp.yaml").display().to_string();
+    assert!(
+        stdout.contains(&format!("  git add -- '{file}'")),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "  git commit -S -m \"experiment: freeze EXP-2\" -- '{file}'"
+        )),
+        "{stdout}"
+    );
+    // The printed add and commit (unsigned here) do commit the new file.
+    git(d, &["add", "--", &file]);
+    git(d, &["commit", "-qm", "freeze EXP-2", "--", &file]);
+    assert_eq!(git(d, &["status", "--porcelain", "--", &file]), "");
+}

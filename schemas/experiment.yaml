@@ -12,13 +12,14 @@
 # What `rivet validate` checks (rule names in brackets):
 #   - a card has a non-empty prediction and kill rule, at least two arms and
 #     at least one seed                                  [experiment-card]
-#   - a frozen card's tag exists; the card at the tag and in the working
-#     tree both match the frozen digest, and the frozen block is unchanged
+#   - a frozen card's tag is a tag (refs/tags); the card at the tag and in the working
+#     tree both match the frozen digest, and the frozen block is unchanged;
+#     no tag records an earlier freeze the card no longer carries
 #                                                       [experiment-frozen]
 #   - the judge script at the tag and in the working tree match its digest,
 #     and a held-out file matches its digest           [experiment-frozen]
-#   - a verdict judges a frozen card, its run-commit is the commit of the
-#     card's tag, and its judge output and evidence files match their
+#   - a verdict judges a frozen card, its run-commit is a full sha and the
+#     commit of the card's tag, and its judge output and evidence files match their
 #     digests                                          [experiment-verdict]
 # Blind spot: rivet cannot prove the verdict field was copied from the judge
 # output rather than typed; a project that needs that re-runs the judge in
@@ -117,7 +118,7 @@ artifact-types:
       - name: run-commit
         type: string
         required: true
-        description: The commit the runs were made from; must be the card's frozen tag.
+        description: The full sha of the commit the runs were made from; must be the commit of the card's frozen tag.
       - name: judge-output
         type: mapping
         required: true
