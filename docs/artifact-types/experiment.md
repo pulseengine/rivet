@@ -74,7 +74,7 @@ From then on `rivet validate` reports `experiment-frozen` errors when:
 - the `frozen` block differs from the one at the tag, or holds a key other
   than `tag`, `card-sha256` and `judge-sha256`;
 - the card was already frozen in any parent of the tag commit (a merge's
-  side parent included), so the tag is not on the freeze commit (it was
+  side parent included, in whatever file of the sources it sat there), so the tag is not on the freeze commit (it was
   moved one commit later, or the card re-frozen in the next commit);
 - a freeze that any tag records is no longer in place: at every tag, rivet
   lists the whole tree once and parses the files the loader would load from
@@ -83,8 +83,9 @@ From then on `rivet validate` reports `experiment-frozen` errors when:
   `rivet.yaml` at the project's current path or with the project's name,
   read as the loader reads it and named in any case, so moving the sources
   or the whole project does not hide a freeze; a linked `rivet.yaml` is
-  read through its link, an absolute source path is read under the
-  repository (outside it, it is an error), symbolic links under the sources
+  read through its link, an absolute source path or link target is read
+  under the repository (outside it, it is an error), a tag whose tree
+  holds no `rivet.yaml` at all is read whole, symbolic links under the sources
   are followed to their targets, `..` in a source path is resolved, a
   numeric path is read as its text, and paths are compared ignoring case,
   as a case-insensitive filesystem loads them, and a non-ASCII name in
@@ -113,7 +114,15 @@ From then on `rivet validate` reports `experiment-frozen` errors when:
 - an experiment card is loaded from a source that is not generic-yaml or
   stpa-yaml (reqif, aadl, needs-json, wasm), where freezes are not scanned
   (an `experiment-card` error); `freeze` refuses such a card;
-- a `held-out` file does not match its `sha256`.
+- a `held-out` file does not match its `sha256` (either the file's own or
+  that of its text with CRLF read as LF, as a `core.autocrlf` checkout
+  writes it; the same holds for a verdict's files);
+- `rivet.yaml` is not committed: older tags are read through the config
+  committed with them.
+
+A card at its tag is compared as the generic loader and as the stpa-yaml
+loader read it (the latter keeps a scalar such as `-1` as its text). Only
+a tag of that name blocks `freeze`; a branch of that name does not.
 
 A frozen card is never edited or re-frozen. A follow-up, for example adding
 a seed after an inconclusive verdict, is a new card with a `supersedes` link
