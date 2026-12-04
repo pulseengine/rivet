@@ -368,10 +368,15 @@ fn project_entries(
             source.path = tree.join(rel).to_string_lossy().to_string();
         }
     }
-    let schemas_dir =
-        schemas_dir.map_or_else(|| crate::resolve_schemas_dir_for(dir), Path::to_path_buf);
-    let schema = crate::load_schemas(&config.project.schemas, &schemas_dir)
-        .map_err(|e| format!("its schemas do not load: {e}"))?;
+    // This run's schemas first; a schema since removed from the project is
+    // read from the copy committed with the tag.
+    let here = crate::resolve_schemas_dir_for(dir);
+    let schemas_dir = schemas_dir.map_or_else(|| here.clone(), Path::to_path_buf);
+    let schema = match crate::load_schemas(&config.project.schemas, &schemas_dir) {
+        Ok(s) => s,
+        Err(e) => crate::load_schemas(&config.project.schemas, &here)
+            .map_err(|_| format!("its schemas do not load: {e}"))?,
+    };
     let mut out = Vec::new();
     for source in &config.sources {
         // A source that does not exist there (git keeps no empty
@@ -603,6 +608,9 @@ struct TagScan<'r> {
     /// The schemas directory this run uses, for loading a tag's project.
     schemas_dir: Option<PathBuf>,
 }
+
+/// The files a tag's project loaded: (tag, object, [(blob, path)]).
+type HeldFiles = (String, String, Vec<(String, String)>);
 
 /// A freeze a tag records: the card `id` as committed at tag `tag` carries
 /// a `frozen` block naming that same tag.
@@ -838,8 +846,12 @@ impl<'r> TagScan<'r> {
         // block names: (tag, blob, path, id, block, digests).
         let mut copies: Vec<(String, String, String, String, Frozen, Vec<String>)> = Vec::new();
         let tag_names: Vec<String> = tags.iter().map(|(t, _)| t.clone()).collect();
+        let tag_objects = tags.clone();
+        // The files each tag's project loaded: (tag, object, [(blob, path)]).
+        let mut held: Vec<HeldFiles> = Vec::new();
         for (tag, object) in tags {
             let (found, errs) = self.freezes_in(&top, &prefix, &object, &tag, true);
+            held.push((tag.clone(), object.clone(), self.loaded.clone()));
             for (oid, path) in self.loaded.clone() {
                 let Ok(bytes) = self.blob(&oid) else {
                     continue;
@@ -891,6 +903,81 @@ impl<'r> TagScan<'r> {
                          a frozen card is never edited",
                         block.tag
                     ));
+                }
+            }
+        }
+        // A tag whose commit descends from a freeze's tag holds that card
+        // only as the freeze: with its block (none removed or renamed) and
+        // the recorded digest. A tag that does not descend from it may hold
+        // the draft from before the freeze.
+        let mut descends: Vec<((String, String), bool)> = Vec::new();
+        for (tag, object, loaded) in &held {
+            let after: Vec<&Recorded> = out
+                .iter()
+                .filter(|r| r.frozen.tag != *tag)
+                .filter(|r| {
+                    let Some((_, at)) = tag_objects.iter().find(|(t, _)| *t == r.frozen.tag) else {
+                        return false;
+                    };
+                    let pair = (at.clone(), object.clone());
+                    if let Some((_, d)) = descends.iter().find(|(p, _)| *p == pair) {
+                        return *d;
+                    }
+                    let d = match git(self.root, &["merge-base", "--is-ancestor", at, object]) {
+                        Ok(_) => true,
+                        Err(e) if e.is_empty() => false,
+                        Err(e) => {
+                            let key = format!("ancestry {at} {object}");
+                            if !seen_errors.contains(&key) {
+                                seen_errors.push(key);
+                                errors.push(format!(
+                                    "cannot tell whether tag `{tag}` comes after tag `{}`, so its copy of {} \
+                                     cannot be checked: {e}",
+                                    r.frozen.tag, r.id
+                                ));
+                            }
+                            false
+                        }
+                    };
+                    descends.push((pair, d));
+                    d
+                })
+                .collect();
+            if after.is_empty() {
+                continue;
+            }
+            for (oid, path) in loaded {
+                let Ok(bytes) = self.blob(oid) else {
+                    continue;
+                };
+                let Ok(text) = String::from_utf8(bytes) else {
+                    continue;
+                };
+                let readings = card_readings(&text);
+                for r in &after {
+                    let mine: Vec<&Artifact> = readings.iter().filter(|a| a.id == r.id).collect();
+                    if mine.is_empty() {
+                        continue;
+                    }
+                    let intact = mine.iter().any(|a| {
+                        a.fields
+                            .get(FROZEN_FIELD)
+                            .and_then(recorded_freeze)
+                            .as_ref()
+                            == Some(&r.frozen)
+                            && card_digest(a) == r.frozen.card_sha256
+                    });
+                    if !intact {
+                        let key = format!("copy {oid} {}", r.id);
+                        if !seen_errors.contains(&key) {
+                            seen_errors.push(key);
+                            errors.push(format!(
+                                "`{path}` at tag `{tag}` holds {}, frozen at tag `{}`, changed since its freeze; \
+                                 a frozen card is never edited",
+                                r.id, r.frozen.tag
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -1532,10 +1619,9 @@ fn frozen_in_bytes(bytes: &[u8]) -> Result<Vec<(String, Frozen)>, String> {
     Ok(found)
 }
 
-/// Every card in a file that carries a `frozen` block naming a tag (a
-/// malformed block included), with the digests its readings give: (id,
-/// block, digests).
-fn freeze_copies(text: &str) -> Vec<(String, Frozen, Vec<String>)> {
+/// The artifacts of a file as the generic loader reads them, and as the
+/// schema-driven (stpa-yaml) reading sees them.
+fn card_readings(text: &str) -> Vec<Artifact> {
     let mut readings: Vec<Artifact> =
         crate::formats::generic::parse_generic_yaml(text, None).unwrap_or_default();
     if let Some(schema) = card_schema() {
@@ -1546,6 +1632,14 @@ fn freeze_copies(text: &str) -> Vec<(String, Frozen, Vec<String>)> {
                 .map(|sa| sa.artifact),
         );
     }
+    readings
+}
+
+/// Every card in a file that carries a `frozen` block naming a tag (a
+/// malformed block included), with the digests its readings give: (id,
+/// block, digests).
+fn freeze_copies(text: &str) -> Vec<(String, Frozen, Vec<String>)> {
+    let readings = card_readings(text);
     let mut out: Vec<(String, Frozen, Vec<String>)> = Vec::new();
     for a in &readings {
         let Some(f) = a.fields.get(FROZEN_FIELD).and_then(recorded_freeze) else {
@@ -3901,13 +3995,23 @@ mod tests {
         r.commit("retag");
         r.git(&["tag", "exp-2"]);
         let e = errors(&r.validate(), RULE_FROZEN);
-        assert_eq!(e.len(), 2, "{e:?}");
+        // The moved card at exp-2 (which comes after exp-1) is also an
+        // edited copy of the exp-1 freeze.
+        assert_eq!(e.len(), 3, "{e:?}");
+        assert!(
+            e.contains(
+                &"`cards.yaml` at tag `exp-2` holds EXP-1, frozen at tag `exp-1`, changed since its freeze; \
+                  a frozen card is never edited"
+                    .to_string()
+            ),
+            "{e:?}"
+        );
         assert!(
             e[0].contains("tag `exp-2` is not on the commit that froze the card"),
             "{e:?}"
         );
         assert!(
-            e[1].contains(
+            e[2].contains(
                 "EXP-1 was frozen at tag `exp-1`, and the card no longer carries that freeze"
             ),
             "{e:?}"
@@ -6930,6 +7034,103 @@ mod tests {
                   a frozen card is never edited"
                     .to_string()
             ),
+            "{e:?}"
+        );
+    }
+
+    /// Twenty-seventh-review finding 1: a tag after the freeze holds an
+    /// edited copy with its block removed, or renamed to a tag never made.
+    /// A tag before the freeze may still hold the draft.
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_later_tag_holding_an_edited_copy_without_its_block_fails() {
+        for rewrite in ["drop", "rename"] {
+            let r = Repo::new();
+            r.commit("init");
+            r.git(&["tag", "draft"]);
+            r.freeze("exp-1");
+            let frozen = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
+            let edited = frozen.replace("at least 20%", "at least 5%");
+            let copy = if rewrite == "drop" {
+                edited
+                    .lines()
+                    .filter(|l| !l.trim_start().starts_with("frozen:"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    + "\n"
+            } else {
+                edited.replace("tag: \"exp-1\"", "tag: \"exp-9\"")
+            };
+            assert_ne!(copy, edited, "{rewrite}: the rewrite must change the block");
+            r.write("cards.yaml", &copy);
+            r.commit("an edited copy");
+            r.git(&["tag", "v2"]);
+            r.write("cards.yaml", &frozen);
+            r.commit("restore");
+            let e = errors(&r.validate(), RULE_FROZEN);
+            assert_eq!(
+                e,
+                vec![
+                    "`cards.yaml` at tag `v2` holds EXP-1, frozen at tag `exp-1`, changed since its freeze; \
+                     a frozen card is never edited"
+                        .to_string()
+                ],
+                "{rewrite}"
+            );
+        }
+    }
+
+    /// Twenty-seventh-review finding 2: a project schema removed after the
+    /// freeze is read from the copy committed with the tag.
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_schema_removed_after_the_freeze_is_read_from_the_tag() {
+        let r = Repo::new();
+        std::fs::create_dir_all(r.root().join("schemas")).unwrap();
+        r.write(
+            "schemas/extra.yaml",
+            "schema:\n  name: extra\n  version: \"0.1.0\"\n  extends: [common]\nartifact-types:\n  - name: note\n    description: a note\n",
+        );
+        r.write(
+            "rivet.yaml",
+            "project:\n  name: p\n  schemas: [common, experiment, extra]\nsources:\n  - path: .\n    format: generic-yaml\n",
+        );
+        r.commit("init");
+        r.freeze("exp-1");
+        r.write(
+            "rivet.yaml",
+            "project:\n  name: p\n  schemas: [common, experiment]\nsources:\n  - path: .\n    format: generic-yaml\n",
+        );
+        std::fs::remove_file(r.root().join("schemas/extra.yaml")).unwrap();
+        r.commit("drop the extra schema");
+        let arts = r.load();
+        let d = validate_experiments_with_schemas(
+            arts.iter(),
+            r.root(),
+            Some(&ExperimentScope::of(&["."])),
+            Some(&r.root().join("schemas")),
+        );
+        assert!(errors(&d, RULE_FROZEN).is_empty(), "{d:?}");
+    }
+
+    /// A later tag that holds the frozen card unchanged validates clean;
+    /// a tag git cannot place after or before the freeze (one naming a
+    /// tree) is reported, not passed.
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_later_tag_holding_the_freeze_is_clean_and_an_unplaceable_tag_is_reported() {
+        let r = Repo::new();
+        r.commit("init");
+        r.freeze("exp-1");
+        r.write("notes.txt", "later work\n");
+        r.commit("later work");
+        r.git(&["tag", "v2"]);
+        assert!(r.validate().is_empty(), "{:?}", r.validate());
+        r.git(&["tag", "tree-tag", "HEAD^{tree}"]);
+        let e = errors(&r.validate(), RULE_FROZEN);
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert!(
+            e[0].starts_with("cannot tell whether tag `tree-tag` comes after tag `exp-1`, so its copy of EXP-1 cannot be checked"),
             "{e:?}"
         );
     }

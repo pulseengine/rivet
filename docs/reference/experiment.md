@@ -143,6 +143,10 @@ From then on `rivet validate` reports `experiment-frozen` errors when:
   and that copy is not the freeze that tag records (the block differs, or
   the card no longer matches the recorded digest), or names a tag that
   records no such freeze;
+- a tag whose commit comes after a freeze's tag holds that card in any
+  other form than the freeze (block removed or renamed, or card edited);
+  a tag from before the freeze may hold the draft, and a tag git cannot
+  place before or after it (one naming a tree) is reported;
 - a frozen card is not found at its tag through the `rivet.yaml` committed
   there alone (the freeze commit left out the config change that names the
   card's source), since such a freeze is lost once the sources move;
@@ -168,7 +172,8 @@ read in that copy, and a link out of it is not followed), and its
 `rivet.yaml`, schemas (git runs with `GIT_NO_LAZY_FETCH`, so a partial
 clone fetches nothing and a missing object is an error; schemas come from
 the schemas directory this run uses, so
-`--schemas` applies) and every source are read by rivet's own loaders.
+`--schemas` applies; a schema the project has since removed is read from
+the copy committed with the tag) and every source are read by rivet's own loaders.
 The copy, one per tagged commit with frozen cards, is readable by its
 owner only and removed when validate finishes; a validate that is killed
 leaves it behind in the temp directory. The card must be there exactly once, in every source
