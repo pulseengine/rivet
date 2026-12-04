@@ -459,3 +459,73 @@ fn freeze_prints_steps_that_commit_a_new_card_file() {
     git(d, &["commit", "-qm", "freeze EXP-2", "--", &file]);
     assert_eq!(git(d, &["status", "--porcelain", "--", &file]), "");
 }
+
+/// A schema that lives only in the `--schemas` directory: the card freezes
+/// and validates clean at its tag, because the tag's project is loaded with
+/// the schemas this run uses (twenty-fifth review of REQ-430).
+#[test]
+fn a_tag_loads_with_the_schemas_flag() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let schemas = tempfile::tempdir().unwrap();
+    std::fs::write(
+        schemas.path().join("team.yaml"),
+        include_str!("../../schemas/experiment.yaml").replacen(
+            "  name: experiment",
+            "  name: team",
+            1,
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("rivet.yaml"),
+        "project:\n  name: exp-test\n  schemas: [common, dev, team]\nsources:\n  - path: artifacts\n    format: generic-yaml\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(d.join("artifacts")).unwrap();
+    std::fs::write(d.join("artifacts/cards.yaml"), CARDS).unwrap();
+    std::fs::write(d.join("judge.sh"), "#!/bin/sh\necho keep\n").unwrap();
+    git(d, &["init", "-q"]);
+    for (k, v) in [
+        ("user.email", "t@t"),
+        ("user.name", "t"),
+        ("commit.gpgsign", "false"),
+        ("tag.gpgsign", "false"),
+    ] {
+        git(d, &["config", k, v]);
+    }
+    commit(d, "init");
+    let flag = schemas.path().to_str().unwrap();
+    let out = rivet(
+        d,
+        &[
+            "--schemas",
+            flag,
+            "experiment",
+            "freeze",
+            "EXP-1",
+            "--tag",
+            "exp-1",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "freeze: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    commit(d, "freeze EXP-1");
+    git(d, &["tag", "exp-1"]);
+    let out = rivet(d, &["--schemas", flag, "validate", "--format", "json"]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
+    let errs: Vec<String> = v["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| {
+            d["severity"] == "error" && d["rule"].as_str().unwrap_or("").starts_with("experiment-")
+        })
+        .map(|d| d["message"].as_str().unwrap().to_string())
+        .collect();
+    assert!(errs.is_empty(), "{errs:?}");
+}

@@ -310,6 +310,13 @@ fn temp_tree() -> Result<TempTree, String> {
     ));
     // create_dir fails if the path exists, so the directory is ours alone.
     std::fs::create_dir(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    // The copy holds the tag's whole tree: readable by its owner only.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("cannot restrict {}: {e}", dir.display()))?;
+    }
     Ok(TempTree(dir))
 }
 
@@ -324,6 +331,7 @@ fn project_entries(
     id: &str,
     top: &Path,
     tree: &Path,
+    schemas_dir: Option<&Path>,
 ) -> Result<Option<Vec<Artifact>>, String> {
     let Ok(mut config) = crate::load_project_config(&dir.join("rivet.yaml")) else {
         return Ok(None);
@@ -346,7 +354,8 @@ fn project_entries(
             source.path = tree.join(rel).to_string_lossy().to_string();
         }
     }
-    let schemas_dir = crate::resolve_schemas_dir_for(dir);
+    let schemas_dir =
+        schemas_dir.map_or_else(|| crate::resolve_schemas_dir_for(dir), Path::to_path_buf);
     let schema = crate::load_schemas(&config.project.schemas, &schemas_dir)
         .map_err(|e| format!("its schemas do not load: {e}"))?;
     let mut out = Vec::new();
@@ -429,6 +438,10 @@ fn artifacts_in(text: &str) -> Result<Vec<Artifact>, String> {
 pub struct ExperimentScope {
     pub project_name: String,
     pub sources: Vec<String>,
+    /// The schemas directory this run resolved (`--schemas`, else the
+    /// project's or the binary's); a tag's project is loaded with it, so
+    /// the tag load and the working-tree run read the same schemas.
+    pub schemas_dir: Option<PathBuf>,
 }
 
 impl ExperimentScope {
@@ -438,6 +451,7 @@ impl ExperimentScope {
         ExperimentScope {
             project_name: "p".to_string(),
             sources: sources.iter().map(|s| s.to_string()).collect(),
+            schemas_dir: None,
         }
     }
 
@@ -446,6 +460,7 @@ impl ExperimentScope {
         ExperimentScope {
             project_name: config.project.name.clone(),
             sources: card_sources(&config.sources),
+            schemas_dir: None,
         }
     }
 
@@ -559,6 +574,9 @@ struct TagScan<'r> {
     /// (blob, path) of every file the last `freezes_in` read as the
     /// loader would load it.
     loaded: Vec<(String, String)>,
+    /// One written copy per commit, shared by every card frozen there and
+    /// removed when the scan drops.
+    trees: BTreeMap<String, TempTree>,
 }
 
 /// A freeze a tag records: the card `id` as committed at tag `tag` carries
@@ -590,6 +608,7 @@ impl<'r> TagScan<'r> {
             reader: None,
             listings: BTreeMap::new(),
             loaded: Vec::new(),
+            trees: BTreeMap::new(),
         }
     }
 
@@ -1151,16 +1170,24 @@ impl TagScan<'_> {
             return Err("its tree holds no rivet.yaml where the project is today".to_string());
         }
         let dir = prefix.clone();
-        let tmp = temp_tree()?;
-        let tree = tmp.0.join("tree");
-        self.write_tree(&listing, &top, &tree)?;
+        if !self.trees.contains_key(commit) {
+            let tmp = temp_tree()?;
+            self.write_tree(&listing, &top, &tmp.0.join("tree"))?;
+            self.trees.insert(commit.to_string(), tmp);
+        }
+        let tree = self
+            .trees
+            .get(commit)
+            .map(|t| t.0.join("tree"))
+            .ok_or_else(|| "the tag's copy went missing".to_string())?;
         let project = if dir.is_empty() {
             tree.clone()
         } else {
             tree.join(&dir)
         };
         let top_canon = top.canonicalize().unwrap_or_else(|_| top.clone());
-        project_entries(&project, id, &top_canon, &tree)?
+        let schemas_dir = self.scope.schemas_dir.clone();
+        project_entries(&project, id, &top_canon, &tree, schemas_dir.as_deref())?
             .map(Some)
             .ok_or_else(|| "its rivet.yaml does not load as a project config".to_string())
     }
@@ -1219,7 +1246,7 @@ impl TagScan<'_> {
                 Some(join_path(dir, &target))
             };
             // Out of the checkout: not written.
-            let Some(inside) = inside.filter(|p| p != ".." && !p.starts_with("../")) else {
+            let Some(inside) = inside.filter(|p| !p.split('/').any(|c| c == "..")) else {
                 continue;
             };
             #[cfg(unix)]
@@ -2030,6 +2057,17 @@ fn check_verdict(
     let mut out = Vec::new();
     let mut err = |m: String| out.push(diag(Severity::Error, id, RULE_VERDICT, m));
 
+    // The checked fields do not vary by variant: an overlay would carry a
+    // value these checks never read.
+    for (variant, fields) in &v.fields_per_variant {
+        for key in ["verdict", "run-commit", "judge-output", "evidence"] {
+            if fields.contains_key(key) {
+                err(format!(
+                    "`fields-per-variant.{variant}` sets `{key}`; a verdict's {key} does not vary by variant"
+                ));
+            }
+        }
+    }
     // The value as written: `keep ` with a trailing space is not `keep`.
     match v.fields.get("verdict").and_then(|x| x.as_str()) {
         Some("keep" | "tie" | "inconclusive" | "invalid") => {}
@@ -3322,6 +3360,7 @@ mod tests {
         let scope = ExperimentScope {
             project_name: "cache-study".to_string(),
             sources: vec!["artifacts".to_string()],
+            schemas_dir: None,
         };
         freeze_card_in_file(
             "EXP-1",
@@ -3369,6 +3408,7 @@ mod tests {
         let scope = ExperimentScope {
             project_name: "cache-study".to_string(),
             sources: vec!["artifacts".to_string()],
+            schemas_dir: None,
         };
         let project = r.root().join("proj");
         freeze_card_in_file(
@@ -3444,6 +3484,7 @@ mod tests {
         let scope = ExperimentScope {
             project_name: "cache-study".to_string(),
             sources: vec!["cards.yaml".to_string()],
+            schemas_dir: None,
         };
         let arts = r.load();
         let d = validate_experiments(arts.iter(), r.root(), Some(&scope));
@@ -3463,6 +3504,7 @@ mod tests {
             ExperimentScope {
                 project_name: "cache-study".to_string(),
                 sources: vec!["artifacts".to_string(), "stpa".to_string()],
+                schemas_dir: None,
             }
         );
     }
@@ -3579,6 +3621,7 @@ mod tests {
         let scope = ExperimentScope {
             project_name: "2024".to_string(),
             sources: vec!["artifacts".to_string()],
+            schemas_dir: None,
         };
         freeze_card_in_file(
             "EXP-1",
@@ -5497,6 +5540,7 @@ mod tests {
         let unnamed = ExperimentScope {
             project_name: " ".to_string(),
             sources: vec![".".to_string()],
+            schemas_dir: None,
         };
         let arts = r.load();
         assert_eq!(
@@ -6559,5 +6603,77 @@ mod tests {
         let err = scan.write_tree(&listing, r.root(), &tree).unwrap_err();
         assert!(err.contains("unsafe path `../escape.yaml`"), "{err}");
         assert!(!tmp.0.join("escape.yaml").exists());
+    }
+
+    /// Twenty-fifth-review false error: the tag's project is loaded with the
+    /// schemas directory this run uses (`--schemas` included), so a schema
+    /// that lives only there loads at the tag too.
+    // rivet: verifies REQ-430
+    #[test]
+    fn the_tag_is_loaded_with_this_runs_schemas() {
+        let outside = tempfile::tempdir().unwrap();
+        let team = include_str!("../../schemas/experiment.yaml").replacen(
+            "  name: experiment",
+            "  name: team",
+            1,
+        );
+        std::fs::write(outside.path().join("team.yaml"), team).unwrap();
+        let r = Repo::new();
+        r.write(
+            "rivet.yaml",
+            "project:\n  name: p\n  schemas: [common, team]\nsources:\n  - path: .\n    format: generic-yaml\n",
+        );
+        r.commit("init");
+        r.freeze("exp-1");
+        let arts = r.load();
+        let with = ExperimentScope {
+            schemas_dir: Some(outside.path().to_path_buf()),
+            ..ExperimentScope::of(&["."])
+        };
+        let d = validate_experiments(arts.iter(), r.root(), Some(&with));
+        assert!(errors(&d, RULE_FROZEN).is_empty(), "{d:?}");
+        let without = ExperimentScope::of(&["."]);
+        let e = errors(
+            &validate_experiments(arts.iter(), r.root(), Some(&without)),
+            RULE_FROZEN,
+        );
+        assert!(e.iter().any(|m| m.contains("cannot be loaded")), "{e:?}");
+    }
+
+    /// The tag's copy is readable by its owner only.
+    #[cfg(unix)]
+    #[test]
+    fn a_temp_tree_is_private_to_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = temp_tree().unwrap();
+        let mode = std::fs::metadata(&t.0).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+
+    /// Twenty-fifth-review counterexample 2: a verdict's checked fields do
+    /// not vary by variant (an overlay would carry a value the checks never
+    /// read).
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_verdict_field_varied_by_variant_fails() {
+        let r = Repo::new();
+        r.commit("init");
+        let tagged = r.freeze("exp-1");
+        r.verdict(&tagged);
+        let v = std::fs::read_to_string(r.root().join("verdicts.yaml")).unwrap();
+        r.write(
+            "verdicts.yaml",
+            &v.replace(
+                "    links:\n",
+                "    fields-per-variant:\n      v1: {verdict: bogus, run-commit: HEAD}\n    links:\n",
+            ),
+        );
+        assert_eq!(
+            errors(&r.validate(), RULE_VERDICT),
+            vec![
+                "`fields-per-variant.v1` sets `verdict`; a verdict's verdict does not vary by variant".to_string(),
+                "`fields-per-variant.v1` sets `run-commit`; a verdict's run-commit does not vary by variant".to_string(),
+            ]
+        );
     }
 }

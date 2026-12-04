@@ -4389,7 +4389,11 @@ fn run_validation(cli: &Cli, opts: &ValidateOptions<'_>) -> Result<ValidationRun
         .flat_map(|m| m.values())
         .map(|e| e.prefix.as_str())
         .collect();
-    let experiment_scope = rivet_core::experiment::ExperimentScope::of_config(&config);
+    // The tag load reads the schemas this run reads (`--schemas` included).
+    let experiment_scope = rivet_core::experiment::ExperimentScope {
+        schemas_dir: Some(resolve_schemas_dir(cli)),
+        ..rivet_core::experiment::ExperimentScope::of_config(&config)
+    };
     // An artifact with no source file (a reqif source sets none) was
     // loaded by this project.
     let is_external = |a: &rivet_core::model::Artifact| {

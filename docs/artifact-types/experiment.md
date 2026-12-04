@@ -155,7 +155,11 @@ tag's tree is written to a temporary directory from git's raw blobs (no
 filter such as LFS runs, nothing is fetched, the repository is not
 touched; an absolute source path or link target under the repository is
 read in that copy, and a link out of it is not followed), and its
-`rivet.yaml`, schemas and every source are read by rivet's own loaders. The card must be there exactly once, in every source
+`rivet.yaml`, schemas (from the schemas directory this run uses, so
+`--schemas` applies) and every source are read by rivet's own loaders.
+The copy, one per tagged commit with frozen cards, is readable by its
+owner only and removed when validate finishes; a validate that is killed
+leaves it behind in the temp directory. The card must be there exactly once, in every source
 format, and match its digest and frozen block. A tag whose `rivet.yaml`
 does not load, or holds none where the project is, is an error. Only
 a tag of that name blocks `freeze`; a branch of that name does not, and a
@@ -183,6 +187,8 @@ to the old one. `supersedes` must name a frozen card.
       target: EXP-1
 ```
 
+A verdict's `verdict`, `run-commit`, `judge-output` and `evidence` do not
+vary by variant (`fields-per-variant` may not set them).
 `rivet validate` reports `experiment-verdict` errors when the card it judges
 is not frozen, when `run-commit` is not the full sha of a commit (`HEAD`, a
 tag name or a short sha would name another commit once history moves, and an
@@ -233,6 +239,9 @@ an evidence file is missing or does not match its sha256.
 - A card written with `provenance.created-by: ai-assisted` warns after it
   is frozen until it is marked reviewed; `rivet stamp <id> --reviewed-by
   <who>` does that without touching the digest, which leaves provenance out.
+- A project-local schema that moves `experiment-card` into a custom YAML
+  section is not supported: cards live in an `artifacts:` list, and
+  `freeze` refuses a card anywhere else.
 - A freeze is a record once it is tagged. A frozen block that was
   committed but never tagged can be withdrawn and the card frozen again;
   tag the freeze commit right away, as `freeze` prints.
