@@ -2031,6 +2031,18 @@ pub fn freeze_card_in_file(
             problems.join("; ")
         )));
     }
+    // freeze sets the card approved, and an approved artifact without a
+    // description warns; adding one later would edit the frozen card.
+    if card
+        .description
+        .as_deref()
+        .is_none_or(|d| d.trim().is_empty())
+    {
+        return Err(fail(format!(
+            "`{id}` cannot be frozen without a description: freeze sets it approved, \
+             and a description added later would edit the frozen card"
+        )));
+    }
     if !valid_tag(tag) {
         return Err(fail(format!("`{tag}` is not an accepted tag name")));
     }
@@ -2107,6 +2119,7 @@ mod tests {
   - id: EXP-1
     type: experiment-card
     title: Does the cache help
+    description: Measures validate time with and without the cache.
     status: draft
     fields:
       question: Does caching cut validate time?
@@ -5528,6 +5541,38 @@ mod tests {
                 &"the frozen block differs from the one at tag `exp-1`; a card is frozen once".to_string()
             ),
             "{e:?}"
+        );
+    }
+
+    /// Twentieth-review false error: freeze sets a card approved, and an
+    /// approved card without a description warns for good (adding one
+    /// would edit the frozen card), so freeze refuses it.
+    // rivet: verifies REQ-430
+    #[test]
+    fn freeze_refuses_a_card_without_a_description() {
+        let r = Repo::new();
+        r.write(
+            "cards.yaml",
+            &CARD.replace(
+                "    description: Measures validate time with and without the cache.\n",
+                "",
+            ),
+        );
+        r.commit("init");
+        let err = freeze_card_in_file(
+            "EXP-1",
+            "exp-1",
+            &r.root().join("cards.yaml"),
+            &r.store(),
+            &experiment_schema(),
+            r.root(),
+            &ExperimentScope::of(&["."]),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("cannot be frozen without a description"),
+            "{err}"
         );
     }
 }

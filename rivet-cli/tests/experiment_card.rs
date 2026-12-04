@@ -32,6 +32,7 @@ const CARDS: &str = r#"artifacts:
   - id: EXP-1
     type: experiment-card
     title: Does the cache help
+    description: Measures validate time with and without the cache.
     status: draft
     fields:
       question: Does caching cut validate time?

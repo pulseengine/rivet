@@ -137,8 +137,9 @@ From then on `rivet validate` reports `experiment-frozen` errors when:
 - a frozen card is not found at its tag through the `rivet.yaml` committed
   there alone (the freeze commit left out the config change that names the
   card's source), since such a freeze is lost once the sources move;
-  `freeze` refuses while `rivet.yaml` or the judge is not committed as it
-  is (the judge at HEAD, read through links, must match the digest it
+  `freeze` refuses a card without a description (it sets the card
+  approved, and a description added later would edit it), and refuses
+  while `rivet.yaml` or the judge is not committed as it is (the judge at HEAD, read through links, must match the digest it
   writes);
 - `rivet.yaml` (or the file it links to) is not committed while the
   repository has tags: older tags are read through the config committed
@@ -219,6 +220,14 @@ an evidence file is missing or does not match its sha256.
 - git must be able to read the repository: where it refuses one (a CI
   container that does not list it in `safe.directory`), validate fails
   rather than skip the checks.
+- The digests cover the card as rivet loads it. Text no loader reads,
+  such as a duplicate key that a later one overrides, or a top-level key
+  that `fields:` overrides, can still change on a frozen card. A judge
+  script should read the card through rivet (`rivet get <id> --format
+  json`), not by parsing the YAML itself.
+- A freeze is a record once it is tagged. A frozen block that was
+  committed but never tagged can be withdrawn and the card frozen again;
+  tag the freeze commit right away, as `freeze` prints.
 - A frozen card stays in the file it was frozen in: at the tag it is read
   from its current path, so moving it to another file fails validate.
 - The checks run in `rivet validate` on the command line. They need git and
