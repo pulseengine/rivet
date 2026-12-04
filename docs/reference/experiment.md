@@ -83,15 +83,20 @@ From then on `rivet validate` reports `experiment-frozen` errors when:
   the project's card sources there (generic-yaml and stpa-yaml, the loaders
   that read an `artifacts:` list; today's, and those of every
   `rivet.yaml` at the project's current path or with the project's name, so
-  moving the sources or the whole project does not hide a freeze; symbolic
-  links under the sources are followed to their targets, and `..` in a
-  source path is resolved). Each card there whose `frozen` block names that
+  moving the sources or the whole project does not hide a freeze; a linked
+  `rivet.yaml` is read through its link, symbolic links under the sources
+  are followed to their targets, `..` in a source path is resolved, a
+  numeric path is read as its text, and paths are compared ignoring case,
+  as a case-insensitive filesystem loads them; a non-ASCII source that
+  matches no path at the tag, as one in another Unicode normalization
+  would not, is an error). Each card there whose `frozen` block names that
   tag must still exist, still be an `experiment-card`, and still carry
   exactly that `frozen` block. So a removed `frozen` block, a second freeze
   under a new tag, a changed type, a changed id and a removed card all fail.
-  YAML that is not an artifact file (`bindings.yaml`, `feature-model.yaml`)
-  or misses the `artifacts:` key (`requirements:`) is skipped, as the loader
-  skips it, and so is a file with neither the text `frozen` nor a backslash,
+  Each file's `artifacts:` list is read, whatever other sections an
+  stpa-yaml file holds beside it; YAML without that list (`bindings.yaml`,
+  `feature-model.yaml`, a near-miss `requirements:` key) is skipped, as the
+  loader skips it, and so is a file with neither the text `frozen` nor a backslash,
   which cannot hold a `frozen` key; a malformed artifact file at a tag, or a
   repository git cannot read, is an error, since a freeze could not be
   checked, and `freeze` refuses until it is resolved. A shallow clone is an
