@@ -1173,15 +1173,38 @@ impl TagScan<'_> {
     /// loader reads nothing through it; the tag scan reports it).
     fn write_tree(&mut self, listing: &[Entry], top: &Path, tree: &Path) -> Result<(), String> {
         let top_canon = top.canonicalize().unwrap_or_else(|_| top.to_path_buf());
+        std::fs::create_dir_all(tree)
+            .map_err(|e| format!("cannot write {}: {e}", tree.display()))?;
+        let tree_canon = tree
+            .canonicalize()
+            .map_err(|e| format!("cannot read {}: {e}", tree.display()))?;
         for (oid, path, link) in listing {
+            // A crafted tree object can name `..`, `.git` or an absolute
+            // path, which git's own checkout refuses: so does this.
+            if !safe_tree_path(path) {
+                return Err(format!("the tree holds an unsafe path `{path}`"));
+            }
             let dest = tree.join(path);
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("cannot write {}: {e}", parent.display()))?;
+                // Never write through a link written earlier.
+                let inside = parent
+                    .canonicalize()
+                    .is_ok_and(|p| p.starts_with(&tree_canon));
+                if !inside {
+                    return Err(format!("`{path}` at the tag lies outside the tree"));
+                }
             }
             let bytes = self.blob(oid)?;
             if !*link {
-                std::fs::write(&dest, &bytes)
+                // create_new: an existing entry (a link) is never followed.
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&dest)
+                    .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+                f.write_all(&bytes)
                     .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
                 continue;
             }
@@ -1207,6 +1230,21 @@ impl TagScan<'_> {
         }
         Ok(())
     }
+}
+
+/// Whether a tree entry's path is a plain relative path: no empty, `.`,
+/// `..` or `.git` component (in any case), no backslash, no NUL.
+fn safe_tree_path(p: &str) -> bool {
+    !p.is_empty()
+        && !p.starts_with('/')
+        && p.split('/').all(|c| {
+            !c.is_empty()
+                && c != "."
+                && c != ".."
+                && !c.eq_ignore_ascii_case(".git")
+                && !c.contains('\\')
+                && !c.contains('\0')
+        })
 }
 
 /// Whether the project's rivet.yaml is committed: tracked itself, and,
@@ -6466,5 +6504,60 @@ mod tests {
         r.freeze("exp-1");
         let e = errors(&r.validate(), RULE_FROZEN);
         assert!(!e.iter().any(|m| m.contains("cannot be loaded")), "{e:?}");
+    }
+
+    /// Tree entry paths that could leave the copy are refused before any
+    /// write (a crafted tree object can carry them; git's checkout refuses
+    /// them too).
+    #[test]
+    fn unsafe_tree_paths_are_refused() {
+        for ok in [
+            "a",
+            "a/b.yaml",
+            "dir.d/x",
+            ".github/w.yml",
+            ".gitattributes",
+        ] {
+            assert!(safe_tree_path(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "/etc/passwd",
+            "../x",
+            "a/../../x",
+            "a/./b",
+            "a//b",
+            ".git/config",
+            "a/.GIT/x",
+            "a\\b",
+            "a\0b",
+        ] {
+            assert!(!safe_tree_path(bad), "{bad:?}");
+        }
+    }
+
+    /// A file is never written through a link the copy already holds.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_is_not_written_through_a_link_in_the_copy() {
+        let r = Repo::new();
+        r.commit("init");
+        let mut scan = TagScan::new(r.root(), &ExperimentScope::of(&["."]));
+        let outside = tempfile::tempdir().unwrap();
+        let tmp = temp_tree().unwrap();
+        let tree = tmp.0.join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::os::unix::fs::symlink(outside.path(), tree.join("d")).unwrap();
+        let oid = r.git(&["rev-parse", "HEAD:cards.yaml"]);
+        let listing = vec![(oid, "d/x.yaml".to_string(), false)];
+        let err = scan.write_tree(&listing, r.root(), &tree).unwrap_err();
+        assert!(err.contains("lies outside the tree"), "{err}");
+        assert!(!outside.path().join("x.yaml").exists());
+        // A `..` entry name is refused before anything is written.
+        let oid = r.git(&["rev-parse", "HEAD:cards.yaml"]);
+        let listing = vec![(oid, "../escape.yaml".to_string(), false)];
+        let err = scan.write_tree(&listing, r.root(), &tree).unwrap_err();
+        assert!(err.contains("unsafe path `../escape.yaml`"), "{err}");
+        assert!(!tmp.0.join("escape.yaml").exists());
     }
 }
