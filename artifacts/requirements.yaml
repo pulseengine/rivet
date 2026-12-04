@@ -8796,7 +8796,7 @@ artifacts:
     title: "Externally-owned verification: a criterion only another project can run has no home but prose (#800)"
     status: proposed
     description: "A requirement can carry a verification criterion that only a DIFFERENT project can run. `rivet verify` already refuses to promote without evidence, which is the correct block, so the mechanism is present; what is missing is a way to say WHY it is unrun and WHO owns it, so the set is queryable rather than living in a description field. `external-anchor` is not it — that models the INBOUND boundary, requirements handed to us by a supplier, with `source-of-truth`, `expected-derived-types` and `received-status`. This is the outbound direction: evidence we are waiting on from someone else. Same family as REQ-313, which gave a declared-blocked acceptance criterion a machine-readable home instead of shouty caps inside the string, and as REQ-308, which is about `verify` advancing on the existence of evidence rather than its sufficiency. Deliberately NOT scheduled into a release yet: the three overlap enough that solving them piecemeal risks three near-identical mechanisms for 'this obligation is declared, owned elsewhere, and not yet discharged'. REQ-308 already needs clauses to become addressable, which is a schema migration across every artifact; this should be designed alongside it rather than bolted on first. Backlog pending that design decision."
-    release: v0.44.0
+    release: v0.45.0
     links:
       - type: traces-to
         target: REQ-313
@@ -9749,7 +9749,7 @@ artifacts:
       created-by: ai-assisted
       model: claude-opus-5
       timestamp: 2026-09-24T07:13:56Z
-    release: v0.44.0
+    release: v0.45.0
 
   - id: REQ-375
     type: requirement
@@ -9764,7 +9764,7 @@ artifacts:
       created-by: ai-assisted
       model: claude-opus-5
       timestamp: 2026-09-24T15:33:28Z
-    release: v0.44.0
+    release: v0.45.0
 
   - id: REQ-376
     type: requirement
@@ -9809,7 +9809,7 @@ artifacts:
     type: requirement
     title: 62 of 67 unsafe control actions name their control action in free text that resolves to nothing, and validate passes
     status: proposed
-    release: v0.44.0
+    release: v0.45.0
     description: "Found while testing REQ-340's grounding claim on rivet's own corpus, and a defect in its own right independent of any formalization work. STPA's analytical value depends on each unsafe control action being attributable to a SPECIFIC control action issued by a specific controller. In rivet that attribution is prose. Measured through the store with rivet list --format json --full, guarded by an assertion that fields are populated: of 67 unsafe control actions, 62 name their control action in FREE TEXT THAT RESOLVES TO NOTHING, and only 5 use a string that is an artifact id. UCA-C-1, for example, names its action as Build link graph, validate artifacts, generate metrics, a sentence that matches none of the 20 control-action artifacts that exist. rivet validate passes over all of it, because uca.control-action is declared as a plain string field rather than a link, so there is nothing for validation to resolve. The same holds one level up: all 8 controller process models are lists of English phrases such as Current state of local artifact files, with no ids, so a UCA's context can only reference the controller belief it invalidates by paraphrase. TWO CHANGES, in order. First, make the UCA-to-control-action relation a typed link to a control-action artifact, so an unresolvable reference becomes a broken-link error rather than silently passing, and migrate the 62 existing references, most of which will need a human to choose which of the 20 actions each one means. Second, give process-model entries ids so a UCA can cite the belief it is about. Both improve STPA rigour on their own merits, and both are the groundwork REQ-340 identified as the precondition for ever revisiting autoformalization. Note the migration is itself a grounding exercise of exactly the kind the paper describes: reconciling differently-worded references to the same thing, and it should be done by a person rather than by string similarity."
     tags: [stpa, traceability, weak-green, grounding]
     fields:
@@ -10003,7 +10003,7 @@ artifacts:
     type: requirement
     title: "gates that pass vacuously: the traceability gate cannot fail on a traceability regression, and the WASM render tests skip themselves (#957)"
     status: proposed
-    release: v0.44.0
+    release: v0.45.0
     description: "Umbrella from the weak-green audit. Items include: ci.yml runs rivet validate, which exits 0 on the real corpus because every traceability finding is warning or info, so appending an implemented requirement with no links still passes; the WASM adapter tests render_aadl_via_wasm and load_spar_wasm_component skip on a hardcoded path that exists nowhere and one swallows Err, so call_render never executes (confirmed by two MISSED mutants on a72637c), leaving the read-only preopen and the fuel limit untested. REQ-375, the oracle dispatcher, carries its own item. ACCEPTANCE: each item has a negative control that now reddens its gate; the WASM tests run a real component in CI and fail rather than skip when it is absent there; a probe guest demonstrates a refused write through the preopen and a trap on fuel exhaustion. PROGRESS, WASM item: the tests take the component only from SPAR_WASM_PATH (the hardcoded path is gone); with RIVET_REQUIRE_SPAR_WASM set a missing component fails them, and locally they print 'SKIPPED (proves nothing)'; render_aadl_via_wasm fails on a render error instead of printing it. The wasm-seam CI job builds spar-wasm at the Cargo.lock commit and runs the wasm_runtime tests with the requirement set; Cargo.lock now triggers that job. With the real component, a call_render that always errors fails the render test (it used to pass). Remaining: the probe guest demonstrating a refused write through the preopen and a fuel-exhaustion trap, and the traceability-gate item. A1 (maintainer decision 2026-10-09, step one of the traceability ratchet): traceability rules whose required backlink is verifies now credit a '// rivet: verifies <ID>' source marker, the evidence rivet verify and release readiness already accept (REQ-329). LinkGraph carries the marker set apart from its links (with_marker_evidence), so coverage and the validator's rule check credit it wherever they run; the salsa validate path is filtered with validate::credit_marker_evidence; markers are scanned only by commands that compute coverage or verification (validate, coverage, context, supplier check, release readiness), at dashboard load and reload, and at MCP load, because a scan takes about 4 s in a debug build. On this repository requirement-verification went from 29/401 (7.2%) to 177/401 (44.1%), overall coverage from 50.5% to 59.4%, and warnings from 1,611 to 1,478; CLI, context, dashboard API and MCP agree on 177 (MCP and the API count 400, without the one external artifact, as before). Remaining for the gate: the ratchet itself. Ratchet (maintainer decision A): the CI traceability job runs tools/ci/traceability-ratchet.py on every pull request. A finding is a validate diagnostic at warning or error from a rule rivet coverage reports, keyed by rule and artifact, counted only while the artifact is at implemented, verified, accepted or released in that tree; the pull request fails when its head adds one its merge base lacks. tools/ci/traceability-ratchet_test.sh pins each filter with a negative control (removing the status, severity or rule-scope filter each turns a case red). Run over the last six commits of main it flags REQ-400, marked verified with no satisfies link."
     tags: [ci, testing, weak-green, wasm]
     fields:
@@ -10080,7 +10080,7 @@ artifacts:
     type: requirement
     title: "Linux release binaries require glibc 2.39, which excludes Ubuntu 22.04, Debian 12, RHEL 9 and every static image; ship musl builds (#980)"
     status: proposed
-    release: v0.44.0
+    release: v0.45.0
     description: "Measured on v0.37.0's Linux x86_64 asset: dynamically linked, with GLIBC_2.39 as its highest symbol version. varve's pulseengine realm ingests these binaries, and a layer is only as portable as its highest floor, so rivet alone sets it for the whole toolchain. ACCEPTANCE: the release publishes statically linked musl builds for x86_64 and aarch64 Linux alongside the existing assets, listed in SHA256SUMS and covered by the cosign signature; the release verifier confirms each is static and runs rivet --version inside a musl or distroless container; the release notes name the asset to use on older distributions."
     tags: [release, portability, varve]
     fields:
@@ -10144,7 +10144,7 @@ artifacts:
     type: requirement
     title: "the VS Code extension is published only to the Microsoft Marketplace, so VSCodium, Cursor and Windsurf users cannot install it from their registry"
     status: implemented
-    release: v0.44.0
+    release: v0.45.0
     description: "Found by the 2026-09-30 sphinx-needs comparison: useblocks' ubCode began publishing to Open VSX on 2026-09-28. rivet's release workflow publishes vscode-rivet to the Microsoft Marketplace only; no Open VSX reference exists in .github or the extension. ACCEPTANCE: the release workflow publishes the same VSIX to Open VSX under the pulseengine namespace, from the SHA256SUMS-covered artifact; a missing token is a visible warning, as for the Marketplace; the release verification confirms the version is listed on Open VSX after a release. The Open VSX account, namespace and token secret are the maintainer's to create. IMPLEMENTED in release.yml as publish-vsix-openvsx: it publishes the same VSIX artifact as the Marketplace job with ovsx, is continue-on-error like that job so it cannot block release-npm.yml, warns visibly when OVSX_PAT is not configured, and after publishing polls https://open-vsx.org/api/pulseengine/rivet-sdlc/<version> until it answers 200, failing the job otherwise. The URL scheme was checked against a listed extension (useblocks/ubcode 0.36.0 answers 200, a missing version 404). TRUSTED PUBLISHING (maintainer's choice, 2026-10-01): the job now runs tools/release/openvsx-publish.sh, which picks its mode explicitly: an OVSX_PAT secret publishes with the PAT; otherwise the repository variable OPENVSX_TRUSTED_PUBLISHING=true publishes with --trusted-publishing (ovsx 1.2.0, pinned), exchanging the job's OIDC token (permissions id-token: write, environment openvsx) for a five-minute single-extension token, so no long-lived secret is needed; with neither, the job warns and skips. A registration without the id-token permission is an error, not a skip. Open VSX registers trusted publishing only for an owned namespace and an extension with an active version, so the first version arrives by PAT or by a manual upload; then the maintainer registers pulseengine/rivet, workflow release.yml, environment openvsx, sets the variable, and removes the PAT. tools/release/openvsx-publish_test.sh covers the mode choice in CI; negative controls redden it. NOT YET VERIFIED: that needs the pulseengine namespace, a first version, the registration and a release run; the status stays implemented until the listing check passes on a real release."
     tags: [release, vscode, distribution]
     fields:
@@ -10600,7 +10600,7 @@ artifacts:
       created-by: ai-assisted
       model: claude-opus-5-5
       timestamp: 2026-11-20T00:00:00Z
-    release: v0.44.0
+    release: v0.45.0
 
   - id: REQ-420
     type: requirement
@@ -10620,7 +10620,7 @@ artifacts:
       created-by: ai-assisted
       model: claude-opus-5-5
       timestamp: 2026-11-20T00:00:00Z
-    release: v0.44.0
+    release: v0.45.0
 
   - id: REQ-421
     type: requirement
@@ -10641,7 +10641,7 @@ artifacts:
       created-by: ai-assisted
       model: claude-opus-5-5
       timestamp: 2026-11-20T00:00:00Z
-    release: v0.44.0
+    release: v0.45.0
 
   - id: REQ-422
     type: requirement
@@ -10664,8 +10664,27 @@ artifacts:
       created-by: ai-assisted
       model: claude-opus-5-5
       timestamp: 2026-11-20T00:00:00Z
-    release: v0.44.0
+    release: v0.45.0
   - id: REQ-423
+    type: requirement
+    title: "wasmtime-wasi 48.0.9 (rivet-core's wasm feature) is affected by RUSTSEC-2026-0587; v0.43.3 ships the 48.0.10 fix from a release branch"
+    status: verified
+    release: v0.43.3
+    description: "RUSTSEC-2026-0587 (GHSA-f2pq-268w-886c) is a WASI filesystem sandbox escape on Windows through a drive-prefixed path component, fixed in wasmtime-wasi 48.0.10. rivet v0.43.0 resolves 48.0.9. SCOPE: as for REQ-402, wasmtime is an optional dependency behind rivet-core's wasm feature and release binaries are built without it, so the advisory reaches source builds with --features wasm and library users of rivet-core with that feature. The owner chose a patch release cut from a release branch (release/v0.43.x from v0.43.0) instead of from main, so v0.43.3 carries only this fix and its packaging. The tags v0.43.1 and v0.43.2 were cut from the same content and never published: v0.43.1's release note had no scoped artifact, and v0.43.2's note exited non-zero because this requirement was implemented but not verified. Tags stay immutable, so the release is v0.43.3. ACCEPTANCE: v0.43.3's Cargo.lock resolves wasmtime-wasi >= 48.0.10; cargo deny check advisories, which analyses all features (REQ-402), passes on it; and its Cargo.lock differs from v0.43.0's only in the wasmtime 48.0.10 crate set and the rivet version. IMPLEMENTED: #1306 on main, cherry-picked to release/v0.43.x in #1308; the CI Deny job passed on the release-branch head. VERIFIED: rivet-core/tests/dependency_floors.rs (wasmtime_wasi_is_outside_rustsec_2026_0587) reads Cargo.lock and fails unless every wasmtime-wasi is in a patched range of the advisory (>=48.0.10,<49.0.0, >=49.0.7,<50.0.0, >=50.0.3); `cargo update -p wasmtime-wasi --precise 48.0.9` makes it fail with the named assertion, and a second test pins the range boundaries."
+    tags: [security, dependencies, wasm]
+    fields:
+      category: functional
+      priority: must
+      corrective: true
+    links:
+      - type: refines
+        target: REQ-402
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-11-21T08:30:00Z
+
+  - id: REQ-431
     type: requirement
     title: "A test result records the product variant it ran on, and per-variant coverage and release checks count only results from that variant"
     status: draft
@@ -10702,7 +10721,7 @@ artifacts:
       - type: traces-to
         target: REQ-254
       - type: traces-to
-        target: REQ-423
+        target: REQ-431
     provenance:
       created-by: ai-assisted
       model: claude-opus-5-5
