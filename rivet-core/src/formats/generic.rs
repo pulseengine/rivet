@@ -61,7 +61,7 @@ use std::path::{Path, PathBuf};
 
 /// Maximum allowed YAML file size (10 MB). Files exceeding this limit are
 /// rejected before parsing to mitigate resource-exhaustion attacks (SSC-6).
-const MAX_YAML_FILE_SIZE: u64 = 10 * 1024 * 1024;
+pub(crate) const MAX_YAML_FILE_SIZE: u64 = 10 * 1024 * 1024;
 
 use serde::Deserialize;
 

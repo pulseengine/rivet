@@ -32,6 +32,7 @@ const CARDS: &str = r#"artifacts:
   - id: EXP-1
     type: experiment-card
     title: Does the cache help
+    description: Measures validate time with and without the cache.
     status: draft
     fields:
       question: Does caching cut validate time?
@@ -306,40 +307,47 @@ fn a_local_verdict_with_an_external_prefix_or_target_still_fails_validate() {
 }
 
 /// The recorded-freeze scan runs on a whole-project validate, so an
-/// unfrozen card fails it; a baseline or variant view holds part of the
-/// project, so the scan is skipped there (it would read a card outside the
-/// view as removed).
+/// unfrozen card fails it. A baseline view that holds part of the project
+/// skips the scan (it would read a card outside the view as removed); a
+/// baseline name that selects the whole project (unknown, so the full
+/// store) does not (twenty-second review of REQ-430).
 #[test]
 fn the_recorded_freeze_scan_runs_on_the_whole_project_only() {
     let (tmp, _) = frozen_project();
     let d = tmp.path();
+    let cfg = std::fs::read_to_string(d.join("rivet.yaml")).unwrap();
+    std::fs::write(
+        d.join("rivet.yaml"),
+        format!("{cfg}baselines:\n  - name: v1\n"),
+    )
+    .unwrap();
     std::fs::write(d.join("artifacts/cards.yaml"), CARDS).unwrap();
     commit(d, "back to the draft");
+    let unfrozen = "EXP-1 was frozen at tag `exp-1`, and the card no longer carries that freeze; \
+                    a frozen card is never edited or re-frozen: write a new card that supersedes it";
     let (ok, errs) = experiment_errors(d);
     assert!(!ok, "validate must fail");
-    assert_eq!(
-        errs,
-        vec![
-            "EXP-1 was frozen at tag `exp-1`, and the card no longer carries that freeze; \
-             a frozen card is never edited or re-frozen: write a new card that supersedes it"
-                .to_string()
-        ]
-    );
-    let out = rivet(d, &["validate", "--baseline", "any", "--format", "json"]);
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout)
-        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
-    let recorded = v["diagnostics"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|d| {
-            d["message"]
-                .as_str()
-                .unwrap_or("")
-                .contains("was frozen at tag")
-        })
-        .count();
-    assert_eq!(recorded, 0, "{v}");
+    assert_eq!(errs, vec![unfrozen.to_string()]);
+    let recorded = |baseline: &str| {
+        let out = rivet(d, &["validate", "--baseline", baseline, "--format", "json"]);
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
+        v["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| {
+                d["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("was frozen at tag")
+            })
+            .count()
+    };
+    // v1 holds none of these artifacts: a partial view, the scan skipped.
+    assert_eq!(recorded("v1"), 0);
+    // An unknown baseline selects the whole project: the scan runs.
+    assert_eq!(recorded("x"), 1);
 }
 
 /// A card or verdict loaded from a reqif source carries no source file.
@@ -450,4 +458,74 @@ fn freeze_prints_steps_that_commit_a_new_card_file() {
     git(d, &["add", "--", &file]);
     git(d, &["commit", "-qm", "freeze EXP-2", "--", &file]);
     assert_eq!(git(d, &["status", "--porcelain", "--", &file]), "");
+}
+
+/// A schema that lives only in the `--schemas` directory: the card freezes
+/// and validates clean at its tag, because the tag's project is loaded with
+/// the schemas this run uses (twenty-fifth review of REQ-430).
+#[test]
+fn a_tag_loads_with_the_schemas_flag() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let schemas = tempfile::tempdir().unwrap();
+    std::fs::write(
+        schemas.path().join("team.yaml"),
+        include_str!("../../schemas/experiment.yaml").replacen(
+            "  name: experiment",
+            "  name: team",
+            1,
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("rivet.yaml"),
+        "project:\n  name: exp-test\n  schemas: [common, dev, team]\nsources:\n  - path: artifacts\n    format: generic-yaml\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(d.join("artifacts")).unwrap();
+    std::fs::write(d.join("artifacts/cards.yaml"), CARDS).unwrap();
+    std::fs::write(d.join("judge.sh"), "#!/bin/sh\necho keep\n").unwrap();
+    git(d, &["init", "-q"]);
+    for (k, v) in [
+        ("user.email", "t@t"),
+        ("user.name", "t"),
+        ("commit.gpgsign", "false"),
+        ("tag.gpgsign", "false"),
+    ] {
+        git(d, &["config", k, v]);
+    }
+    commit(d, "init");
+    let flag = schemas.path().to_str().unwrap();
+    let out = rivet(
+        d,
+        &[
+            "--schemas",
+            flag,
+            "experiment",
+            "freeze",
+            "EXP-1",
+            "--tag",
+            "exp-1",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "freeze: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    commit(d, "freeze EXP-1");
+    git(d, &["tag", "exp-1"]);
+    let out = rivet(d, &["--schemas", flag, "validate", "--format", "json"]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
+    let errs: Vec<String> = v["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| {
+            d["severity"] == "error" && d["rule"].as_str().unwrap_or("").starts_with("experiment-")
+        })
+        .map(|d| d["message"].as_str().unwrap().to_string())
+        .collect();
+    assert!(errs.is_empty(), "{errs:?}");
 }

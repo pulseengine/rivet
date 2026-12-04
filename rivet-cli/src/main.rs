@@ -4073,6 +4073,7 @@ fn run_validation(cli: &Cli, opts: &ValidateOptions<'_>) -> Result<ValidationRun
     );
 
     // Apply baseline scoping if requested
+    let unscoped_len = store.len();
     let (store, graph) = if let Some(bl) = baseline_name {
         if let Some(ref baselines) = config.baselines {
             let scoped = store.scoped(bl, baselines);
@@ -4398,16 +4399,22 @@ fn run_validation(cli: &Cli, opts: &ValidateOptions<'_>) -> Result<ValidationRun
                 .as_deref()
                 .is_some_and(|f| !experiment_scope.holds(&cli.project, f))
     };
-    diagnostics.extend(rivet_core::experiment::validate_experiments(
+    // The tag load reads the schemas this run reads (`--schemas` included).
+    let schemas_dir = resolve_schemas_dir(cli);
+    diagnostics.extend(rivet_core::experiment::validate_experiments_with_schemas(
         store.iter().filter(|a| !is_external(a)),
         &cli.project,
         // A baseline or variant view holds part of the project, so a
-        // recorded freeze outside it would read as a removed card.
+        // recorded freeze outside it would read as a removed card. A
+        // baseline that holds every artifact (an unknown name, or none
+        // defined) is the whole project, and is checked as one.
         (schema
             .artifact_type(rivet_core::experiment::CARD_TYPE)
             .is_some()
-            && !is_scoped)
+            && variant_scope_name.is_none()
+            && store.len() == unscoped_len)
             .then_some(&experiment_scope),
+        Some(&schemas_dir),
     ));
 
     // REQ-062 / F2a: surface malformed artifact files as Error diagnostics.

@@ -166,7 +166,7 @@ pub struct LoadedProject {
 
 /// Resolve the schemas directory for a project, falling back to the binary
 /// location or the embedded schemas.
-fn resolve_schemas_dir_for(project_dir: &Path) -> PathBuf {
+pub(crate) fn resolve_schemas_dir_for(project_dir: &Path) -> PathBuf {
     let project_schemas = project_dir.join("schemas");
     if project_schemas.exists() {
         return project_schemas;
