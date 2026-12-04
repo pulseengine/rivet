@@ -5806,4 +5806,23 @@ mod tests {
             "{err}"
         );
     }
+
+    /// A rivet.yaml at a tag that the typed parse refuses (an older shape)
+    /// is read as plain YAML: its sources are still found, so moving them
+    /// does not hide the freeze (#1387's PR-diff mutation job found this
+    /// fallback untested).
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_config_only_plain_yaml_reads_is_still_read_at_a_tag() {
+        let extra = "    config: 5\n";
+        let config = format!(
+            "project:\n  name: p\n  schemas: [common, experiment]\nsources:\n  - path: artifacts\n    format: generic-yaml\n{extra}"
+        );
+        assert!(rivet_yaml::from_str::<crate::model::ProjectConfig>(&config).is_err());
+        assert!(rivet_yaml::from_str::<rivet_yaml::Value>(&config).is_ok());
+        assert_eq!(
+            move_then_unfreeze_with("rivet.yaml", "artifacts", extra, "artifacts", false),
+            vec![UNFROZEN]
+        );
+    }
 }
