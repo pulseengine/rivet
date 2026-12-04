@@ -151,7 +151,12 @@ pub fn card_problems(card: &Artifact) -> Vec<String> {
     }
     let seeds = card.fields.get("seeds").and_then(|v| v.as_sequence());
     match seeds {
-        Some(s) if !s.is_empty() && s.iter().all(|x| x.as_i64().is_some()) => {}
+        // An integer, or its text (the stpa-yaml loader reads `-1` as text).
+        Some(s)
+            if !s.is_empty()
+                && s.iter().all(|x| {
+                    x.as_i64().is_some() || x.as_str().is_some_and(|t| t.parse::<i64>().is_ok())
+                }) => {}
         _ => p.push("`seeds` must list at least one integer seed".to_string()),
     }
     if path_in(card, "judge").is_none() {
@@ -199,6 +204,27 @@ pub fn commit_of(root: &Path, rev: &str) -> Result<String, String> {
 fn file_at(root: &Path, commit: &str, rel: &Path) -> Result<Vec<u8>, String> {
     let spec = format!("{commit}:./{}", rel.to_string_lossy());
     git(root, &["show", &spec])
+}
+
+/// A file's bytes at `commit`, following symbolic links in that tree as
+/// the filesystem follows them in a checkout (at most 16 hops).
+fn file_through_links(root: &Path, commit: &str, rel: &str) -> Result<Vec<u8>, String> {
+    let mut rel = join_path("", rel);
+    for _ in 0..16 {
+        let spec = format!("{commit}:./{rel}");
+        let out = git(root, &["cat-file", "-t", &spec])?;
+        if String::from_utf8_lossy(&out).trim() != "blob" {
+            return file_at(root, commit, Path::new(&rel));
+        }
+        let listing = git(root, &["ls-tree", commit, "--", &rel])?;
+        if !String::from_utf8_lossy(&listing).starts_with("120000 ") {
+            return file_at(root, commit, Path::new(&rel));
+        }
+        let target = file_at(root, commit, Path::new(&rel))?;
+        let dir = rel.rsplit_once('/').map_or("", |(d, _)| d).to_string();
+        rel = join_path(&dir, &String::from_utf8_lossy(&target));
+    }
+    Err(format!("`{rel}` is a chain of more than 16 links"))
 }
 
 /// The artifacts of a committed file, as the generic loader reads them. An
@@ -265,7 +291,7 @@ impl ExperimentScope {
     /// Whether `file` is loaded from one of the scope's sources: under a
     /// source as written (the loader keeps a link's own path), or once
     /// both paths are resolved.
-    fn holds(&self, root: &Path, file: &Path) -> bool {
+    pub fn holds(&self, root: &Path, file: &Path) -> bool {
         let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         let lexical = |p: &Path| {
             let mut out = PathBuf::new();
@@ -601,9 +627,6 @@ impl<'r> TagScan<'r> {
                 }
             };
             let mut sources = today.clone();
-            // Sources named by a rivet.yaml at this tag: they were meant to
-            // exist in this tree.
-            let mut declared: Vec<(String, String)> = Vec::new();
             let by_path: BTreeMap<&str, (&str, bool)> = entries
                 .iter()
                 .map(|(oid, path, link)| (path.as_str(), (oid.as_str(), *link)))
@@ -665,31 +688,39 @@ impl<'r> TagScan<'r> {
                         } else {
                             join_path(dir, &s)
                         };
-                        declared.push((full.clone(), path.clone()));
                         if !sources.contains(&full) {
                             sources.push(full);
                         }
                     }
                 }
             }
-            // A declared source matching nothing in the tree, case-folded,
-            // may differ from git's path only in Unicode normalization,
-            // which a filesystem can ignore: its files cannot be found, so
-            // that is an error rather than a skip. (An ASCII path that
-            // matches nothing named no files at this tag.)
-            for (source, config) in &declared {
-                if !source.is_ascii()
-                    && !entries
+            // A non-ASCII source matching nothing in the tree may differ
+            // from git's path only in Unicode normalization (é as one code
+            // point or as e and a combining mark), which a filesystem can
+            // ignore. Tree paths that agree with it outside their non-ASCII
+            // letters are read as well: reading more files than the loader
+            // did only adds files to check.
+            for source in sources.clone() {
+                if source.is_ascii()
+                    || entries
                         .iter()
-                        .any(|(_, p, _)| under(std::slice::from_ref(source), p))
+                        .any(|(_, p, _)| under(std::slice::from_ref(&source), p))
                 {
-                    let m = format!(
-                        "source `{source}` in `{config}` at tag `{tag}` matches no path in that tag's tree \
-                         (a path in another Unicode normalization is not matched), so the freezes in it cannot be checked"
-                    );
-                    let seen = format!("source `{source}` in `{config}` at tag");
-                    if !errors.iter().any(|e| e.starts_with(&seen)) {
-                        errors.push(m);
+                    continue;
+                }
+                let depth = source.split('/').count();
+                let want = ascii_skeleton(&source);
+                for (_, p, _) in &entries {
+                    let prefix: Vec<&str> = p.split('/').take(depth).collect();
+                    if prefix.len() < depth {
+                        continue;
+                    }
+                    let prefix = prefix.join("/");
+                    if !prefix.is_ascii()
+                        && ascii_skeleton(&prefix) == want
+                        && !sources.contains(&prefix)
+                    {
+                        sources.push(prefix);
                     }
                 }
             }
@@ -825,6 +856,22 @@ fn under(sources: &[String], path: &str) -> bool {
     })
 }
 
+/// A path's ASCII letters, case-folded, with every non-ASCII character and
+/// any letter a combining mark follows left out: the same for a name in
+/// either Unicode normalization (NFC `é`, NFD `e` + U+0301).
+fn ascii_skeleton(path: &str) -> String {
+    let combining = |c: char| matches!(c as u32, 0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F);
+    let chars: Vec<char> = path.chars().collect();
+    let mut out = String::new();
+    for (i, c) in chars.iter().enumerate() {
+        let marked = chars.get(i + 1).is_some_and(|n| combining(*n));
+        if c.is_ascii() && !marked {
+            out.push(c.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
 /// `dir/path` from the repository top, with `.` and `..` resolved
 /// lexically (`proj/../shared` is `shared`); `.` is the top.
 fn join_path(dir: &str, path: &str) -> String {
@@ -874,29 +921,23 @@ fn frozen_in_bytes(bytes: &[u8]) -> Result<Vec<(String, Frozen)>, String> {
     if !text.contains(FROZEN_FIELD) && !text.contains('\\') {
         return Ok(Vec::new());
     }
-    // Read as plain YAML rather than through one loader: the generic and
-    // stpa-yaml loaders both take the items of a top-level `artifacts:`
-    // list, and an stpa-yaml file may hold other sections beside it. YAML
-    // without that list (bindings.yaml, feature-model.yaml, a near-miss
+    // As the generic loader reads it first: ids keep their text (`0x1F`),
+    // and a repeated key in a map field is accepted, as there.
+    if let Ok(arts) = crate::formats::generic::parse_generic_yaml(&text, None) {
+        return Ok(arts
+            .into_iter()
+            .filter_map(|a| match frozen_of(&a) {
+                Ok(Some(f)) => Some((a.id, f)),
+                _ => None,
+            })
+            .collect());
+    }
+    // Otherwise as plain YAML: the stpa-yaml loader also takes the items of
+    // a top-level `artifacts:` list, beside other sections. YAML without
+    // that list (bindings.yaml, feature-model.yaml, a near-miss
     // `requirements:` key) holds no card, as the loaders skip it. A file
     // that is not YAML at all could still have held a freeze: an error.
-    let v: rivet_yaml::Value = match rivet_yaml::from_str(&text) {
-        Ok(v) => v,
-        // A file the loader reads but plain YAML refuses (a repeated key
-        // in a map field): read it as the loader does.
-        Err(e) => {
-            return crate::formats::generic::parse_generic_yaml(&text, None)
-                .map(|arts| {
-                    arts.into_iter()
-                        .filter_map(|a| match frozen_of(&a) {
-                            Ok(Some(f)) => Some((a.id, f)),
-                            _ => None,
-                        })
-                        .collect()
-                })
-                .map_err(|_| e.to_string());
-        }
-    };
+    let v: rivet_yaml::Value = rivet_yaml::from_str(&text).map_err(|e| e.to_string())?;
     let Some(rivet_yaml::Value::Sequence(items)) = v.get("artifacts") else {
         return Ok(Vec::new());
     };
@@ -1132,7 +1173,17 @@ pub fn validate_experiments<'a>(
                         "supersedes {target}, which is not frozen; only a frozen card is superseded"
                     ),
                 )),
-                None => {} // broken-link reports a missing target
+                // A missing target is also a broken link; any other (an
+                // external's card) is not frozen here.
+                None => out.push(diag(
+                    Severity::Error,
+                    id,
+                    RULE_CARD,
+                    format!(
+                        "supersedes {target}, which is not an experiment card of this project; \
+                         only a card frozen here is superseded"
+                    ),
+                )),
             }
         }
     }
@@ -1239,7 +1290,7 @@ fn check_frozen(
         }
     }
     if let Some(judge) = path_in(card, "judge") {
-        match file_at(root, &commit, Path::new(&judge)) {
+        match file_through_links(root, &commit, &judge) {
             Ok(b) if judge_digest(&b) == frozen.judge_sha256 => {}
             Ok(_) => err(format!(
                 "judge `{judge}` at tag `{}` does not match judge-sha256",
@@ -1297,7 +1348,13 @@ fn check_verdict(
         return out; // the schema's required link reports this
     };
     let Some(card) = cards.get(card_id.as_str()) else {
-        return out; // broken-link / link-target-type report this
+        // A missing target is a broken link; any other (an external's card,
+        // or not a card) cannot be checked against this repository's tags.
+        err(format!(
+            "judges {card_id}, which is not an experiment card of this project; \
+             a verdict judges a card frozen here"
+        ));
+        return out;
     };
     let frozen = match frozen_of(card) {
         Ok(Some(f)) => f,
@@ -3543,7 +3600,7 @@ mod tests {
 
     /// Tenth-review counterexample (CE2): a source spelled in another case
     /// than git stores it is matched case-folded; a non-ASCII source that
-    /// matches nothing (another Unicode normalization) is an error.
+    /// is matched in another Unicode normalization as well.
     // rivet: verifies REQ-430
     #[test]
     fn a_source_path_in_another_case_or_normalization_is_not_a_hiding_place() {
@@ -3553,32 +3610,41 @@ mod tests {
         );
         assert_eq!(
             move_then_unfreeze("expe\u{301}", "exp\u{e9}", false),
-            vec![
-                "source `expe\u{301}` in `rivet.yaml` at tag `exp-1` matches no path in that tag's tree \
-                 (a path in another Unicode normalization is not matched), so the freezes in it cannot be checked"
-                    .to_string()
-            ]
+            vec![UNFROZEN]
         );
+        assert_eq!(
+            move_then_unfreeze("exp\u{e9}", "expe\u{301}", false),
+            vec![UNFROZEN]
+        );
+        assert_eq!(
+            ascii_skeleton("Expe\u{301}/x"),
+            ascii_skeleton("exp\u{e9}/x")
+        );
+        assert_ne!(ascii_skeleton("expa/x"), ascii_skeleton("exp\u{e9}/x"));
     }
 
-    /// An ASCII source that matches nothing at a tag named no files there
-    /// (an empty or not yet created directory): no error, unlike a
-    /// non-ASCII one, which may differ only in Unicode normalization.
+    /// A source that matches nothing at a tag named no files there (an
+    /// empty or not yet created directory, which git does not store): no
+    /// error, whether its name is ASCII or not.
     // rivet: verifies REQ-430
     #[test]
-    fn an_ascii_source_missing_at_a_tag_is_not_an_error() {
-        let r = Repo::new();
-        r.write(
-            "rivet.yaml",
-            "project:\n  name: p\nsources:\n  - path: not-yet\n    format: generic-yaml\n",
-        );
-        r.commit("init");
-        r.git(&["tag", "v0.1.0"]);
-        assert!(
-            errors(&r.validate(), RULE_FROZEN).is_empty(),
-            "{:?}",
-            r.validate()
-        );
+    fn a_source_missing_at_a_tag_is_not_an_error() {
+        for name in ["not-yet", "f\u{e4}lle"] {
+            let r = Repo::new();
+            r.write(
+                "rivet.yaml",
+                &format!(
+                    "project:\n  name: p\nsources:\n  - path: {name}\n    format: generic-yaml\n"
+                ),
+            );
+            r.commit("init");
+            r.git(&["tag", "v0.1.0"]);
+            assert!(
+                errors(&r.validate(), RULE_FROZEN).is_empty(),
+                "{name}: {:?}",
+                r.validate()
+            );
+        }
     }
 
     /// Tenth-review counterexample (CE3): a linked rivet.yaml is read
@@ -3830,5 +3896,156 @@ mod tests {
         r.write("cards.yaml", &format!("{CARD}{req}"));
         r.commit("back to the draft");
         assert_eq!(errors(&r.validate(), RULE_FROZEN), vec![UNFROZEN]);
+    }
+
+    /// Twelfth-review counterexample 3: `supersedes` naming a card that is
+    /// not this project's (an external's) is an error.
+    // rivet: verifies REQ-430
+    #[test]
+    fn supersedes_must_name_a_card_of_this_project() {
+        let r = Repo::new();
+        r.write(
+            "cards.yaml",
+            &CARD.replace(
+                "      - type: informs\n        target: REQ-1\n",
+                "      - type: informs\n        target: REQ-1\n      - type: supersedes\n        target: lab:EXP-9\n",
+            ),
+        );
+        r.commit("init");
+        assert_eq!(
+            errors(&r.validate(), RULE_CARD),
+            vec![
+                "supersedes lab:EXP-9, which is not an experiment card of this project; \
+                 only a card frozen here is superseded"
+                    .to_string()
+            ]
+        );
+    }
+
+    /// Twelfth-review false error: a judge reached through a symbolic link
+    /// is read through the link at the tag, as in the checkout.
+    // rivet: verifies REQ-430
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_judge_is_read_through_its_link_at_the_tag() {
+        let r = Repo::new();
+        std::fs::create_dir_all(r.root().join("tools")).unwrap();
+        r.write("tools/judge-impl.sh", "#!/bin/sh\necho keep\n");
+        std::fs::remove_file(r.root().join("judge.sh")).unwrap();
+        std::os::unix::fs::symlink("tools/judge-impl.sh", r.root().join("judge.sh")).unwrap();
+        r.commit("init");
+        r.freeze("exp-1");
+        assert!(
+            errors(&r.validate(), RULE_FROZEN).is_empty(),
+            "{:?}",
+            r.validate()
+        );
+        r.write("tools/judge-impl.sh", "#!/bin/sh\necho change\n");
+        r.commit("change the judge");
+        assert_eq!(
+            errors(&r.validate(), RULE_FROZEN),
+            vec!["judge `judge.sh` was changed after freezing".to_string()]
+        );
+    }
+
+    /// Twelfth-review false error: a card id written like a number (`0x1F`)
+    /// is read at a tag with its text, as the loader reads it.
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_card_id_written_like_a_number_keeps_its_text_at_a_tag() {
+        let r = Repo::new();
+        r.write("cards.yaml", &CARD.replace("id: EXP-1", "id: 0x1F"));
+        r.commit("init");
+        freeze_card_in_file(
+            "0x1F",
+            "exp-1",
+            &r.root().join("cards.yaml"),
+            &r.store(),
+            &experiment_schema(),
+            r.root(),
+            &ExperimentScope::of(&["."]),
+        )
+        .unwrap();
+        r.commit("freeze");
+        r.git(&["tag", "exp-1"]);
+        assert!(
+            errors(&r.validate(), RULE_FROZEN).is_empty(),
+            "{:?}",
+            r.validate()
+        );
+    }
+
+    /// Twelfth-review false error: the stpa-yaml loader reads `-1` in a list
+    /// as text; an integer seed written that way still counts.
+    // rivet: verifies REQ-430
+    #[test]
+    fn an_integer_seed_read_as_text_counts() {
+        let mut card = parse_generic_yaml_card(CARD);
+        card.fields.insert(
+            "seeds".to_string(),
+            rivet_yaml::Value::Sequence(vec![rivet_yaml::Value::String("-1".to_string())]),
+        );
+        assert!(
+            card_problems(&card).is_empty(),
+            "{:?}",
+            card_problems(&card)
+        );
+        card.fields.insert(
+            "seeds".to_string(),
+            rivet_yaml::Value::Sequence(vec![rivet_yaml::Value::String("one".to_string())]),
+        );
+        assert_eq!(
+            card_problems(&card),
+            vec!["`seeds` must list at least one integer seed".to_string()]
+        );
+    }
+
+    fn parse_generic_yaml_card(text: &str) -> Artifact {
+        crate::formats::generic::parse_generic_yaml(text, None)
+            .unwrap()
+            .remove(0)
+    }
+
+    /// Matching a source across Unicode normalization reads only the paths
+    /// that agree with it: a malformed file in an unrelated directory (an
+    /// ASCII one, another non-ASCII one, or one that only extends a missing
+    /// ASCII source) is not read.
+    // rivet: verifies REQ-430
+    #[test]
+    fn normalization_matching_reads_only_the_agreeing_paths() {
+        let r = Repo::new();
+        r.write(
+            "rivet.yaml",
+            "project:\n  name: p\nsources:\n  - path: fe\u{301}\n    format: generic-yaml\n  - path: data\n    format: generic-yaml\n",
+        );
+        // Each decoy distinct, so each would be its own error if read.
+        let broken = |n: &str| format!("artifacts: [\n  frozen-{n}\n");
+        for dir in ["other", "z\u{f6}", "data\u{e9}"] {
+            std::fs::create_dir_all(r.root().join(dir)).unwrap();
+            r.write(&format!("{dir}/broken.yaml"), &broken(dir));
+        }
+        std::fs::create_dir_all(r.root().join("f\u{e9}")).unwrap();
+        r.write("f\u{e9}/cards.yaml", "artifacts: []\n");
+        r.commit("init");
+        r.git(&["tag", "v0.1.0"]);
+        let scope = ExperimentScope::of(&["cards.yaml"]);
+        let none: Vec<Artifact> = Vec::new();
+        let check = || {
+            errors(
+                &validate_experiments(none.iter(), r.root(), Some(&scope)),
+                RULE_FROZEN,
+            )
+        };
+        assert!(check().is_empty(), "{:?}", check());
+        // The agreeing directory is read: a malformed file there is an error.
+        r.write("f\u{e9}/cards.yaml", &broken("match"));
+        r.commit("break the matched source");
+        r.git(&["tag", "v0.2.0"]);
+        let e = check();
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert!(
+            e[0].starts_with("`f\u{e9}/cards.yaml` at tag `v0.2.0` does not parse"),
+            "{e:?}"
+        );
     }
 }

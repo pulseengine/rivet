@@ -239,3 +239,105 @@ fn a_local_card_id_with_a_colon_still_fails_validate() {
         "{errs:?}"
     );
 }
+
+/// With an external `lab` declared, a LOCAL verdict whose id starts with
+/// `lab:` is still checked (it is loaded from this project's sources), and
+/// a verdict judging the external's card is an error: that card is not
+/// frozen in this repository (twelfth review of REQ-430).
+#[test]
+fn a_local_verdict_with_an_external_prefix_or_target_still_fails_validate() {
+    let (tmp, tagged) = frozen_project();
+    let d = tmp.path();
+    std::fs::create_dir_all(d.join("ext-lab/artifacts")).unwrap();
+    std::fs::write(
+        d.join("ext-lab/rivet.yaml"),
+        "project:\n  name: lab\n  schemas: [common, dev, experiment]\nsources:\n  - path: artifacts\n    format: generic-yaml\n",
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("ext-lab/artifacts/cards.yaml"),
+        CARDS.replace("target: REQ-1", "target: REQ-1\n"),
+    )
+    .unwrap();
+    let cfg = std::fs::read_to_string(d.join("rivet.yaml")).unwrap();
+    std::fs::write(
+        d.join("rivet.yaml"),
+        format!("{cfg}externals:\n  lab:\n    path: ext-lab\n    prefix: lab\n"),
+    )
+    .unwrap();
+    // Control: with the external declared, a correct verdict still passes.
+    write_verdict(d, &tagged);
+    let (ok, errs) = experiment_errors(d);
+    assert!(ok && errs.is_empty(), "{errs:?}");
+
+    let verdicts = d.join("artifacts/verdicts.yaml");
+    let good = std::fs::read_to_string(&verdicts).unwrap();
+    std::fs::write(
+        &verdicts,
+        good.replace("id: VERD-1", "id: lab:V-1")
+            .replace(&tagged, "0000000000000000000000000000000000000000"),
+    )
+    .unwrap();
+    let (ok, errs) = experiment_errors(d);
+    assert!(!ok, "validate must fail");
+    assert!(
+        errs.iter()
+            .any(|e| e.starts_with("lab:V-1: an experiment card or verdict id cannot contain `:`")),
+        "{errs:?}"
+    );
+    assert!(
+        errs.iter().any(|e| e.starts_with("lab:V-1: run-commit")),
+        "{errs:?}"
+    );
+
+    std::fs::write(
+        &verdicts,
+        good.replace("target: EXP-1", "target: lab:EXP-1"),
+    )
+    .unwrap();
+    let (ok, errs) = experiment_errors(d);
+    assert!(!ok, "validate must fail");
+    assert!(
+        errs.iter().any(
+            |e| e.contains("judges lab:EXP-1, which is not an experiment card of this project")
+        ),
+        "{errs:?}"
+    );
+}
+
+/// The recorded-freeze scan runs on a whole-project validate, so an
+/// unfrozen card fails it; a baseline or variant view holds part of the
+/// project, so the scan is skipped there (it would read a card outside the
+/// view as removed).
+#[test]
+fn the_recorded_freeze_scan_runs_on_the_whole_project_only() {
+    let (tmp, _) = frozen_project();
+    let d = tmp.path();
+    std::fs::write(d.join("artifacts/cards.yaml"), CARDS).unwrap();
+    commit(d, "back to the draft");
+    let (ok, errs) = experiment_errors(d);
+    assert!(!ok, "validate must fail");
+    assert_eq!(
+        errs,
+        vec![
+            "EXP-1 was frozen at tag `exp-1`, and the card no longer carries that freeze; \
+             a frozen card is never edited or re-frozen: write a new card that supersedes it"
+                .to_string()
+        ]
+    );
+    let out = rivet(d, &["validate", "--baseline", "any", "--format", "json"]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
+    let recorded = v["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| {
+            d["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("was frozen at tag")
+        })
+        .count();
+    assert_eq!(recorded, 0, "{v}");
+}

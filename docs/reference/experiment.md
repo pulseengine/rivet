@@ -91,9 +91,8 @@ From then on `rivet validate` reports `experiment-frozen` errors when:
   repository (outside it, it is an error), symbolic links under the sources
   are followed to their targets, `..` in a source path is resolved, a
   numeric path is read as its text, and paths are compared ignoring case,
-  as a case-insensitive filesystem loads them; a non-ASCII source that
-  matches no path at the tag, as one in another Unicode normalization
-  would not, is an error). Each card there whose `frozen` block names that
+  as a case-insensitive filesystem loads them, and a non-ASCII name in
+  either Unicode normalization). Each card there whose `frozen` block names that
   tag must still exist, still be an `experiment-card`, and still carry
   exactly that `frozen` block. So a removed `frozen` block, a second freeze
   under a new tag, a changed type, a changed id and a removed card all fail.
@@ -114,7 +113,7 @@ From then on `rivet validate` reports `experiment-frozen` errors when:
   tagged commit costs one tree listing, and each distinct file version is
   parsed once;
 - the judge script at the tag or in the working tree does not match
-  `judge-sha256`;
+  `judge-sha256` (a linked judge is read through its link in both);
 - an experiment card is loaded from a source that is not generic-yaml or
   stpa-yaml (reqif, aadl, needs-json, wasm), where freezes are not scanned
   (an `experiment-card` error); `freeze` refuses such a card;
@@ -159,7 +158,11 @@ an evidence file is missing or does not match its sha256.
 - Who read a held-out file, and when, is not visible to rivet; only the
   file's integrity is checked.
 - Removing the `experiment` schema from the project removes the card types
-  and these checks with them.
+  and these checks with them, and `rivet validate --structural` hides them,
+  as it hides every rule that is not structural.
+- A card of a declared external (`prefix:ID`, loaded from that project) is
+  its own project's to check; a verdict judging it, or a card superseding
+  it, is an error here, since it is not frozen in this repository.
 - rivet reads the tag refs of the local clone, so a clone without the tags
   has nothing recorded to check. Deleting a tag,
   re-pointing it with `git tag -f`, or rewriting tag refs by hand hides the
