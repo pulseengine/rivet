@@ -210,3 +210,32 @@ fn a_verdict_whose_run_commit_differs_from_the_tag_fails_validate() {
         "{errs:?}"
     );
 }
+
+/// Validate drops diagnostics keyed to a `prefix:ID` id as an external
+/// artifact's. A local card whose id has `:` is not external: its errors
+/// are kept, and the `:` itself is an error (eleventh review of REQ-430).
+#[test]
+fn a_local_card_id_with_a_colon_still_fails_validate() {
+    let (tmp, _) = frozen_project();
+    let p = tmp.path().join("artifacts/cards.yaml");
+    let s = std::fs::read_to_string(&p).unwrap();
+    std::fs::write(
+        &p,
+        s.replace("id: EXP-1", "id: EXP:1")
+            .replace("at least 20% faster on every seed", "at least 10% faster"),
+    )
+    .unwrap();
+    let (ok, errs) = experiment_errors(tmp.path());
+    assert!(!ok, "validate must fail");
+    assert!(
+        errs.iter().any(|e| e
+            == "EXP:1: an experiment card or verdict id cannot contain `:`, which marks an external artifact"),
+        "{errs:?}"
+    );
+    assert!(
+        errs.iter().any(
+            |e| e.starts_with("EXP:1: frozen card was changed after `rivet experiment freeze`")
+        ),
+        "{errs:?}"
+    );
+}

@@ -4378,8 +4378,21 @@ fn run_validation(cli: &Cli, opts: &ValidateOptions<'_>) -> Result<ValidationRun
     // checked against its git tag; a verdict needs a frozen card and runs
     // from that tag, and every freeze a tag records must still be in place.
     // Projects that do not load the experiment schema skip the tag scan.
+    // Declared externals (`prefix:ID`) are another project's; a local id
+    // with `:` is still checked, and its diagnostics survive the external
+    // filter below.
+    let external_prefixes: Vec<&str> = config
+        .externals
+        .iter()
+        .flat_map(|m| m.values())
+        .map(|e| e.prefix.as_str())
+        .collect();
     diagnostics.extend(rivet_core::experiment::validate_experiments(
-        store.iter(),
+        store.iter().filter(|a| {
+            !a.id
+                .split_once(':')
+                .is_some_and(|(p, _)| external_prefixes.contains(&p))
+        }),
         &cli.project,
         // A baseline or variant view holds part of the project, so a
         // recorded freeze outside it would read as a removed card.
