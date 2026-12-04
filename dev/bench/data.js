@@ -1,200 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796416329610,
+  "lastUpdate": 1796425691926,
   "repoUrl": "https://github.com/pulseengine/rivet",
   "entries": {
     "Rivet Criterion Benchmarks": [
-      {
-        "commit": {
-          "author": {
-            "email": "ralf_beier@me.com",
-            "name": "Ralf Anton Beier",
-            "username": "avrabe"
-          },
-          "committer": {
-            "email": "noreply@github.com",
-            "name": "GitHub",
-            "username": "web-flow"
-          },
-          "distinct": false,
-          "id": "95dc85e7b22774b8d8b34a24efee0f97d613f0a2",
-          "message": "fix(deps): wasmtime-wasi 48.0.10 for RUSTSEC-2026-0587 (#1306)\n\n* fix(deps): wasmtime-wasi 48.0.10 for RUSTSEC-2026-0587\n\nRUSTSEC-2026-0587 (GHSA-f2pq-268w-886c): a WASI filesystem sandbox\nescape on Windows through a drive-prefixed path component, fixed in\nwasmtime-wasi 48.0.10. Cargo Deny fails every PR on it today (seen on\n#1303, job 136290033532).\n\nLockfile only: cargo update -p wasmtime-wasi --precise 48.0.10 moves 19\nwasmtime/wiggle crates 48.0.9 -> 48.0.10 and 13 cranelift/pulley crates\n0.135.9 -> 0.135.10, and drops windows-sys 0.59.0. wasmtime is behind\nrivet-core's optional `wasm` feature; release binaries build without it.\nConfirmed with cargo deny check advisories (ok) and cargo check -p\nrivet-core --features wasm.\n\nTrace: skip\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_015HMQUV3u86jN2hmCtXNTc9\n\n* chore(vet): import the wasmtime 48.0.10 trusted-publisher entries\n\ncargo vet failed on 32 crates (wasmtime, wiggle, pulley 48.0.10 and\ncranelift 0.135.10): imports.lock still listed the 48.0.9 publisher\nentries. Refreshed with `cargo vet`; the diff only moves those 32\nentries to the 2026-11-19 publish. `cargo vet --locked` now succeeds.\n\nTrace: skip\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_015HMQUV3u86jN2hmCtXNTc9\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
-          "timestamp": "2026-11-21T04:28:27Z",
-          "tree_id": "920c74ba246a7170a3aa16e14de9c0bbdac08432",
-          "url": "https://github.com/pulseengine/rivet/commit/95dc85e7b22774b8d8b34a24efee0f97d613f0a2"
-        },
-        "date": 1795251126635,
-        "tool": "cargo",
-        "benches": [
-          {
-            "name": "store_insert/100",
-            "value": 62324,
-            "range": "± 302",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_insert/1000",
-            "value": 729552,
-            "range": "± 8065",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_insert/10000",
-            "value": 9844451,
-            "range": "± 98747",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_lookup/100",
-            "value": 1195,
-            "range": "± 8",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_lookup/1000",
-            "value": 14213,
-            "range": "± 125",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_lookup/10000",
-            "value": 288308,
-            "range": "± 1103",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_by_type/100",
-            "value": 55,
-            "range": "± 0",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_by_type/1000",
-            "value": 55,
-            "range": "± 0",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_by_type/10000",
-            "value": 56,
-            "range": "± 0",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "schema_load_and_merge",
-            "value": 1998005,
-            "range": "± 9105",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "link_graph_build/100",
-            "value": 131466,
-            "range": "± 789",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "link_graph_build/1000",
-            "value": 1570934,
-            "range": "± 18942",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "link_graph_build/10000",
-            "value": 27570641,
-            "range": "± 793110",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "validate/100",
-            "value": 549336,
-            "range": "± 1809",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "validate/1000",
-            "value": 12259519,
-            "range": "± 122650",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "validate/10000",
-            "value": 725410667,
-            "range": "± 6424642",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "traceability_matrix/100",
-            "value": 2973,
-            "range": "± 50",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "traceability_matrix/1000",
-            "value": 31953,
-            "range": "± 176",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "traceability_matrix/10000",
-            "value": 778349,
-            "range": "± 8877",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "diff/100",
-            "value": 41748,
-            "range": "± 148",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "diff/1000",
-            "value": 462876,
-            "range": "± 2352",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "diff/10000",
-            "value": 7315026,
-            "range": "± 817083",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "query/100",
-            "value": 613,
-            "range": "± 2",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "query/1000",
-            "value": 9255,
-            "range": "± 43",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "query/10000",
-            "value": 282312,
-            "range": "± 10074",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "document_parse/10",
-            "value": 21700,
-            "range": "± 132",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "document_parse/100",
-            "value": 125279,
-            "range": "± 833",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "document_parse/1000",
-            "value": 1121445,
-            "range": "± 10123",
-            "unit": "ns/iter"
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -5759,6 +5567,198 @@ window.BENCHMARK_DATA = {
             "name": "document_parse/1000",
             "value": 1102346,
             "range": "± 5704",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "ralf_beier@me.com",
+            "name": "Ralf Anton Beier",
+            "username": "avrabe"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "434b0c35188e923927cda642e5def35b3e220e3a",
+          "message": "fix(experiment): a tag after a freeze holds the card only as frozen; removed schemas read from the tag (#1398)\n\nTwenty-seventh independent review of REQ-430 (on b03081e2, now main\ncc213e5c) returned MET with two minor findings, both fixed here.\n\n- A tag made after a freeze could hold an edited copy of the card with\n  its frozen block deleted, or renamed to a tag never made, and validate\n  passed: only copies carrying a block naming an existing tag were\n  compared. Now every tag whose commit descends from a freeze's tag\n  (git merge-base --is-ancestor) must hold that card as the freeze: the\n  recorded block and the recorded card digest. A tag before the freeze\n  may hold the draft. A tag git cannot place (one naming a tree) is\n  reported instead of passed.\n- Dropping an unrelated project schema after a freeze made validate fail\n  for good (schema not found loading the project at the tag). The tag's\n  project now falls back to the schemas committed with the tag when this\n  run's schemas directory lacks one.\n\nTests: 3 unit tests (experiment.rs 127); the re-freeze test now expects\nthe extra, correct later-copy error. Negative controls redden each test\n(the schema control fails on the reviewer's exact error, not a compile\nerror). Workspace suite 3040 passed on 1.100.0; clippy clean; cargo\nmutants on the diff: 21 caught, 0 missed. docs check and validate pass.\n\nImplements: REQ-430\nVerifies: REQ-430\n\n\nClaude-Session: https://claude.ai/code/session_015HMQUV3u86jN2hmCtXNTc9\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-04T22:20:31Z",
+          "tree_id": "252296bbdd597dc844c4d1b08d8333073d2bf9e1",
+          "url": "https://github.com/pulseengine/rivet/commit/434b0c35188e923927cda642e5def35b3e220e3a"
+        },
+        "date": 1796425690294,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "store_insert/100",
+            "value": 71422,
+            "range": "± 2004",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_insert/1000",
+            "value": 751555,
+            "range": "± 5128",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_insert/10000",
+            "value": 13085999,
+            "range": "± 886403",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_lookup/100",
+            "value": 1492,
+            "range": "± 14",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_lookup/1000",
+            "value": 17831,
+            "range": "± 94",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_lookup/10000",
+            "value": 276401,
+            "range": "± 2533",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_by_type/100",
+            "value": 75,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_by_type/1000",
+            "value": 76,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_by_type/10000",
+            "value": 75,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "schema_load_and_merge",
+            "value": 2056591,
+            "range": "± 6477",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "link_graph_build/100",
+            "value": 131397,
+            "range": "± 881",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "link_graph_build/1000",
+            "value": 1501221,
+            "range": "± 17275",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "link_graph_build/10000",
+            "value": 24973402,
+            "range": "± 1199556",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "validate/100",
+            "value": 584451,
+            "range": "± 5532",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "validate/1000",
+            "value": 14145003,
+            "range": "± 230273",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "validate/10000",
+            "value": 999695823,
+            "range": "± 11616285",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traceability_matrix/100",
+            "value": 3323,
+            "range": "± 13",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traceability_matrix/1000",
+            "value": 35994,
+            "range": "± 226",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traceability_matrix/10000",
+            "value": 634109,
+            "range": "± 2722",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "diff/100",
+            "value": 45772,
+            "range": "± 498",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "diff/1000",
+            "value": 523791,
+            "range": "± 3390",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "diff/10000",
+            "value": 6592490,
+            "range": "± 1060806",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "query/100",
+            "value": 901,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "query/1000",
+            "value": 11887,
+            "range": "± 101",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "query/10000",
+            "value": 199418,
+            "range": "± 2195",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "document_parse/10",
+            "value": 21746,
+            "range": "± 274",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "document_parse/100",
+            "value": 128384,
+            "range": "± 1472",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "document_parse/1000",
+            "value": 1186484,
+            "range": "± 16097",
             "unit": "ns/iter"
           }
         ]
