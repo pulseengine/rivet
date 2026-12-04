@@ -130,14 +130,14 @@ quick-xml = { version = "0.42", features = ["serialize", "overlapped-lists"] }
 # zstd/zstd-safe/zstd-sys carry RUSTSEC-2026-0391/0398/0403/0410 with fixes
 # only in the next major (zstd 0.14), which wasmtime 48 does not accept. The
 # list below is wasmtime 50.0.3's default set minus `cache`.
-wasmtime = { version = "50.0.3", default-features = false, features = [
+wasmtime = { version = "51.0.0", default-features = false, features = [
     "anyhow", "async", "backtrace", "gc", "gc-copying", "gc-drc", "gc-null",
     "wat", "profiling", "parallel-compilation", "cranelift", "pooling-allocator",
     "demangle", "addr2line", "coredump", "debug-builtins", "runtime",
     "component-model", "component-model-async", "threads", "stack-switching",
     "std", "debug", "compile-time-builtins", "wit-parser",
 ] }
-wasmtime-wasi = "50.0.3"
+wasmtime-wasi = "51.0.0"
 
 # Lossless syntax trees — pinned to our fork's Miri-soundness branch v3.
 # Upstream closed #210/#211/#212 UNMERGED. The reason is NOT disagreement about

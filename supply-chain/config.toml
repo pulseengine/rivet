@@ -567,8 +567,9 @@ version = "0.2.6"
 criteria = "safe-to-deploy"
 
 [[exemptions.libc]]
-version = "0.2.186"
+version = "0.2.191"
 criteria = "safe-to-deploy"
+notes = "NOT REVIEWED: wasmtime 51 requires libc >= 0.2.190; moved from the 0.2.186 exemption without reading the 0.2.186..0.2.191 diff (303 files)."
 
 [[exemptions.libloading]]
 version = "0.8.9"
