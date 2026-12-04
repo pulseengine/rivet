@@ -596,17 +596,13 @@ impl<'r> TagScan<'r> {
         };
         // The config must be committed: older tags are read through the
         // rivet.yaml committed with them.
+        // With no tags there is nothing recorded to find through it.
         let config = self.root.join("rivet.yaml");
-        if config.exists()
-            && git(
-                self.root,
-                &["ls-files", "--error-unmatch", "--", ":(icase)rivet.yaml"],
-            )
-            .is_err()
-        {
+        if !tags.is_empty() && config.exists() && !config_committed(self.root, &top) {
             errors.push(
-                "`rivet.yaml` is not committed, so the sources it names cannot be found at \
-                 earlier tags and recorded freezes cannot be checked; commit it"
+                "`rivet.yaml` (or the file it links to) is not committed in this repository, so the \
+                 sources it names cannot be found at earlier tags and recorded freezes cannot be \
+                 checked; commit it"
                     .to_string(),
             );
         }
@@ -744,7 +740,16 @@ impl TagScan<'_> {
                 }
             }
             if is_link {
-                continue; // a link out of the tree, or a cycle
+                // A link out of the tree, dangling, or a cycle. At the
+                // project's own path that hides the sources it named.
+                if dir == prefix {
+                    let m = format!(
+                        "`{path}` at tag `{tag}` is a link that cannot be followed within the repository, \
+                         so the sources it names cannot be read; link it by a relative path to a committed file"
+                    );
+                    errors.push((m.clone(), m));
+                }
+                continue;
             }
             let (name, srcs) = self.config(&blob);
             let ours = dir == prefix
@@ -862,6 +867,32 @@ impl TagScan<'_> {
             }
         }
         (found, errors)
+    }
+}
+
+/// Whether the project's rivet.yaml is committed: tracked itself, and,
+/// when it is a link, its target is a tracked file in the repository.
+fn config_committed(root: &Path, top: &Path) -> bool {
+    let tracked = |dir: &Path, rel: &str| {
+        let spec = format!(":(icase){rel}");
+        git(dir, &["ls-files", "--error-unmatch", "--", &spec]).is_ok()
+    };
+    if !tracked(root, "rivet.yaml") {
+        return false;
+    }
+    let config = root.join("rivet.yaml");
+    let is_link = std::fs::symlink_metadata(&config).is_ok_and(|m| m.file_type().is_symlink());
+    if !is_link {
+        return true;
+    }
+    let top = top.canonicalize().unwrap_or_else(|_| top.to_path_buf());
+    match config.canonicalize().ok().and_then(|t| {
+        t.strip_prefix(&top)
+            .ok()
+            .map(|r| r.to_string_lossy().to_string())
+    }) {
+        Some(rel) => tracked(&top, &rel),
+        None => false,
     }
 }
 
@@ -1442,6 +1473,15 @@ fn check_verdict(
     let Some(card_id) = targets.first() else {
         return out; // the schema's required link reports this
     };
+    if targets.len() > 1 {
+        // A schema on disk may relax the cardinality; a verdict still
+        // judges one card, the one whose tag its runs came from.
+        err(format!(
+            "judges {} cards; a verdict judges exactly one",
+            targets.len()
+        ));
+        return out;
+    }
     let Some(card) = cards.get(card_id.as_str()) else {
         // A missing target is a broken link; any other (an external's card,
         // or not a card) cannot be checked against this repository's tags.
@@ -4268,10 +4308,18 @@ mod tests {
         // skipped: no config named it as a source.
         std::fs::create_dir_all(r.root().join("notes")).unwrap();
         r.write("notes/broken.yaml", "artifacts: [\n  frozen-notes\n");
+        // With no tag nothing is recorded, so an untracked config is no
+        // error yet; once a tag exists it is.
+        assert!(
+            errors(&r.validate(), RULE_FROZEN).is_empty(),
+            "{:?}",
+            r.validate()
+        );
         std::fs::create_dir_all(r.root().join("artifacts")).unwrap();
         let old = r.root().join("artifacts/cards.yaml");
         std::fs::write(&old, CARD).unwrap();
         r.commit("init");
+        r.git(&["tag", "v0.1.0"]);
         freeze_card_in_file(
             "EXP-1",
             "exp-1",
@@ -4315,7 +4363,7 @@ mod tests {
         );
         assert!(
             e.iter()
-                .any(|m| m.starts_with("`rivet.yaml` is not committed")),
+                .any(|m| m.starts_with("`rivet.yaml` (or the file it links to) is not committed")),
             "{e:?}"
         );
     }
@@ -4446,5 +4494,96 @@ mod tests {
         let arts = load();
         let d = validate_experiments(arts.iter(), r.root(), Some(&ExperimentScope::of(&["."])));
         assert!(errors(&d, RULE_FROZEN).is_empty(), "{d:?}");
+    }
+
+    /// Fourteenth-review counterexamples: a rivet.yaml link that cannot be
+    /// followed within the repository at a tag (out of it, or absolute to
+    /// a path another checkout does not have) is an error, and a link to
+    /// an untracked file outside the repository is not a committed config.
+    // rivet: verifies REQ-430
+    #[cfg(unix)]
+    #[test]
+    fn a_config_link_that_cannot_be_followed_is_an_error() {
+        let link_error = "`rivet.yaml` at tag `exp-1` is a link that cannot be followed within the repository, \
+                          so the sources it names cannot be read; link it by a relative path to a committed file";
+        // Out of the repository.
+        let r = Repo::new();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("rivet.yaml"), "project:\n  name: p\n").unwrap();
+        std::fs::remove_file(r.root().join("rivet.yaml")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("rivet.yaml"),
+            r.root().join("rivet.yaml"),
+        )
+        .unwrap();
+        r.commit("init");
+        r.git(&["tag", "exp-1"]);
+        let e = errors(&r.validate(), RULE_FROZEN);
+        assert!(e.contains(&link_error.to_string()), "{e:?}");
+        assert!(
+            e.iter()
+                .any(|m| m.starts_with("`rivet.yaml` (or the file it links to) is not committed")),
+            "{e:?}"
+        );
+
+        // Absolute into the repository: followed here, not in a clone
+        // elsewhere.
+        let r = Repo::new();
+        std::fs::create_dir_all(r.root().join("conf")).unwrap();
+        r.write("conf/rivet.yaml", "project:\n  name: p\n");
+        std::fs::remove_file(r.root().join("rivet.yaml")).unwrap();
+        std::os::unix::fs::symlink(
+            r.root().join("conf/rivet.yaml"),
+            r.root().join("rivet.yaml"),
+        )
+        .unwrap();
+        r.commit("init");
+        r.git(&["tag", "exp-1"]);
+        assert!(
+            errors(&r.validate(), RULE_FROZEN).is_empty(),
+            "{:?}",
+            r.validate()
+        );
+        let clone = tempfile::tempdir().unwrap();
+        let o = Command::new("git")
+            .args(["clone", "-q"])
+            .arg(r.root())
+            .arg(clone.path().join("c"))
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let none: Vec<Artifact> = Vec::new();
+        let e = errors(
+            &validate_experiments(
+                none.iter(),
+                &clone.path().join("c"),
+                Some(&ExperimentScope::of(&["."])),
+            ),
+            RULE_FROZEN,
+        );
+        assert!(e.contains(&link_error.to_string()), "{e:?}");
+    }
+
+    /// Fourteenth-review counterexample: an on-disk schema may relax
+    /// `judges` to many targets; a verdict still judges exactly one card.
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_verdict_judging_two_cards_fails_validate() {
+        let r = Repo::new();
+        r.commit("init");
+        let tagged = r.freeze("exp-1");
+        r.verdict(&tagged);
+        let v = std::fs::read_to_string(r.root().join("verdicts.yaml")).unwrap();
+        r.write(
+            "verdicts.yaml",
+            &v.replace(
+                "target: EXP-1",
+                "target: EXP-1\n      - type: judges\n        target: EXP-2",
+            ),
+        );
+        assert_eq!(
+            errors(&r.validate(), RULE_VERDICT),
+            vec!["judges 2 cards; a verdict judges exactly one".to_string()]
+        );
     }
 }

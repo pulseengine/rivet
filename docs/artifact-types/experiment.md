@@ -117,8 +117,10 @@ From then on `rivet validate` reports `experiment-frozen` errors when:
 - a `held-out` file does not match its `sha256` (either the file's own or
   that of its text with CRLF read as LF, as a `core.autocrlf` checkout
   writes it; the same holds for a verdict's files);
-- `rivet.yaml` is not committed: older tags are read through the config
-  committed with them.
+- `rivet.yaml` (or the file it links to) is not committed while the
+  repository has tags: older tags are read through the config committed
+  with them; at a tag, a `rivet.yaml` link that cannot be followed within
+  the repository is an error too (link it by a relative path).
 
 A card at its tag is compared as the generic loader and as the stpa-yaml
 loader read it (the latter keeps a scalar such as `-1` as its text). Only
@@ -174,6 +176,12 @@ an evidence file is missing or does not match its sha256.
   freeze it recorded.
 - A project found at a tag by its path or its `project.name`: renaming the
   project and moving it in the same change hides its earlier freezes. Push signed tags, so that the remote keeps the record.
+- Project names are unique within a repository: two projects with the
+  same `project.name` read each other's freezes, since a project is found
+  at a tag by its path or its name.
+- git must be able to read the repository: where it refuses one (a CI
+  container that does not list it in `safe.directory`), validate fails
+  rather than skip the checks.
 - A frozen card stays in the file it was frozen in: at the tag it is read
   from its current path, so moving it to another file fails validate.
 - The checks run in `rivet validate` on the command line. They need git and
