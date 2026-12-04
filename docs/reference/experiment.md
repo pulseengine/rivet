@@ -151,8 +151,10 @@ so the pre-commit hook lets the freeze commit through; once the freeze is
 committed, a missing tag is an error. A freeze either card loader reads at
 a tag is recorded. A card at its tag is read by the loader that loads it (the
 generic or the stpa-yaml one; the latter keeps a scalar such as `-1` as its
-text), so text another loader reads differently cannot stand in for the
-frozen card. Only
+text), exactly as that loader reads a file (strictly, as UTF-8, and for
+the generic loader under its size limit), so text another loader reads
+differently, or a file the loader refuses, cannot stand in for the frozen
+card. Only
 a tag of that name blocks `freeze`; a branch of that name does not, and a
 name git itself refuses (`x.lock`, `a//b`) is refused.
 
@@ -225,6 +227,9 @@ an evidence file is missing or does not match its sha256.
   that `fields:` overrides, can still change on a frozen card. A judge
   script should read the card through rivet (`rivet get <id> --format
   json`), not by parsing the YAML itself.
+- The loader a card is read with at its tag is the one today's config
+  uses for it; switching a source between generic-yaml and stpa-yaml
+  around a freeze is not followed.
 - A freeze is a record once it is tagged. A frozen block that was
   committed but never tagged can be withdrawn and the card frozen again;
   tag the freeze commit right away, as `freeze` prints.

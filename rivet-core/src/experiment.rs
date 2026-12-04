@@ -1667,10 +1667,16 @@ fn check_frozen(
             match at_tag {
                 Err(e) => err(e),
                 Ok(_) => {
-                    let text = file_at(root, &commit, &rel)
-                        .map(|b| String::from_utf8_lossy(&b).to_string())
-                        .unwrap_or_default();
-                    let tagged = readings_by_loader(&text, &card.id);
+                    // As the loaders read the file: valid UTF-8 or nothing,
+                    // and the generic loader refuses a file over its limit.
+                    let bytes = file_at(root, &commit, &rel).unwrap_or_default();
+                    let text = String::from_utf8(bytes.clone()).unwrap_or_default();
+                    let mut tagged = readings_by_loader(&text, &card.id);
+                    let over = u64::try_from(bytes.len())
+                        .map_or(true, |n| n > crate::formats::generic::MAX_YAML_FILE_SIZE);
+                    if over {
+                        tagged[0] = None;
+                    }
                     let readings: Vec<&Artifact> = tagged
                         .iter()
                         .zip(by)
@@ -1764,7 +1770,8 @@ fn check_verdict(
     let mut out = Vec::new();
     let mut err = |m: String| out.push(diag(Severity::Error, id, RULE_VERDICT, m));
 
-    match text_field(v, "verdict") {
+    // The value as written: `keep ` with a trailing space is not `keep`.
+    match v.fields.get("verdict").and_then(|x| x.as_str()) {
         Some("keep" | "tie" | "inconclusive" | "invalid") => {}
         other => err(format!(
             "`verdict` is {}; it is one of keep, tie, inconclusive, invalid",
@@ -1923,7 +1930,9 @@ fn readings_of(text: &str, id: &str) -> Vec<Artifact> {
 
 /// Card `id` as [the generic loader, the stpa-yaml loader] read it.
 fn readings_by_loader(text: &str, id: &str) -> [Option<Artifact>; 2] {
-    let generic = artifacts_in(text)
+    // Exactly as the generic loader reads a file: the whole file, strictly
+    // (an unknown top-level key fails it), not just its `artifacts:` list.
+    let generic = crate::formats::generic::parse_generic_yaml(text, None)
         .ok()
         .and_then(|arts| arts.into_iter().find(|a| a.id == id));
     let stpa = card_schema().and_then(|schema| {
@@ -5574,5 +5583,101 @@ mod tests {
             err.contains("cannot be frozen without a description"),
             "{err}"
         );
+    }
+
+    /// Twenty-first-review counterexample: at the tag the generic reading is
+    /// exactly the generic loader's. A file it refuses (an unknown top-level
+    /// key, bytes that are not UTF-8) holds no card it loads there, however
+    /// the rest of the file reads.
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_tag_file_the_generic_loader_refuses_holds_no_card() {
+        for extra in [b"version: 1\n".to_vec(), b"# r\xe9sum\xe9\n".to_vec()] {
+            let r = Repo::new();
+            r.commit("init");
+            freeze_card_in_file(
+                "EXP-1",
+                "exp-1",
+                &r.root().join("cards.yaml"),
+                &r.store(),
+                &experiment_schema(),
+                r.root(),
+                &ExperimentScope::of(&["."]),
+            )
+            .unwrap();
+            let frozen = std::fs::read(r.root().join("cards.yaml")).unwrap();
+            let mut tagged = frozen.clone();
+            tagged.extend_from_slice(&extra);
+            std::fs::write(r.root().join("cards.yaml"), &tagged).unwrap();
+            r.commit("freeze, with a file the loader refuses");
+            r.git(&["tag", "exp-1"]);
+            std::fs::write(r.root().join("cards.yaml"), &frozen).unwrap();
+            r.commit("the frozen file back");
+            let e = errors(&r.validate(), RULE_FROZEN);
+            assert!(
+                e.contains(
+                    &"the card at tag `exp-1` does not match the frozen digest; the tag was made from another version of the card"
+                        .to_string()
+                ),
+                "{}: {e:?}",
+                String::from_utf8_lossy(&extra)
+            );
+        }
+    }
+
+    /// Twenty-first-review weak spot: the verdict value is matched as
+    /// written; `keep ` with a trailing space is not `keep`.
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_verdict_value_is_matched_as_written() {
+        let r = Repo::new();
+        r.commit("init");
+        let tagged = r.freeze("exp-1");
+        r.verdict(&tagged);
+        let v = std::fs::read_to_string(r.root().join("verdicts.yaml")).unwrap();
+        r.write(
+            "verdicts.yaml",
+            &v.replace("verdict: keep", "verdict: \"keep \""),
+        );
+        assert_eq!(
+            errors(&r.validate(), RULE_VERDICT),
+            vec!["`verdict` is `keep `; it is one of keep, tie, inconclusive, invalid".to_string()]
+        );
+    }
+
+    /// The generic loader refuses a file over 10 MiB, so at the tag such a
+    /// file holds no card it loads; one of exactly 10 MiB is read.
+    // rivet: verifies REQ-430
+    #[test]
+    fn the_generic_size_limit_applies_at_the_tag() {
+        const LIMIT: usize = 10 * 1024 * 1024; // the generic loader's, as a literal
+        for (size, refused) in [(LIMIT, false), (LIMIT + 1, true)] {
+            let r = Repo::new();
+            r.commit("init");
+            freeze_card_in_file(
+                "EXP-1",
+                "exp-1",
+                &r.root().join("cards.yaml"),
+                &r.store(),
+                &experiment_schema(),
+                r.root(),
+                &ExperimentScope::of(&["."]),
+            )
+            .unwrap();
+            let frozen = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
+            let pad = size - frozen.len() - 2;
+            let padded = format!("{frozen}#{}\n", "x".repeat(pad));
+            assert_eq!(padded.len(), size);
+            r.write("cards.yaml", &padded);
+            r.commit("freeze, in a padded file");
+            r.git(&["tag", "exp-1"]);
+            r.write("cards.yaml", &frozen);
+            r.commit("the frozen file back");
+            let e = errors(&r.validate(), RULE_FROZEN);
+            let mismatch = e
+                .iter()
+                .any(|m| m.starts_with("the card at tag `exp-1` does not match"));
+            assert_eq!(mismatch, refused, "{size}: {e:?}");
+        }
     }
 }
