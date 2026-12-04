@@ -307,40 +307,47 @@ fn a_local_verdict_with_an_external_prefix_or_target_still_fails_validate() {
 }
 
 /// The recorded-freeze scan runs on a whole-project validate, so an
-/// unfrozen card fails it; a baseline or variant view holds part of the
-/// project, so the scan is skipped there (it would read a card outside the
-/// view as removed).
+/// unfrozen card fails it. A baseline view that holds part of the project
+/// skips the scan (it would read a card outside the view as removed); a
+/// baseline name that selects the whole project (unknown, so the full
+/// store) does not (twenty-second review of REQ-430).
 #[test]
 fn the_recorded_freeze_scan_runs_on_the_whole_project_only() {
     let (tmp, _) = frozen_project();
     let d = tmp.path();
+    let cfg = std::fs::read_to_string(d.join("rivet.yaml")).unwrap();
+    std::fs::write(
+        d.join("rivet.yaml"),
+        format!("{cfg}baselines:\n  - name: v1\n"),
+    )
+    .unwrap();
     std::fs::write(d.join("artifacts/cards.yaml"), CARDS).unwrap();
     commit(d, "back to the draft");
+    let unfrozen = "EXP-1 was frozen at tag `exp-1`, and the card no longer carries that freeze; \
+                    a frozen card is never edited or re-frozen: write a new card that supersedes it";
     let (ok, errs) = experiment_errors(d);
     assert!(!ok, "validate must fail");
-    assert_eq!(
-        errs,
-        vec![
-            "EXP-1 was frozen at tag `exp-1`, and the card no longer carries that freeze; \
-             a frozen card is never edited or re-frozen: write a new card that supersedes it"
-                .to_string()
-        ]
-    );
-    let out = rivet(d, &["validate", "--baseline", "any", "--format", "json"]);
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout)
-        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
-    let recorded = v["diagnostics"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|d| {
-            d["message"]
-                .as_str()
-                .unwrap_or("")
-                .contains("was frozen at tag")
-        })
-        .count();
-    assert_eq!(recorded, 0, "{v}");
+    assert_eq!(errs, vec![unfrozen.to_string()]);
+    let recorded = |baseline: &str| {
+        let out = rivet(d, &["validate", "--baseline", baseline, "--format", "json"]);
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
+        v["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| {
+                d["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("was frozen at tag")
+            })
+            .count()
+    };
+    // v1 holds none of these artifacts: a partial view, the scan skipped.
+    assert_eq!(recorded("v1"), 0);
+    // An unknown baseline selects the whole project: the scan runs.
+    assert_eq!(recorded("x"), 1);
 }
 
 /// A card or verdict loaded from a reqif source carries no source file.

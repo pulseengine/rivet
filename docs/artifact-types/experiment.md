@@ -112,7 +112,9 @@ From then on `rivet validate` reports `experiment-frozen` errors when:
   `fetch-depth: 0`). Git runs without
   replace objects, so `git replace` does not change what a tag shows. This
   scan runs only when the project loads the `experiment` schema and
-  validates the whole project (not `--baseline` or a variant view); each
+  validates the whole project (not a variant view, nor a `--baseline` that
+  selects part of it; an unknown baseline name selects the whole project,
+  so the scan runs); each
   tagged commit costs one tree listing, and each distinct file version is
   parsed once;
 - the judge script at the tag or in the working tree does not match
@@ -129,7 +131,8 @@ From then on `rivet validate` reports `experiment-frozen` errors when:
   path or its name, so a project with no name that moves would lose its
   freezes); `freeze` refuses it too;
 - a card has more than one entry in its file (overlapping sources would
-  load one of them without a duplicate-id error);
+  load one of them without a duplicate-id error), or more than one entry
+  in all the files the loader reads at its tag;
 - a frozen card is not found at its tag through the `rivet.yaml` committed
   there alone (the freeze commit left out the config change that names the
   card's source), since such a freeze is lost once the sources move;
@@ -226,6 +229,9 @@ an evidence file is missing or does not match its sha256.
 - The loader a card is read with at its tag is the one today's config
   uses for it; switching a source between generic-yaml and stpa-yaml
   around a freeze is not followed.
+- A card written with `provenance.created-by: ai-assisted` warns after it
+  is frozen until it is marked reviewed; `rivet stamp <id> --reviewed-by
+  <who>` does that without touching the digest, which leaves provenance out.
 - A freeze is a record once it is tagged. A frozen block that was
   committed but never tagged can be withdrawn and the card frozen again;
   tag the freeze commit right away, as `freeze` prints.

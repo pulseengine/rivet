@@ -480,6 +480,9 @@ struct TagScan<'r> {
     reader: Option<Result<BlobReader, String>>,
     /// Tree listing per tagged or parent object.
     listings: BTreeMap<String, Result<Vec<Entry>, String>>,
+    /// (blob, path) of every file the last `freezes_in` read as the
+    /// loader would load it.
+    loaded: Vec<(String, String)>,
 }
 
 /// A freeze a tag records: the card `id` as committed at tag `tag` carries
@@ -510,6 +513,7 @@ impl<'r> TagScan<'r> {
             links: BTreeMap::new(),
             reader: None,
             listings: BTreeMap::new(),
+            loaded: Vec::new(),
         }
     }
 
@@ -994,10 +998,12 @@ impl TagScan<'_> {
                 break;
             }
         }
+        let mut loaded = Vec::new();
         for (oid, path, link) in &entries {
             if *link || !loaded_from(&sources, path) {
                 continue;
             }
+            loaded.push((oid.clone(), path.clone()));
             if !self.blobs.contains_key(oid) {
                 let parsed = self.blob(oid).and_then(|b| frozen_in_bytes(&b));
                 self.blobs.insert(oid.clone(), parsed);
@@ -1013,7 +1019,33 @@ impl TagScan<'_> {
                 _ => {}
             }
         }
+        self.loaded = loaded;
         (found, errors)
+    }
+
+    /// How many entries for card `id` the files the loader reads in the tree
+    /// of `commit` hold, by either loader's reading of each file. `None` when
+    /// the repository cannot be read (reported elsewhere).
+    fn entries_at(&mut self, commit: &str, tag: &str, id: &str) -> Option<usize> {
+        let Ok(Some((top, prefix))) = self.repo() else {
+            return None;
+        };
+        let _ = self.freezes_in(&top, &prefix, commit, tag, true);
+        let loaded = std::mem::take(&mut self.loaded);
+        let mut n = 0;
+        for (oid, _) in &loaded {
+            let Ok(bytes) = self.blob(oid) else {
+                continue;
+            };
+            let Ok(text) = String::from_utf8(bytes) else {
+                continue;
+            };
+            // An entry names the id in the text, or escapes it.
+            if text.contains(id) || text.contains('\\') {
+                n += entries_for(&text, id);
+            }
+        }
+        Some(n)
     }
 }
 
@@ -1684,6 +1716,17 @@ fn check_frozen(
                         .filter_map(|(r, _)| r.as_ref())
                         .collect();
                     let wanted = by.iter().filter(|u| **u).count();
+                    // One entry for the card in all the tag loads: a second
+                    // (in this file or another) is a card the store could
+                    // load instead of the frozen one.
+                    if let Some(n) = scan.entries_at(&commit, &frozen.tag, &card.id) {
+                        if n > 1 {
+                            err(format!(
+                                "{} has {n} entries in the files loaded at tag `{}`; a card is one entry",
+                                card.id, frozen.tag
+                            ));
+                        }
+                    }
                     if readings.len() < wanted
                         || !readings
                             .iter()
@@ -2095,6 +2138,13 @@ pub fn freeze_card_in_file(
 
     let original = std::fs::read_to_string(file)
         .map_err(|e| fail(format!("cannot read {}: {e}", file.display())))?;
+    if readings_of(&original, id).is_empty() {
+        return Err(fail(format!(
+            "`{id}` cannot be frozen: the experiment checks read cards from an `artifacts:` list, \
+             and {} holds it elsewhere (a custom section)",
+            file.display()
+        )));
+    }
     let params = crate::mutate::ModifyParams {
         set_status: Some("approved".to_string()),
         set_fields: vec![(
@@ -5679,5 +5729,81 @@ mod tests {
                 .any(|m| m.starts_with("the card at tag `exp-1` does not match"));
             assert_eq!(mismatch, refused, "{size}: {e:?}");
         }
+    }
+
+    /// Twenty-second-review counterexample: a tag that holds a second, edited
+    /// entry for the card (in its file or another the loader reads) holds a
+    /// card the store could load instead of the frozen one: an error, even
+    /// once the working tree has one entry again.
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_second_entry_for_the_card_at_the_tag_fails() {
+        for other_file in [false, true] {
+            let r = Repo::new();
+            r.commit("init");
+            freeze_card_in_file(
+                "EXP-1",
+                "exp-1",
+                &r.root().join("cards.yaml"),
+                &r.store(),
+                &experiment_schema(),
+                r.root(),
+                &ExperimentScope::of(&["."]),
+            )
+            .unwrap();
+            let frozen = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
+            let edited = CARD.replace("at least 20%", "at least 5%");
+            if other_file {
+                r.write("aa.yaml", &edited);
+            } else {
+                r.write(
+                    "cards.yaml",
+                    &format!("{frozen}{}", edited.trim_start_matches("artifacts:\n")),
+                );
+            }
+            r.commit("freeze, with a second entry");
+            r.git(&["tag", "exp-1"]);
+            r.write("cards.yaml", &frozen);
+            let _ = std::fs::remove_file(r.root().join("aa.yaml"));
+            r.commit("one entry again");
+            let e = errors(&r.validate(), RULE_FROZEN);
+            assert!(
+                e.contains(
+                    &"EXP-1 has 2 entries in the files loaded at tag `exp-1`; a card is one entry"
+                        .to_string()
+                ),
+                "other_file={other_file}: {e:?}"
+            );
+        }
+    }
+
+    /// Twenty-second-review false error: a card the experiment checks cannot
+    /// read (under a custom section rather than an `artifacts:` list) is
+    /// refused by freeze with that reason, not a failed round trip.
+    // rivet: verifies REQ-430
+    #[test]
+    fn freeze_refuses_a_card_outside_an_artifacts_list_with_that_reason() {
+        let r = Repo::new();
+        r.commit("init");
+        let store = r.store();
+        r.write(
+            "cards.yaml",
+            &CARD.replace("artifacts:\n", "experiments:\n"),
+        );
+        let err = freeze_card_in_file(
+            "EXP-1",
+            "exp-1",
+            &r.root().join("cards.yaml"),
+            &store,
+            &experiment_schema(),
+            r.root(),
+            &ExperimentScope::of(&["."]),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("read cards from an `artifacts:` list"),
+            "{err}"
+        );
     }
 }
