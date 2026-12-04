@@ -65,11 +65,26 @@ pub fn card_digest(card: &Artifact) -> String {
 }
 
 /// Read a card's `frozen` block. `Ok(None)` when absent; `Err` when present
-/// but not a mapping of the three strings.
+/// but not a mapping of exactly the three strings (an added key would be an
+/// edit the digests do not cover).
 pub fn frozen_of(card: &Artifact) -> Result<Option<Frozen>, String> {
     let Some(v) = card.fields.get(FROZEN_FIELD) else {
         return Ok(None);
     };
+    match v {
+        rivet_yaml::Value::Mapping(m) => {
+            for (k, _) in m {
+                let known = matches!(k.as_str(), Some("tag" | "card-sha256" | "judge-sha256"));
+                if !known {
+                    return Err(format!(
+                        "`frozen` holds `{}`; it holds only tag, card-sha256 and judge-sha256",
+                        scalar_text(k)
+                    ));
+                }
+            }
+        }
+        _ => return Err("`frozen` is not a mapping".to_string()),
+    }
     let s = |k: &str| -> Result<String, String> {
         v.get(k)
             .and_then(|x| x.as_str())
@@ -202,7 +217,8 @@ fn frozen_before(root: &Path, commit: &str, rel: &Path, id: &str) -> bool {
 }
 
 /// Where the freeze scan looks for cards at each tag: the project's name
-/// and its generic-yaml source paths, relative to the project root.
+/// and its card sources (generic-yaml and stpa-yaml, the loaders that read
+/// an `artifacts:` list), relative to the project root.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExperimentScope {
     pub project_name: String,
@@ -219,12 +235,37 @@ impl ExperimentScope {
         }
     }
 
-    /// The scope of a loaded project: its name and generic-yaml sources.
+    /// The scope of a loaded project: its name and card sources.
     pub fn of_config(config: &crate::model::ProjectConfig) -> Self {
         ExperimentScope {
             project_name: config.project.name.clone(),
-            sources: generic_yaml_sources(&config.sources),
+            sources: card_sources(&config.sources),
         }
+    }
+
+    /// Whether `file` is loaded from one of the scope's sources: under a
+    /// source as written (the loader keeps a link's own path), or once
+    /// both paths are resolved.
+    fn holds(&self, root: &Path, file: &Path) -> bool {
+        let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let lexical = |p: &Path| {
+            let mut out = PathBuf::new();
+            for c in p.components() {
+                match c {
+                    std::path::Component::CurDir => {}
+                    std::path::Component::ParentDir => {
+                        out.pop();
+                    }
+                    c => out.push(c),
+                }
+            }
+            out
+        };
+        let file = root.join(file);
+        self.sources.iter().any(|s| {
+            let source = root.join(s);
+            lexical(&file).starts_with(lexical(&source)) || canon(&file).starts_with(canon(&source))
+        })
     }
 }
 
@@ -296,7 +337,7 @@ struct TagScan<'r> {
     tags: Option<Result<Vec<(String, String)>, String>>,
     /// Frozen artifacts per blob, or why the blob does not parse.
     blobs: BTreeMap<String, Result<Vec<(String, Frozen)>, String>>,
-    /// (project name, generic-yaml sources) of a `rivet.yaml` blob.
+    /// (project name, card sources) of a `rivet.yaml` blob.
     configs: BTreeMap<String, (String, Vec<String>)>,
     /// Target path of a symbolic-link blob.
     links: BTreeMap<String, String>,
@@ -432,7 +473,7 @@ impl<'r> TagScan<'r> {
         t
     }
 
-    /// (project name, generic-yaml sources) of the `rivet.yaml` in blob
+    /// (project name, card sources) of the `rivet.yaml` in blob
     /// `oid`, read as plain YAML so an older config shape still yields them.
     fn config(&mut self, oid: &str) -> (String, Vec<String>) {
         if let Some(c) = self.configs.get(oid) {
@@ -456,10 +497,9 @@ impl<'r> TagScan<'r> {
                 Some(rivet_yaml::Value::Sequence(list)) => list
                     .iter()
                     .filter(|s| {
-                        matches!(
-                            s.get("format").and_then(|f| f.as_str()),
-                            Some("generic" | "generic-yaml")
-                        )
+                        s.get("format")
+                            .and_then(|f| f.as_str())
+                            .is_some_and(is_card_format)
                     })
                     .filter_map(|s| s.get("path").and_then(|p| p.as_str()))
                     .map(trim_source)
@@ -494,6 +534,10 @@ impl<'r> TagScan<'r> {
                 return (out, errors);
             }
         };
+        if let Err(e) = full_history(&top) {
+            errors.push(format!("recorded freezes cannot be checked: {e}"));
+            return (out, errors);
+        }
         let tags = match self.tags() {
             Ok(t) => t,
             Err(e) => {
@@ -599,6 +643,21 @@ impl<'r> TagScan<'r> {
             }
         }
         (out, errors)
+    }
+}
+
+/// `Err` when the repository is a shallow clone: its history stops early,
+/// so a freeze in a commit it lacks cannot be seen.
+fn full_history(root: &Path) -> Result<(), String> {
+    let out = git(root, &["rev-parse", "--is-shallow-repository"])?;
+    if String::from_utf8_lossy(&out).trim() == "false" {
+        Ok(())
+    } else {
+        Err(
+            "the repository is a shallow clone, so its history is incomplete; \
+             fetch the full history (for actions/checkout, fetch-depth: 0)"
+                .to_string(),
+        )
     }
 }
 
@@ -742,12 +801,19 @@ fn trim_source(source: &str) -> String {
     }
 }
 
-/// The paths of a project's generic-yaml sources, where experiment cards
-/// live: the scope of the freeze scan at each tag.
-pub fn generic_yaml_sources(sources: &[crate::model::SourceConfig]) -> Vec<String> {
+/// The source formats whose loaders read an `artifacts:` list, so an
+/// experiment card can live there.
+fn is_card_format(format: &str) -> bool {
+    matches!(format, "generic" | "generic-yaml" | "stpa-yaml")
+}
+
+/// The paths of a project's card sources (generic-yaml and stpa-yaml),
+/// where experiment cards live: the scope of the freeze scan at each tag.
+/// A card loaded from any other source is an error.
+pub fn card_sources(sources: &[crate::model::SourceConfig]) -> Vec<String> {
     sources
         .iter()
-        .filter(|s| matches!(s.format.as_str(), "generic" | "generic-yaml"))
+        .filter(|s| is_card_format(&s.format))
         .map(|s| s.path.clone())
         .collect()
 }
@@ -802,6 +868,20 @@ pub fn validate_experiments<'a>(
     let mut scan = TagScan::new(project_root, scope.unwrap_or(&ExperimentScope::default()));
 
     for (id, card) in &cards {
+        if let (Some(scope), Some(src)) = (scope, card.source_file.as_deref()) {
+            if !scope.holds(project_root, src) {
+                out.push(diag(
+                    Severity::Error,
+                    id,
+                    RULE_CARD,
+                    format!(
+                        "experiment card in `{}`, which is not in a generic-yaml or stpa-yaml source; \
+                         cards live there, where recorded freezes are checked",
+                        relative_to(project_root, src).display()
+                    ),
+                ));
+            }
+        }
         for p in card_problems(card) {
             out.push(diag(
                 Severity::Error,
@@ -937,7 +1017,7 @@ fn check_frozen(
                 .and_then(|arts| {
                     arts.into_iter().find(|a| a.id == card.id).ok_or_else(|| {
                         format!(
-                            "the card is not in `{}` at tag `{}`",
+                            "the card is not in `{}` at tag `{}`; a frozen card stays in the file it was frozen in",
                             rel.display(),
                             frozen.tag
                         )
@@ -958,7 +1038,12 @@ fn check_frozen(
                             frozen.tag
                         ));
                     }
-                    if frozen_before(root, &commit, &rel, &card.id) {
+                    if let Err(e) = full_history(root) {
+                        err(format!(
+                            "whether the card was frozen before tag `{}` cannot be checked: {e}",
+                            frozen.tag
+                        ));
+                    } else if frozen_before(root, &commit, &rel, &card.id) {
                         err(format!(
                             "tag `{}` is not on the commit that froze the card (the card was already frozen in its parent); \
                              a card is frozen once, and the tag goes on the freeze commit",
@@ -1160,6 +1245,13 @@ pub fn freeze_card_in_file(
     if card.fields.contains_key(FROZEN_FIELD) {
         return Err(fail(format!(
             "`{id}` is already frozen; a frozen card is never re-frozen: write a new card that supersedes it"
+        )));
+    }
+    if !scope.holds(project_root, file) {
+        return Err(fail(format!(
+            "`{id}` is in {}, which is not in a generic-yaml or stpa-yaml source; \
+             a card is frozen only where recorded freezes are checked",
+            file.display()
         )));
     }
     let (recorded, unreadable) = TagScan::new(project_root, scope).recorded();
@@ -1758,7 +1850,7 @@ mod tests {
 
     /// Freeze EXP-1 from `dir/file` at tag `exp-1`, then put the draft back
     /// in a new commit; return what validate says about the project in `dir`
-    /// with `sources` as its generic-yaml sources.
+    /// with `sources` as its card sources.
     fn unfreeze_in(r: &Repo, dir: &str, file: &str, sources: &[&str]) -> Vec<String> {
         let project = r.root().join(dir);
         std::fs::create_dir_all(&project).unwrap();
@@ -1928,11 +2020,11 @@ mod tests {
         );
     }
 
-    /// Only generic-yaml sources are scanned for freezes: cards live there,
-    /// and other formats do not parse as generic YAML.
+    /// Card sources are the generic-yaml and stpa-yaml ones: both loaders
+    /// read an `artifacts:` list, so a card can live in either.
     // rivet: verifies REQ-430
     #[test]
-    fn the_scan_covers_the_generic_yaml_sources_only() {
+    fn the_scan_covers_the_card_sources_only() {
         let src = |path: &str, format: &str| crate::model::SourceConfig {
             path: path.to_string(),
             format: format.to_string(),
@@ -1941,15 +2033,20 @@ mod tests {
             config: Default::default(),
         };
         assert_eq!(
-            generic_yaml_sources(&[
+            card_sources(&[
                 src("artifacts", "generic-yaml"),
                 src("stpa", "stpa-yaml"),
                 src("legacy", "generic"),
                 src("reqs.reqif", "reqif"),
+                src("needs.json", "needs-json"),
             ]),
-            vec!["artifacts".to_string(), "legacy".to_string()]
+            vec![
+                "artifacts".to_string(),
+                "stpa".to_string(),
+                "legacy".to_string()
+            ]
         );
-        assert!(generic_yaml_sources(&[]).is_empty());
+        assert!(card_sources(&[]).is_empty());
     }
 
     fn experiment_schema() -> crate::schema::Schema {
@@ -2255,11 +2352,10 @@ mod tests {
         assert!(errors(&d, RULE_FROZEN).is_empty(), "{d:?}");
     }
 
-    /// The scope of a loaded project is its name and its generic-yaml
-    /// sources.
+    /// The scope of a loaded project is its name and its card sources.
     // rivet: verifies REQ-430
     #[test]
-    fn the_scope_of_a_project_is_its_name_and_generic_yaml_sources() {
+    fn the_scope_of_a_project_is_its_name_and_card_sources() {
         let config: crate::model::ProjectConfig = rivet_yaml::from_str(
             "project:\n  name: cache-study\nsources:\n  - path: artifacts\n    format: generic-yaml\n  - path: stpa\n    format: stpa-yaml\n",
         )
@@ -2268,7 +2364,7 @@ mod tests {
             ExperimentScope::of_config(&config),
             ExperimentScope {
                 project_name: "cache-study".to_string(),
-                sources: vec!["artifacts".to_string()],
+                sources: vec!["artifacts".to_string(), "stpa".to_string()],
             }
         );
     }
@@ -3024,5 +3120,151 @@ mod tests {
         assert_eq!(card_digest(&a), card_digest(&b));
         b.status = Some("approved".into());
         assert_ne!(card_digest(&a), card_digest(&b));
+    }
+
+    /// Ninth-review counterexample (P2): a card in an stpa-yaml source.
+    /// That loader also reads an `artifacts:` list, so the scan covers it:
+    /// unfreezing there is caught, and re-freezing is refused.
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_card_in_an_stpa_yaml_source_is_scanned() {
+        let r = Repo::new();
+        std::fs::create_dir_all(r.root().join("stpa")).unwrap();
+        r.write("cards.yaml", "artifacts: []\n");
+        let card = r.root().join("stpa/cards.yaml");
+        std::fs::write(&card, CARD).unwrap();
+        let config: crate::model::ProjectConfig = rivet_yaml::from_str(
+            "project:\n  name: p\nsources:\n  - path: stpa\n    format: stpa-yaml\n",
+        )
+        .unwrap();
+        let scope = ExperimentScope::of_config(&config);
+        assert_eq!(unfreeze_at(&r, r.root(), &card, &scope), vec![UNFROZEN]);
+        let err = freeze_card_in_file(
+            "EXP-1",
+            "exp-2",
+            &card,
+            &store_of(load_file(&card)),
+            &experiment_schema(),
+            r.root(),
+            &scope,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("was frozen at tag `exp-1`"), "{err}");
+    }
+
+    /// A card loaded from a source the scan does not cover (here, a file
+    /// outside the scope's sources) is an error, and is never frozen.
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_card_outside_the_card_sources_is_refused() {
+        let r = Repo::new();
+        r.commit("init");
+        let scope = ExperimentScope::of(&["artifacts"]);
+        let arts = r.load();
+        let d = validate_experiments(arts.iter(), r.root(), Some(&scope));
+        assert_eq!(
+            errors(&d, RULE_CARD),
+            vec![
+                "experiment card in `cards.yaml`, which is not in a generic-yaml or stpa-yaml source; \
+                 cards live there, where recorded freezes are checked"
+                    .to_string()
+            ]
+        );
+        let err = freeze_card_in_file(
+            "EXP-1",
+            "exp-1",
+            &r.root().join("cards.yaml"),
+            &r.store(),
+            &experiment_schema(),
+            r.root(),
+            &scope,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("which is not in a generic-yaml or stpa-yaml source"),
+            "{err}"
+        );
+        // In scope, the same card is clean and freezes.
+        let scope = ExperimentScope::of(&["cards.yaml"]);
+        let d = validate_experiments(arts.iter(), r.root(), Some(&scope));
+        assert!(errors(&d, RULE_CARD).is_empty(), "{d:?}");
+        r.freeze("exp-1");
+    }
+
+    /// Ninth-review counterexample (P18): a key added to the frozen block
+    /// is an edit the digests do not cover, so it is an error.
+    // rivet: verifies REQ-430
+    #[test]
+    fn an_extra_key_in_the_frozen_block_fails_validate() {
+        let r = Repo::new();
+        r.commit("init");
+        r.freeze("exp-1");
+        let text = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
+        let edited = text.replacen("tag: ", "note: later, tag: ", 1);
+        assert_ne!(edited, text);
+        r.write("cards.yaml", &edited);
+        r.commit("add a key to the frozen block");
+        assert_eq!(
+            errors(&r.validate(), RULE_FROZEN),
+            vec![
+                "frozen card: `frozen` holds `note`; it holds only tag, card-sha256 and judge-sha256"
+                    .to_string(),
+                UNFROZEN.to_string()
+            ]
+        );
+    }
+
+    /// Ninth-review counterexample (P9): in a shallow clone the parents of
+    /// the tag's commit are missing, so the check fails closed instead of
+    /// reading "not frozen before".
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_shallow_clone_fails_closed() {
+        let r = Repo::new();
+        r.commit("init");
+        r.freeze("exp-1");
+        let clone = tempfile::tempdir().unwrap();
+        let url = format!("file://{}", r.root().display());
+        let o = Command::new("git")
+            .args(["clone", "-q", "--depth", "1", &url])
+            .arg(clone.path().join("c"))
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let root = clone.path().join("c");
+        let o = Command::new("git")
+            .args(["fetch", "-q", "--depth", "1", "origin", "tag", "exp-1"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let p = root.join("cards.yaml");
+        let arts = crate::formats::generic::parse_generic_yaml(
+            &std::fs::read_to_string(&p).unwrap(),
+            Some(&p),
+        )
+        .unwrap();
+        let shallow = "the repository is a shallow clone, so its history is incomplete; \
+                       fetch the full history (for actions/checkout, fetch-depth: 0)";
+        assert_eq!(
+            errors(
+                &validate_experiments(arts.iter(), &root, Some(&ExperimentScope::of(&["."]))),
+                RULE_FROZEN
+            ),
+            vec![
+                format!(
+                    "whether the card was frozen before tag `exp-1` cannot be checked: {shallow}"
+                ),
+                format!("recorded freezes cannot be checked: {shallow}"),
+            ]
+        );
+        // The full repository has no such error.
+        assert!(
+            errors(&r.validate(), RULE_FROZEN).is_empty(),
+            "{:?}",
+            r.validate()
+        );
     }
 }

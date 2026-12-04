@@ -69,13 +69,15 @@ From then on `rivet validate` reports `experiment-frozen` errors when:
   differing only in case, or a symbolic ref does not;
 - the card in the working tree, or the card as committed at the tag, does
   not match `card-sha256` (the card was edited after freezing);
-- the `frozen` block differs from the one at the tag;
+- the `frozen` block differs from the one at the tag, or holds a key other
+  than `tag`, `card-sha256` and `judge-sha256`;
 - the card was already frozen in any parent of the tag commit (a merge's
   side parent included), so the tag is not on the freeze commit (it was
   moved one commit later, or the card re-frozen in the next commit);
 - a freeze that any tag records is no longer in place: at every tag, rivet
   lists the whole tree once and parses the files the loader would load from
-  the project's generic-yaml sources there (today's, and those of every
+  the project's card sources there (generic-yaml and stpa-yaml, the loaders
+  that read an `artifacts:` list; today's, and those of every
   `rivet.yaml` at the project's current path or with the project's name, so
   moving the sources or the whole project does not hide a freeze; symbolic
   links under the sources are followed to their targets, and `..` in a
@@ -88,7 +90,10 @@ From then on `rivet validate` reports `experiment-frozen` errors when:
   skips it, and so is a file with neither the text `frozen` nor a backslash,
   which cannot hold a `frozen` key; a malformed artifact file at a tag, or a
   repository git cannot read, is an error, since a freeze could not be
-  checked, and `freeze` refuses until it is resolved. Git runs without
+  checked, and `freeze` refuses until it is resolved. A shallow clone is an
+  error too, since its history stops before the commits a freeze is
+  checked against: a CI checkout needs the full history (for
+  actions/checkout, `fetch-depth: 0`). Git runs without
   replace objects, so `git replace` does not change what a tag shows. This
   scan runs only when the project loads the `experiment` schema and
   validates the whole project (not `--baseline` or a variant view); each
@@ -96,6 +101,9 @@ From then on `rivet validate` reports `experiment-frozen` errors when:
   parsed once;
 - the judge script at the tag or in the working tree does not match
   `judge-sha256`;
+- an experiment card is loaded from a source that is not generic-yaml or
+  stpa-yaml (reqif, aadl, needs-json, wasm), where freezes are not scanned
+  (an `experiment-card` error); `freeze` refuses such a card;
 - a `held-out` file does not match its `sha256`.
 
 A frozen card is never edited or re-frozen. A follow-up, for example adding
@@ -136,7 +144,10 @@ an evidence file is missing or does not match its sha256.
   tag, since runs must come from the tag's commit.
 - Who read a held-out file, and when, is not visible to rivet; only the
   file's integrity is checked.
-- rivet reads the tag refs of the local clone. Deleting a tag,
+- Removing the `experiment` schema from the project removes the card types
+  and these checks with them.
+- rivet reads the tag refs of the local clone, so a clone without the tags
+  has nothing recorded to check. Deleting a tag,
   re-pointing it with `git tag -f`, or rewriting tag refs by hand hides the
   freeze it recorded.
 - A project found at a tag by its path or its `project.name`: renaming the
