@@ -210,7 +210,9 @@ annotated tag's object sha is not a commit), when it is not the commit of
 the card's tag (only runs from the tag count), and when the judge output or
 an evidence file is missing or does not match its sha256. These checks do
 not rest on the schema: a project schema on disk that makes `judges` or
-`judge-output` optional does not let a verdict without them pass.
+`judge-output` optional, or that drops the `experiment-card` type, does not
+let a verdict without them, or one judging something other than a card of
+this project, pass.
 
 ## What this does not check
 

@@ -4403,6 +4403,18 @@ fn run_validation(cli: &Cli, opts: &ValidateOptions<'_>) -> Result<ValidationRun
     };
     // The tag load reads the schemas this run reads (`--schemas` included).
     let schemas_dir = resolve_schemas_dir(cli);
+    let experiment_types = [
+        rivet_core::experiment::CARD_TYPE,
+        rivet_core::experiment::VERDICT_TYPE,
+    ];
+    let experiments_in_use = experiment_types
+        .iter()
+        .any(|t| schema.artifact_type(t).is_some())
+        || whole_store
+            .as_ref()
+            .unwrap_or(&store)
+            .iter()
+            .any(|a| experiment_types.contains(&a.artifact_type.as_str()));
     diagnostics.extend(rivet_core::experiment::validate_experiments_with_schemas(
         whole_store
             .as_ref()
@@ -4413,12 +4425,10 @@ fn run_validation(cli: &Cli, opts: &ValidateOptions<'_>) -> Result<ValidationRun
         // A baseline or variant view holds part of the project, so a
         // recorded freeze outside it would read as a removed card. A
         // baseline that holds every artifact (an unknown name, or none
-        // defined) is the whole project, and is checked as one.
-        (schema
-            .artifact_type(rivet_core::experiment::CARD_TYPE)
-            .is_some()
-            && variant_scope_name.is_none()
-            && store.len() == unscoped_len)
+        // defined) is the whole project, and is checked as one. Either
+        // experiment type in the schema or the store opts in: a schema on
+        // disk that drops the card type must not leave verdicts unchecked.
+        (experiments_in_use && variant_scope_name.is_none() && store.len() == unscoped_len)
             .then_some(&experiment_scope),
         Some(&schemas_dir),
     ));

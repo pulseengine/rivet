@@ -574,3 +574,92 @@ fn a_verdict_is_checked_under_a_baseline() {
         "{errs:?}"
     );
 }
+
+/// A schema on disk that drops the card type still leaves verdicts checked
+/// against the whole project: a verdict judging a requirement, with a
+/// run-commit that names no commit, fails (twenty-ninth review of REQ-430).
+#[test]
+fn a_verdict_is_checked_when_the_schema_has_no_card_type() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    std::fs::write(
+        d.join("rivet.yaml"),
+        "project:\n  name: exp-test\n  version: \"0.1.0\"\n  \
+         schemas: [common, dev, experiment]\nsources:\n  - path: artifacts\n    \
+         format: generic-yaml\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(d.join("schemas")).unwrap();
+    std::fs::write(
+        d.join("schemas/experiment.yaml"),
+        "schema:\n  name: experiment\n  version: \"0.1.0\"\n  extends: [common]\n\
+         artifact-types:\n  - name: experiment-verdict\n    description: a verdict\n    \
+         link-fields:\n      - name: judges\n        link-type: judges\n        \
+         target-types: [requirement]\n\
+         link-types:\n  - name: judges\n    inverse: judged-by\n    description: judges\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(d.join("artifacts")).unwrap();
+    std::fs::write(
+        d.join("artifacts/reqs.yaml"),
+        "artifacts:\n  - id: REQ-1\n    type: requirement\n    title: r\n    status: draft\n",
+    )
+    .unwrap();
+    git(d, &["init", "-q"]);
+    for (k, v) in [
+        ("user.email", "t@t"),
+        ("user.name", "t"),
+        ("commit.gpgsign", "false"),
+    ] {
+        git(d, &["config", k, v]);
+    }
+    write_verdict(d, "0000000000000000000000000000000000000000");
+    let v = std::fs::read_to_string(d.join("artifacts/verdicts.yaml")).unwrap();
+    std::fs::write(
+        d.join("artifacts/verdicts.yaml"),
+        v.replace("target: EXP-1", "target: REQ-1"),
+    )
+    .unwrap();
+    commit(d, "a verdict judging a requirement");
+    let out = rivet(d, &["validate", "--format", "json"]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
+    let errs: Vec<String> = v["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["severity"] == "error" && d["rule"] == "experiment-verdict")
+        .map(|d| d["message"].as_str().unwrap().to_string())
+        .collect();
+    assert!(!out.status.success(), "validate must fail: {errs:?}");
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(
+        errs[0].starts_with("judges REQ-1, which is not an experiment card of this project"),
+        "{errs:?}"
+    );
+
+    // With no experiment type in the schema at all, a verdict in the store
+    // is still checked against the whole project.
+    std::fs::write(
+        d.join("schemas/experiment.yaml"),
+        "schema:\n  name: experiment\n  version: \"0.1.0\"\n  extends: [common]\n\
+         artifact-types: []\n",
+    )
+    .unwrap();
+    commit(d, "no experiment types");
+    let out = rivet(d, &["validate", "--format", "json"]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
+    let errs: Vec<String> = v["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["severity"] == "error" && d["rule"] == "experiment-verdict")
+        .map(|d| d["message"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        errs.iter().any(|e| e
+            .starts_with("judges REQ-1, which is not an experiment card of this project")),
+        "{errs:?}"
+    );
+}
