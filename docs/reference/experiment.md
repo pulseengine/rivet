@@ -146,7 +146,8 @@ From then on `rivet validate` reports `experiment-frozen` errors when:
 - a tag whose commit comes after a freeze's tag holds that card in any
   other form than the freeze (block removed or renamed, or card edited);
   a tag from before the freeze may hold the draft, and a tag git cannot
-  place before or after it (one naming a tree) is reported;
+  place before or after it (one naming a tree) is reported when it holds
+  the card in any other form than the freeze;
 - a frozen card is not found at its tag through the `rivet.yaml` committed
   there alone (the freeze commit left out the config change that names the
   card's source), since such a freeze is lost once the sources move;
@@ -206,12 +207,14 @@ to the old one. `supersedes` must name a frozen card.
 
 A verdict's `verdict`, `run-commit`, `judge-output` and `evidence` do not
 vary by variant (`fields-per-variant` may not set them).
-`rivet validate` reports `experiment-verdict` errors when the card it judges
-is not frozen, when `run-commit` is not the full sha of a commit (`HEAD`, a
+`rivet validate` reports `experiment-verdict` errors when it judges no card
+or more than one, when the card it judges is not frozen, when `run-commit` is not the full sha of a commit (`HEAD`, a
 tag name or a short sha would name another commit once history moves, and an
 annotated tag's object sha is not a commit), when it is not the commit of
 the card's tag (only runs from the tag count), and when the judge output or
-an evidence file is missing or does not match its sha256.
+an evidence file is missing or does not match its sha256. These checks do
+not rest on the schema: a project schema on disk that makes `judges` or
+`judge-output` optional does not let a verdict without them pass.
 
 ## What this does not check
 

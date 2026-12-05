@@ -909,38 +909,38 @@ impl<'r> TagScan<'r> {
         // A tag whose commit descends from a freeze's tag holds that card
         // only as the freeze: with its block (none removed or renamed) and
         // the recorded digest. A tag that does not descend from it may hold
-        // the draft from before the freeze.
-        let mut descends: Vec<((String, String), bool)> = Vec::new();
+        // the draft from before the freeze. A tag git cannot place (one
+        // naming a tree) is reported only when it holds a copy that is not
+        // the freeze.
+        type Placed = Result<bool, String>;
+        let mut descends: Vec<((String, String), Placed)> = Vec::new();
         for (tag, object, loaded) in &held {
-            let after: Vec<&Recorded> = out
+            let after: Vec<(&Recorded, Option<String>)> = out
                 .iter()
                 .filter(|r| r.frozen.tag != *tag)
-                .filter(|r| {
-                    let Some((_, at)) = tag_objects.iter().find(|(t, _)| *t == r.frozen.tag) else {
-                        return false;
-                    };
+                .filter_map(|r| {
+                    let (_, at) = tag_objects.iter().find(|(t, _)| *t == r.frozen.tag)?;
                     let pair = (at.clone(), object.clone());
-                    if let Some((_, d)) = descends.iter().find(|(p, _)| *p == pair) {
-                        return *d;
-                    }
-                    let d = match git(self.root, &["merge-base", "--is-ancestor", at, object]) {
-                        Ok(_) => true,
-                        Err(e) if e.is_empty() => false,
-                        Err(e) => {
-                            let key = format!("ancestry {at} {object}");
-                            if !seen_errors.contains(&key) {
-                                seen_errors.push(key);
-                                errors.push(format!(
-                                    "cannot tell whether tag `{tag}` comes after tag `{}`, so its copy of {} \
-                                     cannot be checked: {e}",
-                                    r.frozen.tag, r.id
-                                ));
-                            }
-                            false
+                    let placed = match descends.iter().find(|(p, _)| *p == pair) {
+                        Some((_, d)) => d.clone(),
+                        None => {
+                            let d = match git(
+                                self.root,
+                                &["merge-base", "--is-ancestor", at, object],
+                            ) {
+                                Ok(_) => Ok(true),
+                                Err(e) if e.is_empty() => Ok(false),
+                                Err(e) => Err(e),
+                            };
+                            descends.push((pair, d.clone()));
+                            d
                         }
                     };
-                    descends.push((pair, d));
-                    d
+                    match placed {
+                        Ok(true) => Some((r, None)),
+                        Ok(false) => None,
+                        Err(e) => Some((r, Some(e))),
+                    }
                 })
                 .collect();
             if after.is_empty() {
@@ -954,7 +954,7 @@ impl<'r> TagScan<'r> {
                     continue;
                 };
                 let readings = card_readings(&text);
-                for r in &after {
+                for (r, unplaced) in &after {
                     let mine: Vec<&Artifact> = readings.iter().filter(|a| a.id == r.id).collect();
                     if mine.is_empty() {
                         continue;
@@ -967,17 +967,26 @@ impl<'r> TagScan<'r> {
                             == Some(&r.frozen)
                             && card_digest(a) == r.frozen.card_sha256
                     });
-                    if !intact {
-                        let key = format!("copy {oid} {}", r.id);
-                        if !seen_errors.contains(&key) {
-                            seen_errors.push(key);
-                            errors.push(format!(
-                                "`{path}` at tag `{tag}` holds {}, frozen at tag `{}`, changed since its freeze; \
-                                 a frozen card is never edited",
-                                r.id, r.frozen.tag
-                            ));
-                        }
+                    if intact {
+                        continue;
                     }
+                    let key = format!("copy {oid} {}", r.id);
+                    if seen_errors.contains(&key) {
+                        continue;
+                    }
+                    seen_errors.push(key);
+                    errors.push(match unplaced {
+                        None => format!(
+                            "`{path}` at tag `{tag}` holds {}, frozen at tag `{}`, changed since its freeze; \
+                             a frozen card is never edited",
+                            r.id, r.frozen.tag
+                        ),
+                        Some(e) => format!(
+                            "cannot tell whether tag `{tag}` comes after tag `{}`, so its copy of {} in `{path}`, \
+                             which is not the freeze, cannot be checked: {e}",
+                            r.frozen.tag, r.id
+                        ),
+                    });
                 }
             }
         }
@@ -2241,12 +2250,13 @@ fn check_verdict(
     }
 
     let targets = v.links_of_type("judges");
+    // A schema on disk may relax the cardinality either way; a verdict still
+    // judges one card, the one whose tag its runs came from.
     let Some(card_id) = targets.first() else {
-        return out; // the schema's required link reports this
+        err("judges no card; a verdict judges exactly one".to_string());
+        return out;
     };
     if targets.len() > 1 {
-        // A schema on disk may relax the cardinality; a verdict still
-        // judges one card, the one whose tag its runs came from.
         err(format!(
             "judges {} cards; a verdict judges exactly one",
             targets.len()
@@ -2324,8 +2334,11 @@ fn files_of(v: &Artifact) -> Vec<(&'static str, FileEntry)> {
         }
     };
     let mut out = Vec::new();
-    if let Some(j) = v.fields.get("judge-output") {
-        out.push(("judge-output", pair(j)));
+    // Reported here, not left to the schema: a schema on disk may make it
+    // optional, and a verdict without the judge's output proves nothing.
+    match v.fields.get("judge-output") {
+        Some(j) => out.push(("judge-output", pair(j))),
+        None => out.push(("judge-output", Err("is missing".to_string()))),
     }
     match v.fields.get("evidence").and_then(|e| e.as_sequence()) {
         Some(seq) if !seq.is_empty() => {
@@ -5507,6 +5520,42 @@ mod tests {
         );
     }
 
+    /// Twenty-eighth-review counterexample: an on-disk schema may make
+    /// `judges` and `judge-output` optional; a verdict with no card, or with
+    /// no judge output, still fails, whatever the schema says.
+    // rivet: verifies REQ-430
+    #[test]
+    fn a_verdict_without_a_card_or_judge_output_fails_whatever_the_schema() {
+        let r = Repo::new();
+        r.commit("init");
+        let tagged = r.freeze("exp-1");
+        r.verdict(&tagged);
+        let v = std::fs::read_to_string(r.root().join("verdicts.yaml")).unwrap();
+        r.write(
+            "verdicts.yaml",
+            &v.replace(
+                "    links:\n      - type: judges\n        target: EXP-1\n",
+                "",
+            )
+            .replace(&tagged, "0000000000000000000000000000000000000000"),
+        );
+        assert_eq!(
+            errors(&r.validate(), RULE_VERDICT),
+            vec!["judges no card; a verdict judges exactly one".to_string()]
+        );
+        r.write(
+            "verdicts.yaml",
+            &v.lines()
+                .filter(|l| !l.contains("judge-output"))
+                .map(|l| format!("{l}\n"))
+                .collect::<String>(),
+        );
+        assert_eq!(
+            errors(&r.validate(), RULE_VERDICT),
+            vec!["`judge-output`: is missing".to_string()]
+        );
+    }
+
     /// Fifteenth-review counterexample: a freeze committed with a rivet.yaml
     /// that does not name the card's source would be lost once the sources
     /// move. freeze refuses a config that is not committed as it is, and a
@@ -7126,12 +7175,43 @@ mod tests {
         r.commit("later work");
         r.git(&["tag", "v2"]);
         assert!(r.validate().is_empty(), "{:?}", r.validate());
+        // A tree holding the freeze unchanged, or no card at all, is clean.
         r.git(&["tag", "tree-tag", "HEAD^{tree}"]);
-        let e = errors(&r.validate(), RULE_FROZEN);
-        assert_eq!(e.len(), 1, "{e:?}");
-        assert!(
-            e[0].starts_with("cannot tell whether tag `tree-tag` comes after tag `exp-1`, so its copy of EXP-1 cannot be checked"),
-            "{e:?}"
-        );
+        assert!(r.validate().is_empty(), "{:?}", r.validate());
+        std::fs::create_dir_all(r.root().join("sub")).unwrap();
+        r.write("sub/notes.txt", "no card here\n");
+        r.commit("a subdirectory");
+        r.git(&["tag", "cardless-tree", "HEAD:sub"]);
+        assert!(r.validate().is_empty(), "{:?}", r.validate());
+        // A tree holding an edited copy is reported: with its block, as a
+        // changed freeze; without it, as a copy that cannot be placed.
+        let cards = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
+        let edited = cards.replace("at least 20%", "at least 5%");
+        let dropped = edited
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("frozen:"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        for (copy, want) in [
+            (
+                &edited,
+                "`cards.yaml` at tag `edited-tree` holds EXP-1, frozen at tag `exp-1`, changed since its freeze",
+            ),
+            (
+                &dropped,
+                "cannot tell whether tag `edited-tree` comes after tag `exp-1`, so its copy of EXP-1 in `cards.yaml`, which is not the freeze, cannot be checked",
+            ),
+        ] {
+            r.write("cards.yaml", copy);
+            r.git(&["add", "cards.yaml"]);
+            let tree = r.git(&["write-tree"]);
+            r.git(&["tag", "-f", "edited-tree", &tree]);
+            r.git(&["reset", "-q"]);
+            r.git(&["checkout", "-q", "--", "cards.yaml"]);
+            let e = errors(&r.validate(), RULE_FROZEN);
+            assert_eq!(e.len(), 1, "{e:?}");
+            assert!(e[0].starts_with(want), "{e:?}");
+        }
     }
 }
