@@ -909,38 +909,46 @@ impl<'r> TagScan<'r> {
         // A tag whose commit descends from a freeze's tag holds that card
         // only as the freeze: with its block (none removed or renamed) and
         // the recorded digest. A tag that does not descend from it may hold
-        // the draft from before the freeze.
-        let mut descends: Vec<((String, String), bool)> = Vec::new();
+        // the draft from before the freeze, unless its own history holds
+        // the recorded digest (the freeze reached it by a squash or a
+        // rebase, which makes a commit that does not descend from the tag).
+        // A tag git cannot place (one naming a tree) is reported only when
+        // it holds a copy that is not the freeze.
+        enum Place {
+            After,
+            Unrelated,
+            Unplaced(String),
+        }
+        type Placed = Result<bool, String>;
+        let mut digest_in_history: Vec<((String, String), Result<bool, String>)> = Vec::new();
+        let mut descends: Vec<((String, String), Placed)> = Vec::new();
         for (tag, object, loaded) in &held {
-            let after: Vec<&Recorded> = out
+            let after: Vec<(&Recorded, Place)> = out
                 .iter()
                 .filter(|r| r.frozen.tag != *tag)
-                .filter(|r| {
-                    let Some((_, at)) = tag_objects.iter().find(|(t, _)| *t == r.frozen.tag) else {
-                        return false;
-                    };
+                .filter_map(|r| {
+                    let (_, at) = tag_objects.iter().find(|(t, _)| *t == r.frozen.tag)?;
                     let pair = (at.clone(), object.clone());
-                    if let Some((_, d)) = descends.iter().find(|(p, _)| *p == pair) {
-                        return *d;
-                    }
-                    let d = match git(self.root, &["merge-base", "--is-ancestor", at, object]) {
-                        Ok(_) => true,
-                        Err(e) if e.is_empty() => false,
-                        Err(e) => {
-                            let key = format!("ancestry {at} {object}");
-                            if !seen_errors.contains(&key) {
-                                seen_errors.push(key);
-                                errors.push(format!(
-                                    "cannot tell whether tag `{tag}` comes after tag `{}`, so its copy of {} \
-                                     cannot be checked: {e}",
-                                    r.frozen.tag, r.id
-                                ));
-                            }
-                            false
+                    let placed = match descends.iter().find(|(p, _)| *p == pair) {
+                        Some((_, d)) => d.clone(),
+                        None => {
+                            let d = match git(
+                                self.root,
+                                &["merge-base", "--is-ancestor", at, object],
+                            ) {
+                                Ok(_) => Ok(true),
+                                Err(e) if e.is_empty() => Ok(false),
+                                Err(e) => Err(e),
+                            };
+                            descends.push((pair, d.clone()));
+                            d
                         }
                     };
-                    descends.push((pair, d));
-                    d
+                    Some(match placed {
+                        Ok(true) => (r, Place::After),
+                        Ok(false) => (r, Place::Unrelated),
+                        Err(e) => (r, Place::Unplaced(e)),
+                    })
                 })
                 .collect();
             if after.is_empty() {
@@ -953,8 +961,14 @@ impl<'r> TagScan<'r> {
                 let Ok(text) = String::from_utf8(bytes) else {
                     continue;
                 };
+                // An id is written as its text, or escaped inside a
+                // double-quoted scalar, which needs a backslash.
+                if !text.contains('\\') && !after.iter().any(|(r, _)| text.contains(r.id.as_str()))
+                {
+                    continue;
+                }
                 let readings = card_readings(&text);
-                for r in &after {
+                for (r, place) in &after {
                     let mine: Vec<&Artifact> = readings.iter().filter(|a| a.id == r.id).collect();
                     if mine.is_empty() {
                         continue;
@@ -967,17 +981,73 @@ impl<'r> TagScan<'r> {
                             == Some(&r.frozen)
                             && card_digest(a) == r.frozen.card_sha256
                     });
-                    if !intact {
-                        let key = format!("copy {oid} {}", r.id);
-                        if !seen_errors.contains(&key) {
-                            seen_errors.push(key);
-                            errors.push(format!(
-                                "`{path}` at tag `{tag}` holds {}, frozen at tag `{}`, changed since its freeze; \
-                                 a frozen card is never edited",
-                                r.id, r.frozen.tag
-                            ));
+                    if intact {
+                        continue;
+                    }
+                    let mut history_error = None;
+                    if let Place::Unrelated = place {
+                        let pair = (object.clone(), r.frozen.card_sha256.clone());
+                        let found = match digest_in_history.iter().find(|(p, _)| *p == pair) {
+                            Some((_, f)) => f.clone(),
+                            None => {
+                                // A tag the freeze's tag descends from comes
+                                // before it, whatever its history holds.
+                                let before = tag_objects
+                                    .iter()
+                                    .find(|(t, _)| *t == r.frozen.tag)
+                                    .is_some_and(|(_, at)| {
+                                        git(self.root, &["merge-base", "--is-ancestor", object, at])
+                                            .is_ok()
+                                    });
+                                // Only the files this project loads at the
+                                // tag: a digest quoted elsewhere (a report,
+                                // a changelog, another project) is no freeze.
+                                let pickaxe = format!("-S{}", r.frozen.card_sha256);
+                                let specs: Vec<String> = loaded
+                                    .iter()
+                                    .map(|(_, p)| format!(":(top,literal){p}"))
+                                    .collect();
+                                let f = if before {
+                                    Ok(false)
+                                } else {
+                                    let mut args =
+                                        vec!["log", "-1", "--format=%H", &pickaxe, object, "--"];
+                                    args.extend(specs.iter().map(String::as_str));
+                                    git(self.root, &args)
+                                        .map(|o| !String::from_utf8_lossy(&o).trim().is_empty())
+                                };
+                                digest_in_history.push((pair, f.clone()));
+                                f
+                            }
+                        };
+                        match found {
+                            Ok(false) => continue,
+                            Ok(true) => {}
+                            Err(e) => history_error = Some(e),
                         }
                     }
+                    let key = format!("copy {oid} {}", r.id);
+                    if seen_errors.contains(&key) {
+                        continue;
+                    }
+                    seen_errors.push(key);
+                    errors.push(match (place, history_error) {
+                        (_, Some(e)) => format!(
+                            "cannot read the history of tag `{tag}`, so its copy of {} in `{path}`, \
+                             which is not the freeze, cannot be checked: {e}",
+                            r.id
+                        ),
+                        (Place::After | Place::Unrelated, None) => format!(
+                            "`{path}` at tag `{tag}` holds {}, frozen at tag `{}`, changed since its freeze; \
+                             a frozen card is never edited",
+                            r.id, r.frozen.tag
+                        ),
+                        (Place::Unplaced(e), None) => format!(
+                            "cannot tell whether tag `{tag}` comes after tag `{}`, so its copy of {} in `{path}`, \
+                             which is not the freeze, cannot be checked: {e}",
+                            r.frozen.tag, r.id
+                        ),
+                    });
                 }
             }
         }
@@ -1607,6 +1677,7 @@ fn frozen_in_bytes(bytes: &[u8]) -> Result<Vec<(String, Frozen)>, String> {
             .artifacts
             .into_iter()
             .map(|sa| sa.artifact)
+            .filter(|a| a.artifact_type == CARD_TYPE)
         {
             if let Some(f) = a.fields.get(FROZEN_FIELD).and_then(recorded_freeze) {
                 let entry = (a.id, f);
@@ -1641,7 +1712,7 @@ fn card_readings(text: &str) -> Vec<Artifact> {
 fn freeze_copies(text: &str) -> Vec<(String, Frozen, Vec<String>)> {
     let readings = card_readings(text);
     let mut out: Vec<(String, Frozen, Vec<String>)> = Vec::new();
-    for a in &readings {
+    for a in readings.iter().filter(|a| a.artifact_type == CARD_TYPE) {
         let Some(f) = a.fields.get(FROZEN_FIELD).and_then(recorded_freeze) else {
             continue;
         };
@@ -1661,6 +1732,7 @@ fn generic_freezes(text: &str) -> Result<Vec<(String, Frozen)>, String> {
     if let Ok(arts) = crate::formats::generic::parse_generic_yaml(text, None) {
         return Ok(arts
             .into_iter()
+            .filter(|a| a.artifact_type == CARD_TYPE)
             .filter_map(|a| {
                 let f = a.fields.get(FROZEN_FIELD).and_then(recorded_freeze)?;
                 Some((a.id, f))
@@ -1680,6 +1752,7 @@ fn generic_freezes(text: &str) -> Result<Vec<(String, Frozen)>, String> {
     // (the loaders merge it into fields; `fields:` wins).
     Ok(items
         .iter()
+        .filter(|item| item.get("type").map(scalar_text).as_deref() == Some(CARD_TYPE))
         .filter_map(|item| {
             let id = item.get("id").map(scalar_text)?;
             let block = item
@@ -2241,12 +2314,13 @@ fn check_verdict(
     }
 
     let targets = v.links_of_type("judges");
+    // A schema on disk may relax the cardinality either way; a verdict still
+    // judges one card, the one whose tag its runs came from.
     let Some(card_id) = targets.first() else {
-        return out; // the schema's required link reports this
+        err("judges no card; a verdict judges exactly one".to_string());
+        return out;
     };
     if targets.len() > 1 {
-        // A schema on disk may relax the cardinality; a verdict still
-        // judges one card, the one whose tag its runs came from.
         err(format!(
             "judges {} cards; a verdict judges exactly one",
             targets.len()
@@ -2324,8 +2398,11 @@ fn files_of(v: &Artifact) -> Vec<(&'static str, FileEntry)> {
         }
     };
     let mut out = Vec::new();
-    if let Some(j) = v.fields.get("judge-output") {
-        out.push(("judge-output", pair(j)));
+    // Reported here, not left to the schema: a schema on disk may make it
+    // optional, and a verdict without the judge's output proves nothing.
+    match v.fields.get("judge-output") {
+        Some(j) => out.push(("judge-output", pair(j))),
+        None => out.push(("judge-output", Err("is missing".to_string()))),
     }
     match v.fields.get("evidence").and_then(|e| e.as_sequence()) {
         Some(seq) if !seq.is_empty() => {
@@ -2745,6 +2822,7 @@ mod tests {
     }
 
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_complete_unfrozen_card_validates_clean() {
         let r = Repo::new();
@@ -2753,6 +2831,7 @@ mod tests {
     }
 
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_card_needs_prediction_kill_rule_two_arms_and_a_seed() {
         let r = Repo::new();
@@ -2779,6 +2858,7 @@ mod tests {
     }
 
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_frozen_card_with_a_verdict_from_its_tag_validates_clean() {
         let r = Repo::new();
@@ -2796,6 +2876,7 @@ mod tests {
 
     // Negative control 1 (owner, #1385): an edited frozen card fails validate.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn an_edited_frozen_card_fails_validate() {
         let r = Repo::new();
@@ -2819,6 +2900,7 @@ mod tests {
     /// first tag still records the freeze, so validate fails at each step and
     /// freeze refuses the second freeze.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn unfreezing_then_refreezing_under_a_new_tag_fails_validate() {
         let r = Repo::new();
@@ -2872,6 +2954,7 @@ mod tests {
     /// that the tag does not exist, so the unfreeze-and-refreeze route
     /// through a branch is closed too.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_branch_named_like_the_tag_does_not_anchor_a_freeze() {
         let r = Repo::new();
@@ -2910,6 +2993,7 @@ mod tests {
     /// `refs/tags/exp-1` is not the tag `exp-1`. Only the exact ref
     /// `refs/tags/exp-1` anchors the freeze.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_ref_spelled_like_the_tag_does_not_anchor_a_freeze() {
         for kind in ["branch", "tag"] {
@@ -2944,6 +3028,7 @@ mod tests {
     /// the main line, merge, and tag the merge. The card was frozen in the
     /// merge's second parent, so the tag is not on the freeze commit.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn tagging_a_merge_of_the_freeze_commit_fails_validate() {
         let r = Repo::new();
@@ -2981,6 +3066,7 @@ mod tests {
     /// An annotated tag anchors a freeze like a lightweight one, and the
     /// verdict's run-commit is the commit it points at, not the tag object.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn an_annotated_tag_is_peeled_to_its_commit() {
         let r = Repo::new();
@@ -3036,6 +3122,7 @@ mod tests {
     /// from every check. A freeze a tag records is checked whatever the
     /// artifact's type is now, and a removed card is reported too.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_retyped_or_removed_frozen_card_fails_validate() {
         let r = Repo::new();
@@ -3075,6 +3162,7 @@ mod tests {
     /// file on a case-insensitive file system) and a symbolic ref under
     /// `refs/tags/` are not the tag.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_case_variant_or_symbolic_tag_does_not_anchor_a_freeze() {
         let schema = crate::schema::Schema::merge(&[
@@ -3113,6 +3201,7 @@ mod tests {
     /// freeze: written and committed under another tag, then removed, it
     /// leaves nothing to check, and the card can still be frozen.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_frozen_block_under_another_tag_is_not_a_recorded_freeze() {
         let r = Repo::new();
@@ -3194,6 +3283,7 @@ mod tests {
     /// recorded freeze. The scan now lists files NUL-separated and parses
     /// every one.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn file_names_and_git_config_do_not_hide_a_recorded_freeze() {
         let r = Repo::new();
@@ -3219,6 +3309,7 @@ mod tests {
     /// key (`"card\x2dsha256"`) parses to the same card but escaped a
     /// literal search. Every file is parsed now, so it is a recorded freeze.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn an_escaped_frozen_key_is_still_a_recorded_freeze() {
         let r = Repo::new();
@@ -3261,6 +3352,7 @@ mod tests {
     /// a file under the sources that does not parse at a tag is an error,
     /// not a skip, and freeze refuses until it is resolved.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn the_scan_reads_only_the_sources_and_fails_closed_on_a_broken_file() {
         let r = Repo::new();
@@ -3383,6 +3475,7 @@ mod tests {
     /// (bindings.yaml) under a source path at a tag is skipped, as the
     /// loader skips it, instead of failing validate.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn non_artifact_yaml_at_a_tag_is_not_an_error() {
         let r = Repo::new();
@@ -3406,6 +3499,7 @@ mod tests {
     /// Sixth-review counterexample: a single-file source loads whatever its
     /// extension, so the scan reads it too.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_single_file_source_with_any_extension_is_scanned() {
         let r = Repo::new();
@@ -3419,6 +3513,7 @@ mod tests {
     /// after the freeze. The tag's own rivet.yaml still names the old path,
     /// so the freeze recorded there is found.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn moving_the_sources_does_not_hide_a_recorded_freeze() {
         let r = Repo::new();
@@ -3464,6 +3559,7 @@ mod tests {
     /// another tree. Git runs with --no-replace-objects, so the tag's own
     /// tree is read.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_replace_ref_does_not_change_what_a_tag_records() {
         let r = Repo::new();
@@ -3479,6 +3575,7 @@ mod tests {
     /// directory is committed under the link's target, and is read there.
     // rivet: verifies REQ-430
     #[cfg(unix)]
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_symlinked_source_directory_is_read_through_its_target() {
         let r = Repo::new();
@@ -3527,6 +3624,7 @@ mod tests {
     /// and reads the rivet.yaml that named this project there, so the old
     /// location's freeze is found.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn moving_the_project_within_the_repository_does_not_hide_a_recorded_freeze() {
         let r = Repo::new();
@@ -3573,6 +3671,7 @@ mod tests {
     /// rivet.yaml in a subdirectory of the repository); now it is at the
     /// top. The subdirectory rivet.yaml is read at the tag.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn moving_the_project_up_to_the_top_does_not_hide_a_recorded_freeze() {
         let r = Repo::new();
@@ -3621,6 +3720,7 @@ mod tests {
     /// a root YAML file that is not named rivet.yaml, does not add sources
     /// (here, sources holding a malformed file that would be an error).
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn other_projects_configs_are_not_read() {
         let r = Repo::new();
@@ -3716,6 +3816,7 @@ mod tests {
     /// link as its target path; the scan follows it to the target.
     // rivet: verifies REQ-430
     #[cfg(unix)]
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_symlinked_card_file_or_subdirectory_is_followed_at_a_tag() {
         for how in ["file", "dir", "chain"] {
@@ -3755,6 +3856,7 @@ mod tests {
     /// Eighth-review counterexample (B): a source outside the project
     /// (`../shared`) is resolved lexically to its path in the repository.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_source_outside_the_project_directory_is_scanned() {
         let r = Repo::new();
@@ -3782,6 +3884,7 @@ mod tests {
     /// Eighth-review counterexample (E): a project name YAML reads as a
     /// number is compared as its text, as a String field reads it.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_numeric_project_name_is_matched_as_text() {
         let r = Repo::new();
@@ -3832,6 +3935,7 @@ mod tests {
     /// The text prefilter: a file with neither `frozen` nor a backslash
     /// cannot hold a freeze and is not parsed; one with an escaped key is.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn only_files_that_could_hold_a_freeze_are_parsed() {
         assert_eq!(frozen_in_bytes(b"artifacts: [\n"), Ok(Vec::new()));
@@ -3857,6 +3961,7 @@ mod tests {
     /// long-running server that validates often does not collect zombies.
     // rivet: verifies REQ-430
     #[cfg(unix)]
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn dropping_the_blob_reader_reaps_its_git_process() {
         let r = Repo::new();
@@ -3881,6 +3986,7 @@ mod tests {
     /// `artifacts:` (`requirements:`) is only warned about by the loader, so
     /// at a tag it holds no freeze and is not an error.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_near_miss_key_at_a_tag_is_not_an_error() {
         let r = Repo::new();
@@ -3903,6 +4009,7 @@ mod tests {
     /// has no tags; any other git failure is an error. A tag of a blob
     /// holds no files and is skipped.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_broken_repository_fails_closed_and_a_blob_tag_is_skipped() {
         let r = Repo::new();
@@ -3960,6 +4067,7 @@ mod tests {
     /// `run-commit` must be a full sha: `HEAD` or a short sha resolves today
     /// but names a different commit once history moves (#1385 review).
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_verdict_run_commit_must_be_a_full_sha() {
         let r = Repo::new();
@@ -3981,10 +4089,14 @@ mod tests {
     }
 
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn re_freezing_or_moving_the_tag_fails_validate() {
         let r = Repo::new();
         r.commit("init");
+        // A draft tag before the freeze, listed first: it holds no freeze,
+        // and the first freeze's tag is still read as before the second.
+        r.git(&["tag", "aaa"]);
         r.freeze("exp-1");
         // Point the frozen block at a later tag, digest unchanged: the runs
         // would then come from newer code than the card was frozen with.
@@ -4048,6 +4160,7 @@ mod tests {
 
     // Negative control 2 (owner, #1385): a verdict from another commit fails.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_verdict_whose_run_commit_is_not_the_tag_fails_validate() {
         let r = Repo::new();
@@ -4067,6 +4180,7 @@ mod tests {
     }
 
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_verdict_on_an_unfrozen_card_or_with_changed_evidence_fails() {
         let r = Repo::new();
@@ -4085,6 +4199,7 @@ mod tests {
     }
 
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_changed_judge_or_missing_tag_fails_validate() {
         let r = Repo::new();
@@ -4107,6 +4222,7 @@ mod tests {
     }
 
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn freeze_refuses_an_incomplete_card_an_existing_tag_and_a_bad_tag_name() {
         let r = Repo::new();
@@ -4161,6 +4277,7 @@ mod tests {
     }
 
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn supersedes_must_name_a_frozen_card() {
         let r = Repo::new();
@@ -4182,6 +4299,7 @@ mod tests {
     }
 
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_changed_held_out_file_or_a_malformed_frozen_block_fails_validate() {
         let r = Repo::new();
@@ -4224,6 +4342,7 @@ mod tests {
     }
 
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_verdict_entry_without_path_and_sha256_or_without_evidence_fails() {
         let r = Repo::new();
@@ -4259,6 +4378,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn tag_names_and_revisions_are_checked_before_git_sees_them() {
         for ok in ["exp-1", "exp/v1.2", "a_b"] {
@@ -4289,6 +4409,7 @@ mod tests {
     }
 
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn freeze_refuses_a_non_card_and_an_unknown_id() {
         let r = Repo::new();
@@ -4330,6 +4451,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn round_trip_needs_both_the_digest_and_the_frozen_block() {
         let r = Repo::new();
@@ -4359,6 +4481,7 @@ mod tests {
     }
 
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_card_that_supersedes_a_frozen_card_validates_clean() {
         let r = Repo::new();
@@ -4378,6 +4501,7 @@ mod tests {
     }
 
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_judge_that_differs_at_the_tag_fails_validate() {
         let r = Repo::new();
@@ -4422,6 +4546,7 @@ mod tests {
     }
 
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn an_empty_evidence_list_fails_validate() {
         let r = Repo::new();
@@ -4465,6 +4590,7 @@ mod tests {
     /// That loader also reads an `artifacts:` list, so the scan covers it:
     /// unfreezing there is caught, and re-freezing is refused.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_card_in_an_stpa_yaml_source_is_scanned() {
         let r = Repo::new();
@@ -4495,6 +4621,7 @@ mod tests {
     /// A card loaded from a source the scan does not cover (here, a file
     /// outside the scope's sources) is an error, and is never frozen.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_card_outside_the_card_sources_is_refused() {
         let r = Repo::new();
@@ -4535,6 +4662,7 @@ mod tests {
     /// Ninth-review counterexample (P18): a key added to the frozen block
     /// is an edit the digests do not cover, so it is an error.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn an_extra_key_in_the_frozen_block_fails_validate() {
         let r = Repo::new();
@@ -4559,6 +4687,7 @@ mod tests {
     /// the tag's commit are missing, so checking a frozen card fails closed
     /// instead of reading "not frozen before".
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_shallow_clone_fails_closed() {
         let r = Repo::new();
@@ -4696,6 +4825,7 @@ mod tests {
     /// Tenth-review counterexample (CE1): a numeric source path at a tag
     /// (`path: 2026`) is read as its text, as the loader reads it.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_numeric_source_path_at_a_tag_is_read_as_text() {
         assert_eq!(move_then_unfreeze("2026", "2026", false), vec![UNFROZEN]);
@@ -4705,6 +4835,7 @@ mod tests {
     /// than git stores it is matched case-folded; a non-ASCII source that
     /// is matched in another Unicode normalization as well.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_source_path_in_another_case_or_normalization_is_not_a_hiding_place() {
         assert_eq!(
@@ -4730,6 +4861,7 @@ mod tests {
     /// empty or not yet created directory, which git does not store): no
     /// error, whether its name is ASCII or not.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_source_missing_at_a_tag_is_not_an_error() {
         for name in ["not-yet", "f\u{e4}lle"] {
@@ -4754,6 +4886,7 @@ mod tests {
     /// through its target, its sources relative to the link's directory.
     // rivet: verifies REQ-430
     #[cfg(unix)]
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_linked_rivet_yaml_at_a_tag_is_read_through_its_target() {
         assert_eq!(
@@ -4767,6 +4900,7 @@ mod tests {
     /// card it is no error at a tag; a card in it freezes, validates clean,
     /// and unfreezing it is caught.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn an_stpa_yaml_file_with_other_sections_is_read_at_a_tag() {
         let r = Repo::new();
@@ -4818,6 +4952,21 @@ mod tests {
         let arts = load();
         let d = validate_experiments(arts.iter(), r.root(), Some(&scope));
         assert!(errors(&d, RULE_FROZEN).is_empty(), "{d:?}");
+        // A non-card with a `frozen` field in this file (which the generic
+        // loader refuses) records no freeze.
+        let frozen = std::fs::read_to_string(&card).unwrap();
+        std::fs::write(
+            &card,
+            format!(
+                "{frozen}  - id: REL-1\n    type: requirement\n    title: r\n    status: draft\n    fields:\n      frozen: {{tag: rel-1}}\n"
+            ),
+        )
+        .unwrap();
+        r.commit("a release record");
+        r.git(&["tag", "rel-1"]);
+        let arts = load();
+        let d = validate_experiments(arts.iter(), r.root(), Some(&scope));
+        assert!(errors(&d, RULE_FROZEN).is_empty(), "{d:?}");
         std::fs::write(&card, &mixed).unwrap();
         r.commit("back to the draft");
         let arts = load();
@@ -4834,6 +4983,7 @@ mod tests {
     /// loaded file's path already starts with the root; it is not joined
     /// twice.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_relative_project_root_holds_its_own_cards() {
         let scope = ExperimentScope::of(&["artifacts"]);
@@ -4848,6 +4998,7 @@ mod tests {
     /// `:` is an error, and its diagnostics are kept unkeyed; freeze
     /// refuses such a card.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_card_id_with_a_colon_is_refused_and_its_errors_are_kept() {
         let r = Repo::new();
@@ -4897,6 +5048,7 @@ mod tests {
     /// Eleventh-review counterexample 2: an absolute source path at a tag
     /// is read under the repository; outside it, it is an error.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn an_absolute_source_path_at_a_tag_is_read_under_the_repository() {
         assert_eq!(
@@ -4918,6 +5070,7 @@ mod tests {
     /// plain YAML refuses (a repeated key in a source's config map) is read
     /// as the loader reads it.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_config_the_loader_reads_is_read_at_a_tag() {
         let extra = "    config: {note: first, note: second}\n";
@@ -4931,6 +5084,7 @@ mod tests {
     /// Eleventh-review counterexample 4: the config file's name is matched
     /// in any case, as a case-insensitive filesystem opens it.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_config_named_in_another_case_is_read_at_a_tag() {
         assert_eq!(
@@ -4942,6 +5096,7 @@ mod tests {
     /// Eleventh-review false error: a judge checked out with CRLF line
     /// endings (`core.autocrlf`) has the digest of the committed script.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_judge_checked_out_with_crlf_line_endings_still_matches() {
         assert_eq!(judge_digest(b"a\r\nb\n"), judge_digest(b"a\nb\n"));
@@ -4965,6 +5120,7 @@ mod tests {
     /// Eleventh-review false error: an artifact file the loader reads but
     /// plain YAML refuses (a repeated key in `fields`) is no error at a tag.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_file_the_loader_reads_is_no_error_at_a_tag() {
         let r = Repo::new();
@@ -5008,6 +5164,7 @@ mod tests {
     /// Twelfth-review counterexample 3: `supersedes` naming a card that is
     /// not this project's (an external's) is an error.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn supersedes_must_name_a_card_of_this_project() {
         let r = Repo::new();
@@ -5033,6 +5190,7 @@ mod tests {
     /// is read through the link at the tag, as in the checkout.
     // rivet: verifies REQ-430
     #[cfg(unix)]
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_linked_judge_is_read_through_its_link_at_the_tag() {
         let r = Repo::new();
@@ -5058,6 +5216,7 @@ mod tests {
     /// Twelfth-review false error: a card id written like a number (`0x1F`)
     /// is read at a tag with its text, as the loader reads it.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_card_id_written_like_a_number_keeps_its_text_at_a_tag() {
         let r = Repo::new();
@@ -5118,6 +5277,7 @@ mod tests {
     /// ASCII one, another non-ASCII one, or one that only extends a missing
     /// ASCII source) is not read.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn normalization_matching_reads_only_the_agreeing_paths() {
         let r = Repo::new();
@@ -5161,6 +5321,7 @@ mod tests {
     /// a link out of the repository under the sources is an error.
     // rivet: verifies REQ-430
     #[cfg(unix)]
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn an_absolute_link_is_read_under_the_repository() {
         // The card file.
@@ -5214,6 +5375,7 @@ mod tests {
     /// committed is an error; a tag whose tree holds no rivet.yaml at all
     /// is read whole, so moving the sources does not hide its freezes.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn an_uncommitted_config_is_an_error_and_a_tag_without_one_is_read_whole() {
         let r = Repo::new();
@@ -5287,6 +5449,7 @@ mod tests {
     /// Thirteenth-review counterexample 4: a card frozen in a parent of the
     /// tag commit under another file name still counts as frozen before.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_freeze_in_a_parent_under_another_file_name_counts() {
         let r = Repo::new();
@@ -5322,6 +5485,7 @@ mod tests {
     /// Thirteenth-review false error: a branch named like the tag does not
     /// block freezing; only a tag does.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_branch_named_like_the_tag_does_not_block_freeze() {
         let r = Repo::new();
@@ -5338,6 +5502,7 @@ mod tests {
     /// Thirteenth-review false error: a held-out file checked out with CRLF
     /// line endings matches the sha256 of its LF text (and its own).
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_held_out_file_with_crlf_line_endings_still_matches() {
         let r = Repo::new();
@@ -5371,6 +5536,7 @@ mod tests {
     /// Thirteenth-review false error: a card the stpa-yaml loader reads
     /// (`-1` kept as text) freezes and validates clean at its tag.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_card_read_by_the_stpa_yaml_loader_freezes_and_checks_clean() {
         let r = Repo::new();
@@ -5422,6 +5588,7 @@ mod tests {
     /// an untracked file outside the repository is not a committed config.
     // rivet: verifies REQ-430
     #[cfg(unix)]
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_config_link_that_cannot_be_followed_is_an_error() {
         let link_error = "`rivet.yaml` at tag `exp-1` is a link that cannot be followed within the repository, \
@@ -5487,6 +5654,7 @@ mod tests {
     /// Fourteenth-review counterexample: an on-disk schema may relax
     /// `judges` to many targets; a verdict still judges exactly one card.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_verdict_judging_two_cards_fails_validate() {
         let r = Repo::new();
@@ -5507,11 +5675,142 @@ mod tests {
         );
     }
 
+    /// Thirty-first-review finding 1: an artifact that is not a card, with
+    /// a `frozen` field naming a tag, records no freeze and is no copy.
+    // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
+    #[test]
+    fn a_non_card_with_a_frozen_field_is_no_freeze() {
+        for tag in ["v1.0", "exp-1"] {
+            let r = Repo::new();
+            r.commit("init");
+            r.freeze("exp-1");
+            let cards = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
+            r.write(
+                "cards.yaml",
+                &format!(
+                    "{cards}  - id: REL-1\n    type: requirement\n    title: release record\n    status: draft\n    fields:\n      frozen: {{tag: {tag}, date: \"2026-12-01\"}}\n"
+                ),
+            );
+            r.commit("a release record");
+            r.git(&["tag", "v1.0"]);
+            let d = r.validate();
+            assert!(errors(&d, RULE_FROZEN).is_empty(), "{tag}: {d:?}");
+        }
+    }
+
+    /// Thirty-first-review finding 2: a freeze squash-merged into main
+    /// makes a commit that does not descend from the freeze's tag; a later
+    /// tag on main still holds the card only as frozen, while a tag from
+    /// before the freeze may hold the draft.
+    // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
+    #[test]
+    fn a_tag_after_a_squash_merged_freeze_holds_the_card_only_as_frozen() {
+        let r = Repo::new();
+        r.commit("init");
+        r.git(&["tag", "draft"]);
+        r.git(&["checkout", "-q", "-b", "feat"]);
+        r.freeze("exp-1");
+        r.git(&["checkout", "-q", "-"]);
+        r.git(&["merge", "-q", "--squash", "feat"]);
+        r.commit("squash the freeze");
+        r.git(&["branch", "-q", "-D", "feat"]);
+        r.git(&["tag", "v1.0"]);
+        assert!(r.validate().is_empty(), "{:?}", r.validate());
+        let frozen = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
+        let edited = frozen
+            .replace("at least 20%", "at least 5%")
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("frozen:"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        r.write("cards.yaml", &edited);
+        r.commit("an edited copy");
+        r.git(&["tag", "v1.1"]);
+        r.write("cards.yaml", &frozen);
+        r.commit("restore");
+        assert_eq!(
+            errors(&r.validate(), RULE_FROZEN),
+            vec![
+                "`cards.yaml` at tag `v1.1` holds EXP-1, frozen at tag `exp-1`, changed since its freeze; \
+                 a frozen card is never edited"
+                    .to_string()
+            ]
+        );
+    }
+
+    /// Thirty-second-review finding: the digest quoted in a file the project
+    /// does not load (a report cherry-picked onto a release branch forked
+    /// before the freeze) does not make that branch's draft a changed copy.
+    // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
+    #[test]
+    fn the_digest_quoted_outside_the_card_sources_is_no_freeze() {
+        let r = Repo::new();
+        r.commit("init");
+        r.git(&["branch", "rel2"]);
+        r.freeze("exp-1");
+        let frozen = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
+        // The 64 hex characters after the `card-sha256` key.
+        let rest = &frozen[frozen.find("card-sha256").unwrap() + "card-sha256".len()..];
+        let start = rest.find(|c: char| c.is_ascii_hexdigit()).unwrap();
+        let digest = rest[start..start + 64].to_string();
+        assert!(digest.chars().all(|c| c.is_ascii_hexdigit()), "{digest}");
+        std::fs::create_dir_all(r.root().join("docs")).unwrap();
+        r.write("docs/report.txt", &format!("frozen card digest {digest}\n"));
+        let report = r.commit("a report quoting the digest");
+        r.git(&["checkout", "-q", "rel2"]);
+        r.git(&["cherry-pick", &report]);
+        r.git(&["tag", "rel-2.1"]);
+        r.git(&["checkout", "-q", "-"]);
+        assert!(r.validate().is_empty(), "{:?}", r.validate());
+    }
+
+    /// Twenty-eighth-review counterexample: an on-disk schema may make
+    /// `judges` and `judge-output` optional; a verdict with no card, or with
+    /// no judge output, still fails, whatever the schema says.
+    // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
+    #[test]
+    fn a_verdict_without_a_card_or_judge_output_fails_whatever_the_schema() {
+        let r = Repo::new();
+        r.commit("init");
+        let tagged = r.freeze("exp-1");
+        r.verdict(&tagged);
+        let v = std::fs::read_to_string(r.root().join("verdicts.yaml")).unwrap();
+        r.write(
+            "verdicts.yaml",
+            &v.replace(
+                "    links:\n      - type: judges\n        target: EXP-1\n",
+                "",
+            )
+            .replace(&tagged, "0000000000000000000000000000000000000000"),
+        );
+        assert_eq!(
+            errors(&r.validate(), RULE_VERDICT),
+            vec!["judges no card; a verdict judges exactly one".to_string()]
+        );
+        r.write(
+            "verdicts.yaml",
+            &v.lines()
+                .filter(|l| !l.contains("judge-output"))
+                .map(|l| format!("{l}\n"))
+                .collect::<String>(),
+        );
+        assert_eq!(
+            errors(&r.validate(), RULE_VERDICT),
+            vec!["`judge-output`: is missing".to_string()]
+        );
+    }
+
     /// Fifteenth-review counterexample: a freeze committed with a rivet.yaml
     /// that does not name the card's source would be lost once the sources
     /// move. freeze refuses a config that is not committed as it is, and a
     /// freeze not found through its tag's config fails validate at once.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_freeze_must_be_found_through_the_config_committed_with_its_tag() {
         let config = |srcs: &str| format!("project:\n  name: p\nsources:\n{srcs}");
@@ -5567,6 +5866,7 @@ mod tests {
     /// Fifteenth-review weak spots: held-out data needs its sha256, and a
     /// verdict value is one of the four.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn held_out_needs_a_sha256_and_a_verdict_one_of_four_values() {
         let mut card = parse_generic_yaml_card(CARD);
@@ -5607,6 +5907,7 @@ mod tests {
     /// stpa-yaml loader reads (a later top-level key, with `fields:` holding
     /// a non-block) is still a recorded freeze.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_freeze_either_loader_reads_is_recorded() {
         let r = Repo::new();
@@ -5654,6 +5955,7 @@ mod tests {
     /// file (which overlapping sources would not report as a duplicate id)
     /// is an error.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_frozen_card_is_one_entry_in_its_file() {
         let r = Repo::new();
@@ -5685,6 +5987,7 @@ mod tests {
     /// before the freeze commit, when the tag cannot exist yet. A freeze not
     /// committed yet warns; once committed, a missing tag is an error.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_freeze_not_committed_yet_only_warns_that_its_tag_is_missing() {
         let r = Repo::new();
@@ -5718,6 +6021,7 @@ mod tests {
     /// project is found at a tag only by its path, so moving it hid its
     /// freezes. An empty name is an error, and freeze refuses it.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn an_empty_project_name_is_refused() {
         let r = Repo::new();
@@ -5755,6 +6059,7 @@ mod tests {
     /// Seventeenth-review counterexample: a card with no source file (a
     /// reqif source sets none) is not in a card source.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_card_with_no_source_file_is_not_in_a_card_source() {
         let r = Repo::new();
@@ -5777,6 +6082,7 @@ mod tests {
     /// Seventeenth-review false error: a tag name git refuses would freeze
     /// a card that can never be tagged; freeze refuses it.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn freeze_refuses_a_tag_name_git_refuses() {
         let r = Repo::new();
@@ -5855,6 +6161,7 @@ mod tests {
     /// key at a tag is still a recorded freeze, so removing it is caught
     /// and the card is not frozen again.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_malformed_frozen_block_at_a_tag_is_recorded() {
         let r = Repo::new();
@@ -5897,6 +6204,7 @@ mod tests {
     /// holds a file that does not parse, whether the card was frozen there
     /// cannot be known; that is an error, not a pass.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn an_unreadable_parent_fails_the_frozen_before_check() {
         let r = Repo::new();
@@ -5931,6 +6239,7 @@ mod tests {
     /// repository to a file the loader does not read is no error.
     // rivet: verifies REQ-430
     #[cfg(unix)]
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn freeze_needs_the_judge_at_head_and_a_non_yaml_link_out_is_no_error() {
         let outside = tempfile::tempdir().unwrap();
@@ -5985,6 +6294,7 @@ mod tests {
     /// loader and A to the stpa-yaml one; a generic-yaml project's tag that
     /// pre-registers B does not pass for a card frozen with A.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn the_card_at_the_tag_is_read_by_its_own_loader() {
         let r = Repo::new();
@@ -6028,6 +6338,7 @@ mod tests {
     /// beside it makes the generic loader reject the file, not the
     /// stpa-yaml one.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_card_its_own_loader_cannot_read_at_the_tag_fails() {
         let r = Repo::new();
@@ -6060,6 +6371,7 @@ mod tests {
     /// approved card without a description warns for good (adding one
     /// would edit the frozen card), so freeze refuses it.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn freeze_refuses_a_card_without_a_description() {
         let r = Repo::new();
@@ -6093,6 +6405,7 @@ mod tests {
     /// key, bytes that are not UTF-8) holds no card it loads there, however
     /// the rest of the file reads.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_tag_file_the_generic_loader_refuses_holds_no_card() {
         for extra in [b"version: 1\n".to_vec(), b"# r\xe9sum\xe9\n".to_vec()] {
@@ -6128,6 +6441,7 @@ mod tests {
     /// Twenty-first-review weak spot: the verdict value is matched as
     /// written; `keep ` with a trailing space is not `keep`.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_verdict_value_is_matched_as_written() {
         let r = Repo::new();
@@ -6148,6 +6462,7 @@ mod tests {
     /// The generic loader refuses a file over 10 MiB, so at the tag such a
     /// file holds no card it loads; one of exactly 10 MiB is read.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn the_generic_size_limit_applies_at_the_tag() {
         const LIMIT: usize = 10 * 1024 * 1024; // the generic loader's, as a literal
@@ -6187,6 +6502,7 @@ mod tests {
     /// card the store could load instead of the frozen one: an error, even
     /// once the working tree has one entry again.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_second_entry_for_the_card_at_the_tag_fails() {
         for other_file in [false, true] {
@@ -6232,6 +6548,7 @@ mod tests {
     /// read (under a custom section rather than an `artifacts:` list) is
     /// refused by freeze with that reason, not a failed round trip.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn freeze_refuses_a_card_outside_an_artifacts_list_with_that_reason() {
         let r = Repo::new();
@@ -6263,6 +6580,7 @@ mod tests {
     /// does not hide the freeze (#1387's PR-diff mutation job found this
     /// fallback untested).
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_config_only_plain_yaml_reads_is_still_read_at_a_tag() {
         let extra = "    config: 5\n";
@@ -6305,6 +6623,7 @@ mod tests {
     /// reqif source at the tag (read after the card's file, so the store
     /// keeps it) is a second entry in the project the tag loads.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_second_entry_in_another_source_format_at_the_tag_fails() {
         use crate::adapter::Adapter;
@@ -6353,6 +6672,7 @@ mod tests {
     /// renamed to the card's id at the tag (the project's own schema maps
     /// `losses:`) is a second entry the tag loads.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_second_entry_in_a_schema_section_at_the_tag_fails() {
         let r = Repo::new();
@@ -6392,6 +6712,7 @@ mod tests {
     /// frozen card edited (its frozen block kept) is an error, though the
     /// working tree has the frozen card again.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_later_tag_holding_the_card_edited_fails() {
         let r = Repo::new();
@@ -6417,6 +6738,7 @@ mod tests {
     /// does not descend into subdirectories, so a draft copy of the card in
     /// one is not a second entry.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_copy_the_loader_does_not_read_is_no_second_entry() {
         let r = Repo::new();
@@ -6448,6 +6770,7 @@ mod tests {
     /// verdict's card may be outside the view; that is not "another
     /// project's card".
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_verdict_in_a_partial_view_is_not_charged_with_a_foreign_card() {
         let r = Repo::new();
@@ -6486,6 +6809,7 @@ mod tests {
     /// At the tag the project is the one at its current path; a sibling
     /// project's rivet.yaml, which sorts first, is not it.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn the_project_at_the_tag_is_the_one_at_its_path() {
         let sibling =
@@ -6508,6 +6832,7 @@ mod tests {
     /// to the generic loader, as text to the stpa-yaml one) is not "changed
     /// since its freeze" at a later tag: one reading matches.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_card_two_loaders_read_differently_is_not_stale_at_a_later_tag() {
         let r = Repo::new();
@@ -6538,6 +6863,7 @@ mod tests {
     /// In a partial view a superseded card may be outside the view; that is
     /// not "another project's card" either.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn supersedes_in_a_partial_view_is_not_charged_with_a_foreign_card() {
         let r = Repo::new();
@@ -6565,6 +6891,7 @@ mod tests {
     /// removed from the index) holds no project where the project is: an
     /// error saying so.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_tag_without_the_projects_config_fails() {
         let r = Repo::new();
@@ -6597,6 +6924,7 @@ mod tests {
     /// A card carrying another card's frozen block under its own id is
     /// not that frozen card: at a later tag it counts as changed.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_copied_frozen_block_under_another_id_is_stale() {
         let r = Repo::new();
@@ -6655,6 +6983,7 @@ mod tests {
     /// Twenty-fourth-review counterexample 1: an absolute source path is
     /// read in the checkout of the tag, not in the working tree.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn an_absolute_source_is_read_from_the_tag() {
         let r = Repo::new();
@@ -6679,6 +7008,7 @@ mod tests {
     /// an absolute path is read in the checkout of the tag.
     // rivet: verifies REQ-430
     #[cfg(unix)]
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn an_absolutely_linked_source_is_read_from_the_tag() {
         let r = Repo::new();
@@ -6702,6 +7032,7 @@ mod tests {
     /// Twenty-fourth-review side effect: the tag is written from raw blobs,
     /// so no filter runs (here one that would fail, as LFS does offline).
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn no_filter_runs_when_the_tag_is_loaded() {
         let r = Repo::new();
@@ -6724,6 +7055,7 @@ mod tests {
     /// trips the loader).
     // rivet: verifies REQ-430
     #[cfg(unix)]
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_relative_link_out_of_the_repository_is_not_followed_at_the_tag() {
         let r = Repo::new();
@@ -6737,6 +7069,7 @@ mod tests {
     /// Tree entry paths that could leave the copy are refused before any
     /// write (a crafted tree object can carry them; git's checkout refuses
     /// them too).
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn unsafe_tree_paths_are_refused() {
         for ok in [
@@ -6766,6 +7099,7 @@ mod tests {
 
     /// A file is never written through a link the copy already holds.
     #[cfg(unix)]
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_file_is_not_written_through_a_link_in_the_copy() {
         let r = Repo::new();
@@ -6793,6 +7127,7 @@ mod tests {
     /// schemas directory this run uses (`--schemas` included), so a schema
     /// that lives only there loads at the tag too.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn the_tag_is_loaded_with_this_runs_schemas() {
         let outside = tempfile::tempdir().unwrap();
@@ -6839,6 +7174,7 @@ mod tests {
     /// not vary by variant (an overlay would carry a value the checks never
     /// read).
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_verdict_field_varied_by_variant_fails() {
         let r = Repo::new();
@@ -6866,6 +7202,7 @@ mod tests {
     /// copy whose frozen block was rewritten (a fresh digest, or an extra
     /// key) still names the earlier freeze; it must be that freeze.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_later_tag_holding_a_rewritten_freeze_fails() {
         for rewrite in ["digest", "malformed", "block only"] {
@@ -6929,6 +7266,7 @@ mod tests {
     /// path; a judge reached through a linked directory freezes and checks
     /// clean.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn freeze_refuses_no_informs_and_a_clashing_tag_and_reads_a_linked_judge_dir() {
         let r = Repo::new();
@@ -6987,6 +7325,7 @@ mod tests {
     /// A link chain of 16 is followed to its file; one more, or a cycle, is
     /// refused instead of looping.
     #[cfg(unix)]
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn links_are_followed_up_to_sixteen() {
         let r = Repo::new();
@@ -7011,6 +7350,7 @@ mod tests {
     /// A copy at a later tag whose frozen key is written escaped (no
     /// literal "frozen" in the file) is still compared with the freeze.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn an_escaped_copy_at_a_later_tag_is_checked() {
         let r = Repo::new();
@@ -7042,22 +7382,27 @@ mod tests {
     /// edited copy with its block removed, or renamed to a tag never made.
     /// A tag before the freeze may still hold the draft.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_later_tag_holding_an_edited_copy_without_its_block_fails() {
-        for rewrite in ["drop", "rename"] {
+        for rewrite in ["drop", "rename", "escaped"] {
             let r = Repo::new();
             r.commit("init");
             r.git(&["tag", "draft"]);
             r.freeze("exp-1");
             let frozen = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
             let edited = frozen.replace("at least 20%", "at least 5%");
+            let dropped = edited
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("frozen:"))
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
             let copy = if rewrite == "drop" {
-                edited
-                    .lines()
-                    .filter(|l| !l.trim_start().starts_with("frozen:"))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-                    + "\n"
+                dropped
+            } else if rewrite == "escaped" {
+                // The id written with an escape: the file holds no `EXP-1`.
+                dropped.replace("- id: EXP-1", "- id: \"EXP\\x2D1\"")
             } else {
                 edited.replace("tag: \"exp-1\"", "tag: \"exp-9\"")
             };
@@ -7083,6 +7428,7 @@ mod tests {
     /// Twenty-seventh-review finding 2: a project schema removed after the
     /// freeze is read from the copy committed with the tag.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_schema_removed_after_the_freeze_is_read_from_the_tag() {
         let r = Repo::new();
@@ -7117,21 +7463,56 @@ mod tests {
     /// a tag git cannot place after or before the freeze (one naming a
     /// tree) is reported, not passed.
     // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_later_tag_holding_the_freeze_is_clean_and_an_unplaceable_tag_is_reported() {
         let r = Repo::new();
         r.commit("init");
+        // A draft from before the freeze: placed, and no error, beside the
+        // tags git cannot place.
+        r.git(&["tag", "draft"]);
         r.freeze("exp-1");
         r.write("notes.txt", "later work\n");
         r.commit("later work");
         r.git(&["tag", "v2"]);
         assert!(r.validate().is_empty(), "{:?}", r.validate());
+        // A tree holding the freeze unchanged, or no card at all, is clean.
         r.git(&["tag", "tree-tag", "HEAD^{tree}"]);
-        let e = errors(&r.validate(), RULE_FROZEN);
-        assert_eq!(e.len(), 1, "{e:?}");
-        assert!(
-            e[0].starts_with("cannot tell whether tag `tree-tag` comes after tag `exp-1`, so its copy of EXP-1 cannot be checked"),
-            "{e:?}"
-        );
+        assert!(r.validate().is_empty(), "{:?}", r.validate());
+        std::fs::create_dir_all(r.root().join("sub")).unwrap();
+        r.write("sub/notes.txt", "no card here\n");
+        r.commit("a subdirectory");
+        r.git(&["tag", "cardless-tree", "HEAD:sub"]);
+        assert!(r.validate().is_empty(), "{:?}", r.validate());
+        // A tree holding an edited copy is reported: with its block, as a
+        // changed freeze; without it, as a copy that cannot be placed.
+        let cards = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
+        let edited = cards.replace("at least 20%", "at least 5%");
+        let dropped = edited
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("frozen:"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        for (copy, want) in [
+            (
+                &edited,
+                "`cards.yaml` at tag `edited-tree` holds EXP-1, frozen at tag `exp-1`, changed since its freeze",
+            ),
+            (
+                &dropped,
+                "cannot tell whether tag `edited-tree` comes after tag `exp-1`, so its copy of EXP-1 in `cards.yaml`, which is not the freeze, cannot be checked",
+            ),
+        ] {
+            r.write("cards.yaml", copy);
+            r.git(&["add", "cards.yaml"]);
+            let tree = r.git(&["write-tree"]);
+            r.git(&["tag", "-f", "edited-tree", &tree]);
+            r.git(&["reset", "-q"]);
+            r.git(&["checkout", "-q", "--", "cards.yaml"]);
+            let e = errors(&r.validate(), RULE_FROZEN);
+            assert_eq!(e.len(), 1, "{e:?}");
+            assert!(e[0].starts_with(want), "{e:?}");
+        }
     }
 }
