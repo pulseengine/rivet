@@ -149,8 +149,9 @@ From then on `rivet validate` reports `experiment-frozen` errors when:
   neither);
 - a tag whose commit comes after a freeze's tag holds that card in any
   other form than the freeze (block removed or renamed, or card edited);
-  a tag whose history holds the recorded digest (the freeze reached it by
-  a squash or a rebase) also comes after it, unless the freeze's tag
+  a tag whose history holds the recorded digest in the files the project
+  loads there (the freeze reached it by a squash or a rebase) also comes
+  after it, unless the freeze's tag
   descends from it; a tag from before the freeze may hold the draft, and a tag git cannot
   place before or after it (one naming a tree) is reported when it holds
   the card in any other form than the freeze;

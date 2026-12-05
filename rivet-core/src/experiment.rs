@@ -999,15 +999,22 @@ impl<'r> TagScan<'r> {
                                         git(self.root, &["merge-base", "--is-ancestor", object, at])
                                             .is_ok()
                                     });
+                                // Only the files this project loads at the
+                                // tag: a digest quoted elsewhere (a report,
+                                // a changelog, another project) is no freeze.
                                 let pickaxe = format!("-S{}", r.frozen.card_sha256);
+                                let specs: Vec<String> = loaded
+                                    .iter()
+                                    .map(|(_, p)| format!(":(top,literal){p}"))
+                                    .collect();
                                 let f = if before {
                                     Ok(false)
                                 } else {
-                                    git(
-                                        self.root,
-                                        &["log", "-1", "--format=%H", &pickaxe, object, "--"],
-                                    )
-                                    .map(|o| !String::from_utf8_lossy(&o).trim().is_empty())
+                                    let mut args =
+                                        vec!["log", "-1", "--format=%H", &pickaxe, object, "--"];
+                                    args.extend(specs.iter().map(String::as_str));
+                                    git(self.root, &args)
+                                        .map(|o| !String::from_utf8_lossy(&o).trim().is_empty())
                                 };
                                 digest_in_history.push((pair, f.clone()));
                                 f
@@ -5732,6 +5739,33 @@ mod tests {
                     .to_string()
             ]
         );
+    }
+
+    /// Thirty-second-review finding: the digest quoted in a file the project
+    /// does not load (a report cherry-picked onto a release branch forked
+    /// before the freeze) does not make that branch's draft a changed copy.
+    // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
+    #[test]
+    fn the_digest_quoted_outside_the_card_sources_is_no_freeze() {
+        let r = Repo::new();
+        r.commit("init");
+        r.git(&["branch", "rel2"]);
+        r.freeze("exp-1");
+        let frozen = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
+        // The 64 hex characters after the `card-sha256` key.
+        let rest = &frozen[frozen.find("card-sha256").unwrap() + "card-sha256".len()..];
+        let start = rest.find(|c: char| c.is_ascii_hexdigit()).unwrap();
+        let digest = rest[start..start + 64].to_string();
+        assert!(digest.chars().all(|c| c.is_ascii_hexdigit()), "{digest}");
+        std::fs::create_dir_all(r.root().join("docs")).unwrap();
+        r.write("docs/report.txt", &format!("frozen card digest {digest}\n"));
+        let report = r.commit("a report quoting the digest");
+        r.git(&["checkout", "-q", "rel2"]);
+        r.git(&["cherry-pick", &report]);
+        r.git(&["tag", "rel-2.1"]);
+        r.git(&["checkout", "-q", "-"]);
+        assert!(r.validate().is_empty(), "{:?}", r.validate());
     }
 
     /// Twenty-eighth-review counterexample: an on-disk schema may make
