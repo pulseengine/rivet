@@ -115,8 +115,10 @@ From then on `rivet validate` reports `experiment-frozen` errors when:
   frozen cards needs the full history (for actions/checkout,
   `fetch-depth: 0`). Git runs without
   replace objects, so `git replace` does not change what a tag shows. This
-  scan runs only when the project loads the `experiment` schema and
-  validates the whole project (not a variant view, nor a `--baseline` that
+  scan runs only when the project uses experiments (`rivet.yaml` names the
+  `experiment` schema, the loaded schema declares either experiment type,
+  or one of the project's own artifacts has one; an external's cards do
+  not count) and validates the whole project (not a variant view, nor a `--baseline` that
   selects part of it; an unknown baseline name selects the whole project,
   so the scan runs); each
   tagged commit costs one tree listing, and each distinct file version is

@@ -4407,13 +4407,18 @@ fn run_validation(cli: &Cli, opts: &ValidateOptions<'_>) -> Result<ValidationRun
         rivet_core::experiment::CARD_TYPE,
         rivet_core::experiment::VERDICT_TYPE,
     ];
-    let experiments_in_use = experiment_types
-        .iter()
-        .any(|t| schema.artifact_type(t).is_some())
+    // The project uses experiments when it names the experiment schema,
+    // when its schema declares either type, or when one of its own
+    // artifacts has one. An external's cards are its project's to check.
+    let experiments_in_use = config.project.schemas.iter().any(|s| s == "experiment")
+        || experiment_types
+            .iter()
+            .any(|t| schema.artifact_type(t).is_some())
         || whole_store
             .as_ref()
             .unwrap_or(&store)
             .iter()
+            .filter(|a| !is_external(a))
             .any(|a| experiment_types.contains(&a.artifact_type.as_str()));
     diagnostics.extend(rivet_core::experiment::validate_experiments_with_schemas(
         whole_store
@@ -4426,8 +4431,9 @@ fn run_validation(cli: &Cli, opts: &ValidateOptions<'_>) -> Result<ValidationRun
         // recorded freeze outside it would read as a removed card. A
         // baseline that holds every artifact (an unknown name, or none
         // defined) is the whole project, and is checked as one. Either
-        // experiment type in the schema or the store opts in: a schema on
-        // disk that drops the card type must not leave verdicts unchecked.
+        // experiment type, or the experiment schema named in rivet.yaml,
+        // opts in: a schema on disk that drops the types must not leave
+        // cards and verdicts unchecked.
         (experiments_in_use && variant_scope_name.is_none() && store.len() == unscoped_len)
             .then_some(&experiment_scope),
         Some(&schemas_dir),
