@@ -909,13 +909,21 @@ impl<'r> TagScan<'r> {
         // A tag whose commit descends from a freeze's tag holds that card
         // only as the freeze: with its block (none removed or renamed) and
         // the recorded digest. A tag that does not descend from it may hold
-        // the draft from before the freeze. A tag git cannot place (one
-        // naming a tree) is reported only when it holds a copy that is not
-        // the freeze.
+        // the draft from before the freeze, unless its own history holds
+        // the recorded digest (the freeze reached it by a squash or a
+        // rebase, which makes a commit that does not descend from the tag).
+        // A tag git cannot place (one naming a tree) is reported only when
+        // it holds a copy that is not the freeze.
+        enum Place {
+            After,
+            Unrelated,
+            Unplaced(String),
+        }
         type Placed = Result<bool, String>;
+        let mut digest_in_history: Vec<((String, String), Result<bool, String>)> = Vec::new();
         let mut descends: Vec<((String, String), Placed)> = Vec::new();
         for (tag, object, loaded) in &held {
-            let after: Vec<(&Recorded, Option<String>)> = out
+            let after: Vec<(&Recorded, Place)> = out
                 .iter()
                 .filter(|r| r.frozen.tag != *tag)
                 .filter_map(|r| {
@@ -936,11 +944,11 @@ impl<'r> TagScan<'r> {
                             d
                         }
                     };
-                    match placed {
-                        Ok(true) => Some((r, None)),
-                        Ok(false) => None,
-                        Err(e) => Some((r, Some(e))),
-                    }
+                    Some(match placed {
+                        Ok(true) => (r, Place::After),
+                        Ok(false) => (r, Place::Unrelated),
+                        Err(e) => (r, Place::Unplaced(e)),
+                    })
                 })
                 .collect();
             if after.is_empty() {
@@ -953,8 +961,14 @@ impl<'r> TagScan<'r> {
                 let Ok(text) = String::from_utf8(bytes) else {
                     continue;
                 };
+                // An id is written as its text, or escaped inside a
+                // double-quoted scalar, which needs a backslash.
+                if !text.contains('\\') && !after.iter().any(|(r, _)| text.contains(r.id.as_str()))
+                {
+                    continue;
+                }
                 let readings = card_readings(&text);
-                for (r, unplaced) in &after {
+                for (r, place) in &after {
                     let mine: Vec<&Artifact> = readings.iter().filter(|a| a.id == r.id).collect();
                     if mine.is_empty() {
                         continue;
@@ -970,18 +984,58 @@ impl<'r> TagScan<'r> {
                     if intact {
                         continue;
                     }
+                    let mut history_error = None;
+                    if let Place::Unrelated = place {
+                        let pair = (object.clone(), r.frozen.card_sha256.clone());
+                        let found = match digest_in_history.iter().find(|(p, _)| *p == pair) {
+                            Some((_, f)) => f.clone(),
+                            None => {
+                                // A tag the freeze's tag descends from comes
+                                // before it, whatever its history holds.
+                                let before = tag_objects
+                                    .iter()
+                                    .find(|(t, _)| *t == r.frozen.tag)
+                                    .is_some_and(|(_, at)| {
+                                        git(self.root, &["merge-base", "--is-ancestor", object, at])
+                                            .is_ok()
+                                    });
+                                let pickaxe = format!("-S{}", r.frozen.card_sha256);
+                                let f = if before {
+                                    Ok(false)
+                                } else {
+                                    git(
+                                        self.root,
+                                        &["log", "-1", "--format=%H", &pickaxe, object, "--"],
+                                    )
+                                    .map(|o| !String::from_utf8_lossy(&o).trim().is_empty())
+                                };
+                                digest_in_history.push((pair, f.clone()));
+                                f
+                            }
+                        };
+                        match found {
+                            Ok(false) => continue,
+                            Ok(true) => {}
+                            Err(e) => history_error = Some(e),
+                        }
+                    }
                     let key = format!("copy {oid} {}", r.id);
                     if seen_errors.contains(&key) {
                         continue;
                     }
                     seen_errors.push(key);
-                    errors.push(match unplaced {
-                        None => format!(
+                    errors.push(match (place, history_error) {
+                        (_, Some(e)) => format!(
+                            "cannot read the history of tag `{tag}`, so its copy of {} in `{path}`, \
+                             which is not the freeze, cannot be checked: {e}",
+                            r.id
+                        ),
+                        (Place::After | Place::Unrelated, None) => format!(
                             "`{path}` at tag `{tag}` holds {}, frozen at tag `{}`, changed since its freeze; \
                              a frozen card is never edited",
                             r.id, r.frozen.tag
                         ),
-                        Some(e) => format!(
+                        (Place::Unplaced(e), None) => format!(
                             "cannot tell whether tag `{tag}` comes after tag `{}`, so its copy of {} in `{path}`, \
                              which is not the freeze, cannot be checked: {e}",
                             r.frozen.tag, r.id
@@ -1616,6 +1670,7 @@ fn frozen_in_bytes(bytes: &[u8]) -> Result<Vec<(String, Frozen)>, String> {
             .artifacts
             .into_iter()
             .map(|sa| sa.artifact)
+            .filter(|a| a.artifact_type == CARD_TYPE)
         {
             if let Some(f) = a.fields.get(FROZEN_FIELD).and_then(recorded_freeze) {
                 let entry = (a.id, f);
@@ -1650,7 +1705,7 @@ fn card_readings(text: &str) -> Vec<Artifact> {
 fn freeze_copies(text: &str) -> Vec<(String, Frozen, Vec<String>)> {
     let readings = card_readings(text);
     let mut out: Vec<(String, Frozen, Vec<String>)> = Vec::new();
-    for a in &readings {
+    for a in readings.iter().filter(|a| a.artifact_type == CARD_TYPE) {
         let Some(f) = a.fields.get(FROZEN_FIELD).and_then(recorded_freeze) else {
             continue;
         };
@@ -1670,6 +1725,7 @@ fn generic_freezes(text: &str) -> Result<Vec<(String, Frozen)>, String> {
     if let Ok(arts) = crate::formats::generic::parse_generic_yaml(text, None) {
         return Ok(arts
             .into_iter()
+            .filter(|a| a.artifact_type == CARD_TYPE)
             .filter_map(|a| {
                 let f = a.fields.get(FROZEN_FIELD).and_then(recorded_freeze)?;
                 Some((a.id, f))
@@ -1689,6 +1745,7 @@ fn generic_freezes(text: &str) -> Result<Vec<(String, Frozen)>, String> {
     // (the loaders merge it into fields; `fields:` wins).
     Ok(items
         .iter()
+        .filter(|item| item.get("type").map(scalar_text).as_deref() == Some(CARD_TYPE))
         .filter_map(|item| {
             let id = item.get("id").map(scalar_text)?;
             let block = item
@@ -4030,6 +4087,9 @@ mod tests {
     fn re_freezing_or_moving_the_tag_fails_validate() {
         let r = Repo::new();
         r.commit("init");
+        // A draft tag before the freeze, listed first: it holds no freeze,
+        // and the first freeze's tag is still read as before the second.
+        r.git(&["tag", "aaa"]);
         r.freeze("exp-1");
         // Point the frozen block at a later tag, digest unchanged: the runs
         // would then come from newer code than the card was frozen with.
@@ -4885,6 +4945,21 @@ mod tests {
         let arts = load();
         let d = validate_experiments(arts.iter(), r.root(), Some(&scope));
         assert!(errors(&d, RULE_FROZEN).is_empty(), "{d:?}");
+        // A non-card with a `frozen` field in this file (which the generic
+        // loader refuses) records no freeze.
+        let frozen = std::fs::read_to_string(&card).unwrap();
+        std::fs::write(
+            &card,
+            format!(
+                "{frozen}  - id: REL-1\n    type: requirement\n    title: r\n    status: draft\n    fields:\n      frozen: {{tag: rel-1}}\n"
+            ),
+        )
+        .unwrap();
+        r.commit("a release record");
+        r.git(&["tag", "rel-1"]);
+        let arts = load();
+        let d = validate_experiments(arts.iter(), r.root(), Some(&scope));
+        assert!(errors(&d, RULE_FROZEN).is_empty(), "{d:?}");
         std::fs::write(&card, &mixed).unwrap();
         r.commit("back to the draft");
         let arts = load();
@@ -5590,6 +5665,72 @@ mod tests {
         assert_eq!(
             errors(&r.validate(), RULE_VERDICT),
             vec!["judges 2 cards; a verdict judges exactly one".to_string()]
+        );
+    }
+
+    /// Thirty-first-review finding 1: an artifact that is not a card, with
+    /// a `frozen` field naming a tag, records no freeze and is no copy.
+    // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
+    #[test]
+    fn a_non_card_with_a_frozen_field_is_no_freeze() {
+        for tag in ["v1.0", "exp-1"] {
+            let r = Repo::new();
+            r.commit("init");
+            r.freeze("exp-1");
+            let cards = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
+            r.write(
+                "cards.yaml",
+                &format!(
+                    "{cards}  - id: REL-1\n    type: requirement\n    title: release record\n    status: draft\n    fields:\n      frozen: {{tag: {tag}, date: \"2026-12-01\"}}\n"
+                ),
+            );
+            r.commit("a release record");
+            r.git(&["tag", "v1.0"]);
+            let d = r.validate();
+            assert!(errors(&d, RULE_FROZEN).is_empty(), "{tag}: {d:?}");
+        }
+    }
+
+    /// Thirty-first-review finding 2: a freeze squash-merged into main
+    /// makes a commit that does not descend from the freeze's tag; a later
+    /// tag on main still holds the card only as frozen, while a tag from
+    /// before the freeze may hold the draft.
+    // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
+    #[test]
+    fn a_tag_after_a_squash_merged_freeze_holds_the_card_only_as_frozen() {
+        let r = Repo::new();
+        r.commit("init");
+        r.git(&["tag", "draft"]);
+        r.git(&["checkout", "-q", "-b", "feat"]);
+        r.freeze("exp-1");
+        r.git(&["checkout", "-q", "-"]);
+        r.git(&["merge", "-q", "--squash", "feat"]);
+        r.commit("squash the freeze");
+        r.git(&["branch", "-q", "-D", "feat"]);
+        r.git(&["tag", "v1.0"]);
+        assert!(r.validate().is_empty(), "{:?}", r.validate());
+        let frozen = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
+        let edited = frozen
+            .replace("at least 20%", "at least 5%")
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("frozen:"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        r.write("cards.yaml", &edited);
+        r.commit("an edited copy");
+        r.git(&["tag", "v1.1"]);
+        r.write("cards.yaml", &frozen);
+        r.commit("restore");
+        assert_eq!(
+            errors(&r.validate(), RULE_FROZEN),
+            vec![
+                "`cards.yaml` at tag `v1.1` holds EXP-1, frozen at tag `exp-1`, changed since its freeze; \
+                 a frozen card is never edited"
+                    .to_string()
+            ]
         );
     }
 
@@ -7210,20 +7351,24 @@ mod tests {
     #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
     #[test]
     fn a_later_tag_holding_an_edited_copy_without_its_block_fails() {
-        for rewrite in ["drop", "rename"] {
+        for rewrite in ["drop", "rename", "escaped"] {
             let r = Repo::new();
             r.commit("init");
             r.git(&["tag", "draft"]);
             r.freeze("exp-1");
             let frozen = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
             let edited = frozen.replace("at least 20%", "at least 5%");
+            let dropped = edited
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("frozen:"))
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
             let copy = if rewrite == "drop" {
-                edited
-                    .lines()
-                    .filter(|l| !l.trim_start().starts_with("frozen:"))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-                    + "\n"
+                dropped
+            } else if rewrite == "escaped" {
+                // The id written with an escape: the file holds no `EXP-1`.
+                dropped.replace("- id: EXP-1", "- id: \"EXP\\x2D1\"")
             } else {
                 edited.replace("tag: \"exp-1\"", "tag: \"exp-9\"")
             };
@@ -7289,6 +7434,9 @@ mod tests {
     fn a_later_tag_holding_the_freeze_is_clean_and_an_unplaceable_tag_is_reported() {
         let r = Repo::new();
         r.commit("init");
+        // A draft from before the freeze: placed, and no error, beside the
+        // tags git cannot place.
+        r.git(&["tag", "draft"]);
         r.freeze("exp-1");
         r.write("notes.txt", "later work\n");
         r.commit("later work");
