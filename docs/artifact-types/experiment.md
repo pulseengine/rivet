@@ -144,10 +144,12 @@ From then on `rivet validate` reports `experiment-frozen` errors when:
   freeze or counts as a copy: another artifact with a `frozen` field is
   neither);
 - a tag whose commit comes after a freeze's tag holds that card in any
-  other form than the freeze (block removed or renamed, or card edited);
-  a tag whose history holds the recorded digest in the files the project
-  loads there (the freeze reached it by a squash or a rebase) also comes
-  after it, unless the freeze's tag
+  other form than the freeze (block removed or renamed, card edited, or a
+  second entry for it in the same file), or its card sources do not hold
+  the card at all (removed, or moved to another kind of source);
+  a tag whose history holds a commit whose copy of the card's file holds
+  the card with the recorded frozen block (the freeze reached it by a
+  squash or a rebase) also comes after it, unless the freeze's tag
   descends from it; a tag from before the freeze may hold the draft, and a tag git cannot
   place before or after it (one naming a tree) is reported when it holds
   the card in any other form than the freeze;
