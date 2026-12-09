@@ -574,3 +574,222 @@ fn a_verdict_is_checked_under_a_baseline() {
         "{errs:?}"
     );
 }
+
+/// A schema on disk that drops the card type still leaves verdicts checked
+/// against the whole project: a verdict judging a requirement, with a
+/// run-commit that names no commit, fails (twenty-ninth review of REQ-430).
+#[test]
+fn a_verdict_is_checked_when_the_schema_has_no_card_type() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    std::fs::write(
+        d.join("rivet.yaml"),
+        "project:\n  name: exp-test\n  version: \"0.1.0\"\n  \
+         schemas: [common, dev, experiment]\nsources:\n  - path: artifacts\n    \
+         format: generic-yaml\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(d.join("schemas")).unwrap();
+    std::fs::write(
+        d.join("schemas/experiment.yaml"),
+        "schema:\n  name: experiment\n  version: \"0.1.0\"\n  extends: [common]\n\
+         artifact-types:\n  - name: experiment-verdict\n    description: a verdict\n    \
+         link-fields:\n      - name: judges\n        link-type: judges\n        \
+         target-types: [requirement]\n\
+         link-types:\n  - name: judges\n    inverse: judged-by\n    description: judges\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(d.join("artifacts")).unwrap();
+    std::fs::write(
+        d.join("artifacts/reqs.yaml"),
+        "artifacts:\n  - id: REQ-1\n    type: requirement\n    title: r\n    status: draft\n",
+    )
+    .unwrap();
+    git(d, &["init", "-q"]);
+    for (k, v) in [
+        ("user.email", "t@t"),
+        ("user.name", "t"),
+        ("commit.gpgsign", "false"),
+    ] {
+        git(d, &["config", k, v]);
+    }
+    write_verdict(d, "0000000000000000000000000000000000000000");
+    let v = std::fs::read_to_string(d.join("artifacts/verdicts.yaml")).unwrap();
+    std::fs::write(
+        d.join("artifacts/verdicts.yaml"),
+        v.replace("target: EXP-1", "target: REQ-1"),
+    )
+    .unwrap();
+    commit(d, "a verdict judging a requirement");
+    let out = rivet(d, &["validate", "--format", "json"]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
+    let errs: Vec<String> = v["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["severity"] == "error" && d["rule"] == "experiment-verdict")
+        .map(|d| d["message"].as_str().unwrap().to_string())
+        .collect();
+    assert!(!out.status.success(), "validate must fail: {errs:?}");
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(
+        errs[0].starts_with("judges REQ-1, which is not an experiment card of this project"),
+        "{errs:?}"
+    );
+
+    // With no experiment type in the schema at all, a verdict in the store
+    // is still checked against the whole project.
+    std::fs::write(
+        d.join("schemas/experiment.yaml"),
+        "schema:\n  name: experiment\n  version: \"0.1.0\"\n  extends: [common]\n\
+         artifact-types: []\n",
+    )
+    .unwrap();
+    commit(d, "no experiment types");
+    let out = rivet(d, &["validate", "--format", "json"]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
+    let errs: Vec<String> = v["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["severity"] == "error" && d["rule"] == "experiment-verdict")
+        .map(|d| d["message"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        errs.iter().any(|e| e
+            .starts_with("judges REQ-1, which is not an experiment card of this project")),
+        "{errs:?}"
+    );
+}
+
+fn validate_json(d: &Path) -> (bool, Vec<String>) {
+    let out = rivet(d, &["validate", "--format", "json"]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
+    let errs = v["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["severity"] == "error")
+        .map(|d| d["message"].as_str().unwrap().to_string())
+        .collect();
+    (out.status.success(), errs)
+}
+
+/// A project that does not use experiments is not scanned for freezes
+/// because an external it reads has an experiment card (thirtieth review of
+/// REQ-430): its uncommitted rivet.yaml is no error.
+#[test]
+fn an_externals_card_does_not_opt_a_project_into_experiments() {
+    let (sup, _) = frozen_project();
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    std::fs::create_dir_all(d.join("artifacts")).unwrap();
+    std::fs::write(
+        d.join("artifacts/reqs.yaml"),
+        "artifacts:\n  - id: REQ-9\n    type: requirement\n    title: r\n    status: draft\n",
+    )
+    .unwrap();
+    git(d, &["init", "-q"]);
+    for (k, v) in [
+        ("user.email", "t@t"),
+        ("user.name", "t"),
+        ("commit.gpgsign", "false"),
+        ("tag.gpgsign", "false"),
+    ] {
+        git(d, &["config", k, v]);
+    }
+    commit(d, "existing history");
+    git(d, &["tag", "v0.1"]);
+    // Adopting rivet: rivet.yaml is not committed yet.
+    std::fs::write(
+        d.join("rivet.yaml"),
+        format!(
+            "project:\n  name: consumer\n  version: \"0.1.0\"\n  schemas: [common, dev]\n\
+             sources:\n  - path: artifacts\n    format: generic-yaml\n\
+             externals:\n  lab:\n    path: {}\n    prefix: lab\n",
+            sup.path().display()
+        ),
+    )
+    .unwrap();
+    let list = rivet(d, &["list", "--format", "json"]);
+    assert!(
+        String::from_utf8_lossy(&list.stdout).contains("lab:EXP-1"),
+        "the external's card must be in the store for this test to mean anything"
+    );
+    let (ok, errs) = validate_json(d);
+    assert!(ok, "validate must pass: {errs:?}");
+}
+
+/// rivet.yaml naming the experiment schema keeps the freeze scan on even
+/// when a schema on disk declares no experiment type (thirtieth review of
+/// REQ-430): a frozen card retyped and edited fails.
+#[test]
+fn naming_the_experiment_schema_keeps_the_scan_on() {
+    let (tmp, _) = frozen_project();
+    let d = tmp.path();
+    std::fs::create_dir_all(d.join("schemas")).unwrap();
+    std::fs::write(
+        d.join("schemas/experiment.yaml"),
+        "schema:\n  name: experiment\n  version: \"0.1.0\"\n  extends: [common]\nartifact-types: []\n",
+    )
+    .unwrap();
+    let cards = std::fs::read_to_string(d.join("artifacts/cards.yaml")).unwrap();
+    let start = cards.find("  - id: EXP-1").unwrap();
+    let retyped = format!(
+        "{}  - id: EXP-1\n    type: requirement\n    title: Does the cache help\n    status: draft\n",
+        &cards[..start]
+    );
+    std::fs::write(d.join("artifacts/cards.yaml"), retyped).unwrap();
+    commit(d, "retype the frozen card");
+    let (ok, errs) = validate_json(d);
+    assert!(!ok, "validate must fail: {errs:?}");
+    assert!(
+        errs.iter().any(|e| e
+            .contains("was frozen at tag `exp-1` as an experiment-card and is now a requirement")),
+        "{errs:?}"
+    );
+}
+
+/// Removing every experiment card after a freeze does not turn the scan
+/// off, whether the project names the experiment schema or declares the
+/// experiment types under another schema name: the tag's recorded freeze
+/// reports the removed card.
+#[test]
+fn removing_every_card_after_a_freeze_fails_validate() {
+    for renamed in [false, true] {
+        let (tmp, _) = frozen_project();
+        let d = tmp.path();
+        if renamed {
+            std::fs::create_dir_all(d.join("schemas")).unwrap();
+            std::fs::write(
+                d.join("schemas/lab-exp.yaml"),
+                include_str!("../../schemas/experiment.yaml").replacen(
+                    "  name: experiment\n",
+                    "  name: lab-exp\n",
+                    1,
+                ),
+            )
+            .unwrap();
+            let cfg = std::fs::read_to_string(d.join("rivet.yaml")).unwrap();
+            std::fs::write(
+                d.join("rivet.yaml"),
+                cfg.replace("[common, dev, experiment]", "[common, dev, lab-exp]"),
+            )
+            .unwrap();
+        }
+        let cards = std::fs::read_to_string(d.join("artifacts/cards.yaml")).unwrap();
+        let start = cards.find("  - id: EXP-1").unwrap();
+        std::fs::write(d.join("artifacts/cards.yaml"), &cards[..start]).unwrap();
+        commit(d, "remove the card");
+        let (ok, errs) = validate_json(d);
+        assert!(!ok, "renamed={renamed}: validate must fail: {errs:?}");
+        assert!(
+            errs.iter().any(|e| e
+                .starts_with("EXP-1 was frozen at tag `exp-1` and is no longer in the project")),
+            "renamed={renamed}: {errs:?}"
+        );
+    }
+}
