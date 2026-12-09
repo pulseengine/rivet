@@ -954,6 +954,8 @@ impl<'r> TagScan<'r> {
             if after.is_empty() {
                 continue;
             }
+            // Frozen ids some card source at this tag holds.
+            let mut held_ids: Vec<&str> = Vec::new();
             for (oid, path) in loaded {
                 let Ok(bytes) = self.blob(oid) else {
                     continue;
@@ -973,20 +975,27 @@ impl<'r> TagScan<'r> {
                     if mine.is_empty() {
                         continue;
                     }
-                    let intact = mine.iter().any(|a| {
-                        a.fields
-                            .get(FROZEN_FIELD)
-                            .and_then(recorded_freeze)
-                            .as_ref()
-                            == Some(&r.frozen)
-                            && card_digest(a) == r.frozen.card_sha256
-                    });
+                    held_ids.push(r.id.as_str());
+                    // A card is one entry: a second one beside the freeze is
+                    // an edited copy the loader may keep. Several readings
+                    // of the one entry (the two loaders) may differ, so any
+                    // reading that is the freeze will do.
+                    let entries = entries_for(&text, &r.id);
+                    let intact = entries <= 1
+                        && mine.iter().any(|a| {
+                            a.fields
+                                .get(FROZEN_FIELD)
+                                .and_then(recorded_freeze)
+                                .as_ref()
+                                == Some(&r.frozen)
+                                && card_digest(a) == r.frozen.card_sha256
+                        });
                     if intact {
                         continue;
                     }
                     let mut history_error = None;
                     if let Place::Unrelated = place {
-                        let pair = (object.clone(), r.frozen.card_sha256.clone());
+                        let pair = (object.clone(), format!("{} {path}", r.frozen.card_sha256));
                         let found = match digest_in_history.iter().find(|(p, _)| *p == pair) {
                             Some((_, f)) => f.clone(),
                             None => {
@@ -999,22 +1008,34 @@ impl<'r> TagScan<'r> {
                                         git(self.root, &["merge-base", "--is-ancestor", object, at])
                                             .is_ok()
                                     });
-                                // Only the files this project loads at the
-                                // tag: a digest quoted elsewhere (a report,
-                                // a changelog, another project) is no freeze.
+                                // Only the file holding the card at this tag,
+                                // and only a commit whose copy of that file
+                                // holds this card with this frozen block: a
+                                // digest quoted elsewhere (a report, another
+                                // artifact, another project) is no freeze.
                                 let pickaxe = format!("-S{}", r.frozen.card_sha256);
-                                let specs: Vec<String> = loaded
-                                    .iter()
-                                    .map(|(_, p)| format!(":(top,literal){p}"))
-                                    .collect();
+                                let spec = format!(":(top,literal){path}");
                                 let f = if before {
                                     Ok(false)
                                 } else {
-                                    let mut args =
-                                        vec!["log", "-1", "--format=%H", &pickaxe, object, "--"];
-                                    args.extend(specs.iter().map(String::as_str));
-                                    git(self.root, &args)
-                                        .map(|o| !String::from_utf8_lossy(&o).trim().is_empty())
+                                    git(
+                                        self.root,
+                                        &["log", "--format=%H", &pickaxe, object, "--", &spec],
+                                    )
+                                    .map(|o| {
+                                        String::from_utf8_lossy(&o).lines().any(|c| {
+                                            git(self.root, &["show", &format!("{c}:{path}")])
+                                                .ok()
+                                                .and_then(|b| String::from_utf8(b).ok())
+                                                .is_some_and(|t| {
+                                                    freeze_copies(&t).iter().any(
+                                                        |(id, block, _)| {
+                                                            (id, block) == (&r.id, &r.frozen)
+                                                        },
+                                                    )
+                                                })
+                                        })
+                                    })
                                 };
                                 digest_in_history.push((pair, f.clone()));
                                 f
@@ -1037,6 +1058,11 @@ impl<'r> TagScan<'r> {
                              which is not the freeze, cannot be checked: {e}",
                             r.id
                         ),
+                        (Place::After | Place::Unrelated, None) if entries > 1 => format!(
+                            "`{path}` at tag `{tag}` holds {entries} entries for {}, frozen at tag `{}`; \
+                             a card is one entry, and a frozen card is never edited",
+                            r.id, r.frozen.tag
+                        ),
                         (Place::After | Place::Unrelated, None) => format!(
                             "`{path}` at tag `{tag}` holds {}, frozen at tag `{}`, changed since its freeze; \
                              a frozen card is never edited",
@@ -1048,6 +1074,26 @@ impl<'r> TagScan<'r> {
                             r.frozen.tag, r.id
                         ),
                     });
+                }
+            }
+            // A tag after a freeze holds the card in its card sources: a
+            // frozen card stays, and one moved to another kind of source is
+            // out of this scan's sight.
+            if !loaded.is_empty() {
+                for (r, place) in &after {
+                    if !matches!(place, Place::After) || held_ids.contains(&r.id.as_str()) {
+                        continue;
+                    }
+                    let key = format!("absent {object} {}", r.id);
+                    if seen_errors.contains(&key) {
+                        continue;
+                    }
+                    seen_errors.push(key);
+                    errors.push(format!(
+                        "tag `{tag}` comes after tag `{}`, where {} was frozen, and its card sources do not \
+                         hold {}; a frozen card stays where freezes are checked",
+                        r.frozen.tag, r.id, r.id
+                    ));
                 }
             }
         }
@@ -5764,6 +5810,95 @@ mod tests {
         r.git(&["checkout", "-q", "rel2"]);
         r.git(&["cherry-pick", &report]);
         r.git(&["tag", "rel-2.1"]);
+        r.git(&["checkout", "-q", "-"]);
+        assert!(r.validate().is_empty(), "{:?}", r.validate());
+    }
+
+    /// Thirty-third-review finding 1: a later tag whose card file holds an
+    /// edited second entry beside the intact freeze fails, though one entry
+    /// is the freeze.
+    // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
+    #[test]
+    fn a_later_tag_with_an_edited_second_entry_beside_the_freeze_fails() {
+        let r = Repo::new();
+        r.commit("init");
+        r.freeze("exp-1");
+        let frozen = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
+        let start = frozen.find("  - id: EXP-1").unwrap();
+        let second: String = frozen[start..]
+            .replace("at least 20%", "at least 5%")
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("frozen:"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        r.write("cards.yaml", &format!("{frozen}{second}"));
+        r.commit("a second, edited entry");
+        r.git(&["tag", "v2"]);
+        r.write("cards.yaml", &frozen);
+        r.commit("restore");
+        assert_eq!(
+            errors(&r.validate(), RULE_FROZEN),
+            vec![
+                "`cards.yaml` at tag `v2` holds 2 entries for EXP-1, frozen at tag `exp-1`; \
+                 a card is one entry, and a frozen card is never edited"
+                    .to_string()
+            ]
+        );
+    }
+
+    /// Thirty-third-review finding 2: a later tag whose card sources do not
+    /// hold the frozen card (removed, or moved to another kind of source)
+    /// fails, though the card is back at HEAD.
+    // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
+    #[test]
+    fn a_later_tag_without_the_frozen_card_fails() {
+        let r = Repo::new();
+        r.commit("init");
+        r.freeze("exp-1");
+        let frozen = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
+        let start = frozen.find("  - id: EXP-1").unwrap();
+        r.write("cards.yaml", &frozen[..start]);
+        r.commit("the card is gone");
+        r.git(&["tag", "v2"]);
+        r.write("cards.yaml", &frozen);
+        r.commit("restore");
+        assert_eq!(
+            errors(&r.validate(), RULE_FROZEN),
+            vec![
+                "tag `v2` comes after tag `exp-1`, where EXP-1 was frozen, and its card sources do not \
+                 hold EXP-1; a frozen card stays where freezes are checked"
+                    .to_string()
+            ]
+        );
+    }
+
+    /// Thirty-third-review finding 3: the digest quoted by another artifact
+    /// in the card's own file, on a branch forked before the freeze, does
+    /// not make that branch's draft a changed copy.
+    // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
+    #[test]
+    fn the_digest_quoted_beside_the_draft_is_no_freeze() {
+        let r = Repo::new();
+        r.commit("init");
+        r.git(&["branch", "rel"]);
+        r.freeze("exp-1");
+        let frozen = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
+        let rest = &frozen[frozen.find("card-sha256").unwrap() + "card-sha256".len()..];
+        let start = rest.find(|c: char| c.is_ascii_hexdigit()).unwrap();
+        let digest = rest[start..start + 64].to_string();
+        r.git(&["checkout", "-q", "rel"]);
+        let draft = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
+        r.write(
+            "cards.yaml",
+            &format!(
+                "{draft}  - id: DD-1\n    type: requirement\n    title: d\n    status: draft\n    description: card-sha256 {digest}\n"
+            ),
+        );
+        r.commit("a note quoting the digest");
+        r.git(&["tag", "rel-1.1"]);
         r.git(&["checkout", "-q", "-"]);
         assert!(r.validate().is_empty(), "{:?}", r.validate());
     }
