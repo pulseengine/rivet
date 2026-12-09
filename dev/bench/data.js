@@ -1,200 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796800108084,
+  "lastUpdate": 1796822360886,
   "repoUrl": "https://github.com/pulseengine/rivet",
   "entries": {
     "Rivet Criterion Benchmarks": [
-      {
-        "commit": {
-          "author": {
-            "email": "49699333+dependabot[bot]@users.noreply.github.com",
-            "name": "dependabot[bot]",
-            "username": "dependabot[bot]"
-          },
-          "committer": {
-            "email": "noreply@github.com",
-            "name": "GitHub",
-            "username": "web-flow"
-          },
-          "distinct": false,
-          "id": "296e5a5583b56cd5b6726c302c46243f2ab17b3a",
-          "message": "build(deps): bump the github-actions-all group with 2 updates (#1310)\n\nBumps the github-actions-all group with 2 updates: [taiki-e/install-action](https://github.com/taiki-e/install-action) and [pulseengine/temper/.github/actions/gate-probe](https://github.com/pulseengine/temper).\n\n\nUpdates `taiki-e/install-action` from 2.90.3 to 2.90.5\n- [Release notes](https://github.com/taiki-e/install-action/releases)\n- [Changelog](https://github.com/taiki-e/install-action/blob/main/CHANGELOG.md)\n- [Commits](https://github.com/taiki-e/install-action/compare/cfdb7ed4ccc7c7dce37759eae89dc5674b469b39...ab49d3c64680143e184118bed66a46419fc15519)\n\nUpdates `pulseengine/temper/.github/actions/gate-probe` from 03a53ca7dc3ac604252abcb70b267cd9f8ef623e to 08817a347e2df6166a7a6bd67e4639f7ba5998dd\n- [Release notes](https://github.com/pulseengine/temper/releases)\n- [Changelog](https://github.com/pulseengine/temper/blob/main/CHANGELOG.md)\n- [Commits](https://github.com/pulseengine/temper/compare/03a53ca7dc3ac604252abcb70b267cd9f8ef623e...08817a347e2df6166a7a6bd67e4639f7ba5998dd)\n\n---\nupdated-dependencies:\n- dependency-name: taiki-e/install-action\n  dependency-version: 2.90.5\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: github-actions-all\n- dependency-name: pulseengine/temper/.github/actions/gate-probe\n  dependency-version: '08817a347e2df6166a7a6bd67e4639f7ba5998dd'\n  dependency-type: direct:production\n  dependency-group: github-actions-all\n...\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>",
-          "timestamp": "2026-11-21T14:52:46Z",
-          "tree_id": "ab07e20256e0bbe666101c62f4628e9b8d2b716d",
-          "url": "https://github.com/pulseengine/rivet/commit/296e5a5583b56cd5b6726c302c46243f2ab17b3a"
-        },
-        "date": 1795283217277,
-        "tool": "cargo",
-        "benches": [
-          {
-            "name": "store_insert/100",
-            "value": 68110,
-            "range": "± 2217",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_insert/1000",
-            "value": 736283,
-            "range": "± 4687",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_insert/10000",
-            "value": 14070638,
-            "range": "± 861052",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_lookup/100",
-            "value": 1451,
-            "range": "± 16",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_lookup/1000",
-            "value": 17914,
-            "range": "± 151",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_lookup/10000",
-            "value": 275660,
-            "range": "± 4019",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_by_type/100",
-            "value": 76,
-            "range": "± 1",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_by_type/1000",
-            "value": 76,
-            "range": "± 0",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_by_type/10000",
-            "value": 76,
-            "range": "± 0",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "schema_load_and_merge",
-            "value": 2046971,
-            "range": "± 10058",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "link_graph_build/100",
-            "value": 131475,
-            "range": "± 1500",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "link_graph_build/1000",
-            "value": 1502701,
-            "range": "± 25035",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "link_graph_build/10000",
-            "value": 25198172,
-            "range": "± 987593",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "validate/100",
-            "value": 575301,
-            "range": "± 11712",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "validate/1000",
-            "value": 12649875,
-            "range": "± 203986",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "validate/10000",
-            "value": 824913369,
-            "range": "± 7151204",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "traceability_matrix/100",
-            "value": 3506,
-            "range": "± 94",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "traceability_matrix/1000",
-            "value": 35730,
-            "range": "± 261",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "traceability_matrix/10000",
-            "value": 632403,
-            "range": "± 5816",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "diff/100",
-            "value": 47786,
-            "range": "± 476",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "diff/1000",
-            "value": 534957,
-            "range": "± 4950",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "diff/10000",
-            "value": 6921094,
-            "range": "± 364217",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "query/100",
-            "value": 835,
-            "range": "± 9",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "query/1000",
-            "value": 11000,
-            "range": "± 344",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "query/10000",
-            "value": 196029,
-            "range": "± 714",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "document_parse/10",
-            "value": 21026,
-            "range": "± 42",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "document_parse/100",
-            "value": 122938,
-            "range": "± 376",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "document_parse/1000",
-            "value": 1118955,
-            "range": "± 24622",
-            "unit": "ns/iter"
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -5759,6 +5567,198 @@ window.BENCHMARK_DATA = {
             "name": "document_parse/1000",
             "value": 1120211,
             "range": "± 11567",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "ralf_beier@me.com",
+            "name": "Ralf Anton Beier",
+            "username": "avrabe"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2683e2da62c4f65b0e455c00342a4cc519ea724c",
+          "message": "build(deps): vscode-rivet overrides glob 14.0.9 and minimatch 11.0.12 (npm advisories) (#1409)\n\nnpm audit on main's vscode-rivet lock reported 4 advisories (1 high):\nglob 13.0.6 under mocha (GHSA-c6wh-w8c3-cv3g, GHSA-qxr8-q827-836c,\nGHSA-3g3m-2fjr-6pw4) and minimatch 11.0.5 / 10.2.6 under glob, mocha\nand vscode-languageclient (GHSA-c859-jr93-m5j4, GHSA-hqmv-qgp3-jx75,\nGHSA-cf2h-pxjq-68xw, GHSA-g3hv-75wg-m249). vscode-languageclient is a\nruntime dependency, so its minimatch ships in the VSIX.\n\npackage.json raises the direct glob to ^14.0.6 and adds overrides\n(glob: $glob, minimatch: ^11.0.8); the lock resolves glob 14.0.9 and\nminimatch 11.0.12 everywhere and drops the nested mocha and\nlanguageclient copies. No other package version changes.\n\nChecked with npm 10.9.9 / node 22.23.4: npm audit reports 0\nvulnerabilities; tsc -b and the production esbuild bundle succeed;\nmocha's lookupFiles resolves the test files through glob 14.\n\n\nClaude-Session: https://claude.ai/code/session_015HMQUV3u86jN2hmCtXNTc9\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-09T11:38:54Z",
+          "tree_id": "eeec0e2fafa4549bc1eb46dc805a59160c950eaa",
+          "url": "https://github.com/pulseengine/rivet/commit/2683e2da62c4f65b0e455c00342a4cc519ea724c"
+        },
+        "date": 1796822360165,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "store_insert/100",
+            "value": 62558,
+            "range": "± 345",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_insert/1000",
+            "value": 735498,
+            "range": "± 3331",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_insert/10000",
+            "value": 10186019,
+            "range": "± 502048",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_lookup/100",
+            "value": 1205,
+            "range": "± 14",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_lookup/1000",
+            "value": 14487,
+            "range": "± 63",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_lookup/10000",
+            "value": 373308,
+            "range": "± 1623",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_by_type/100",
+            "value": 55,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_by_type/1000",
+            "value": 55,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_by_type/10000",
+            "value": 56,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "schema_load_and_merge",
+            "value": 2038393,
+            "range": "± 8311",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "link_graph_build/100",
+            "value": 131554,
+            "range": "± 728",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "link_graph_build/1000",
+            "value": 1564836,
+            "range": "± 13862",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "link_graph_build/10000",
+            "value": 27850887,
+            "range": "± 380452",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "validate/100",
+            "value": 551413,
+            "range": "± 1996",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "validate/1000",
+            "value": 13154947,
+            "range": "± 85162",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "validate/10000",
+            "value": 826163642,
+            "range": "± 4957665",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traceability_matrix/100",
+            "value": 2965,
+            "range": "± 20",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traceability_matrix/1000",
+            "value": 32479,
+            "range": "± 93",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traceability_matrix/10000",
+            "value": 769190,
+            "range": "± 3935",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "diff/100",
+            "value": 42943,
+            "range": "± 155",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "diff/1000",
+            "value": 472580,
+            "range": "± 2467",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "diff/10000",
+            "value": 5947000,
+            "range": "± 34797",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "query/100",
+            "value": 665,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "query/1000",
+            "value": 8717,
+            "range": "± 35",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "query/10000",
+            "value": 265577,
+            "range": "± 1655",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "document_parse/10",
+            "value": 21545,
+            "range": "± 125",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "document_parse/100",
+            "value": 122350,
+            "range": "± 703",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "document_parse/1000",
+            "value": 1090759,
+            "range": "± 6498",
             "unit": "ns/iter"
           }
         ]
