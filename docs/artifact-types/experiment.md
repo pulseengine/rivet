@@ -110,7 +110,8 @@ From then on `rivet validate` reports `experiment-frozen` errors when:
   commits its tag is checked against: a CI checkout of a project with
   frozen cards needs the full history (for actions/checkout,
   `fetch-depth: 0`). Git runs without
-  replace objects, so `git replace` does not change what a tag shows. This
+  replace objects or grafts, so neither `git replace` nor
+  `.git/info/grafts` changes what a tag shows or where it sits. This
   scan runs only when the project uses experiments (`rivet.yaml` names the
   `experiment` schema, the loaded schema declares either experiment type,
   or one of the project's own artifacts has one; an external's cards do
@@ -145,12 +146,14 @@ From then on `rivet validate` reports `experiment-frozen` errors when:
   neither);
 - a tag whose commit comes after a freeze's tag holds that card in any
   other form than the freeze (block removed or renamed, card edited, or a
-  second entry for it in the same file), or its card sources do not hold
-  the card at all (removed, or moved to another kind of source);
-  a tag whose history holds a commit whose copy of the card's file holds
-  the card with the recorded frozen block (the freeze reached it by a
-  squash or a rebase) also comes after it, unless the freeze's tag
-  descends from it; a tag from before the freeze may hold the draft, and a tag git cannot
+  second entry for it, in the same file or in another file of its card
+  sources), or its card sources do not hold the card at all (removed,
+  moved to another kind of source, or no card source file left);
+  a tag whose history holds a commit whose copy of a file that held the
+  freeze at its tag holds the card with the recorded frozen block (the
+  freeze reached it by a squash or a rebase) also comes after it, unless
+  the freeze's tag descends from it, and is checked the same way, wherever
+  the card sits at that tag; a tag from before the freeze may hold the draft, and a tag git cannot
   place before or after it (one naming a tree) is reported when it holds
   the card in any other form than the freeze;
 - a frozen card is not found at its tag through the `rivet.yaml` committed
