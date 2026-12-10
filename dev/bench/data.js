@@ -1,200 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796891204157,
+  "lastUpdate": 1796929199779,
   "repoUrl": "https://github.com/pulseengine/rivet",
   "entries": {
     "Rivet Criterion Benchmarks": [
-      {
-        "commit": {
-          "author": {
-            "email": "ralf_beier@me.com",
-            "name": "Ralf Anton Beier",
-            "username": "avrabe"
-          },
-          "committer": {
-            "email": "noreply@github.com",
-            "name": "GitHub",
-            "username": "web-flow"
-          },
-          "distinct": true,
-          "id": "6ef8887cbd03612fe8da3d447c7aa42450926a88",
-          "message": "ci: every lockfile binds the build; CI pins Rust 1.100.0 (#1323)\n\n* ci: every lockfile binds the build, and nested locks are audited\n\nLockfile sweep, owner-approved 2026-11-20 (relayed by pulseengine.eu).\n\n- tools/ci/lockfiles-check.sh, a step in the Cargo Deny job (a CI Gate\n  need): every Cargo workspace root found from the committed Cargo.toml\n  files (., fuzz, compose-witness) has a committed, unignored Cargo.lock\n  that `cargo metadata --locked` accepts, so the ~50 unlocked cargo\n  commands in CI resolve exactly the committed lock. Nested locks pass\n  `cargo deny check advisories` with the root deny.toml. Fails closed\n  below 3 roots. Also checks MODULE.bazel.lock and the npm lockfiles.\n- MODULE.bazel.lock committed (Bazel 9.3.3, `bazel mod deps\n  --lockfile_mode=update`); .bazelversion pins 9.3.3, the version CI ran\n  unpinned; .bazelrc sets `common --lockfile_mode=error`.\n- tools/intro-video: package-lock.json was gitignored; now committed.\n- release.yml: `cargo install cross` gains --locked.\n- The new audit found two advisories: fuzz/Cargo.lock crossbeam-epoch\n  0.9.18 (RUSTSEC-2026-0204) -> 0.9.21; compose-witness unsafe-libyaml\n  (RUSTSEC-2024-0449) via serde_yaml, replaced by rivet-yaml as the root\n  workspace did in #1085. The component builds (cargo component build\n  --release) and returns byte-identical output to the serde_yaml build on\n  sample models; only parse-error wording differs.\n\nLocal negative controls: an out-of-date fuzz/Cargo.lock and a gitignored\nnpm lock each make the script exit 1.\n\nRefs: REQ-347\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_015HMQUV3u86jN2hmCtXNTc9\n\n* ci: CI pins Rust 1.100.0 like release.yml\n\nThe 22 dtolnay/rust-toolchain steps in ci.yml (19), benchmarks.yml,\ncompliance.yml and rivet-delta.yml were SHA-pinned to the action's\nstable branch (39008827, b725eda5) with no toolchain input, so they\ninstalled whatever stable was current. They now use the master commit\nfa04a145 that release.yml uses, with toolchain: 1.100.0; existing\ncomponents and targets are kept. The compliance action's README\nexample shows the same pin instead of @stable. The dated nightly jobs\nand the MSRV job (1.89.0) are unchanged; no toolchain canary yet.\n\nOwner fleet rule extension, 2026-11-21, relayed by pulseengine.eu: CI\npins the exact release toolchain too.\n\nConfirmed with: no rust-toolchain@39008827/b725eda5 left in\n.github/workflows; every workflow parses; actionlint reports the same\n6 findings as main.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_015HMQUV3u86jN2hmCtXNTc9\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
-          "timestamp": "2026-11-22T08:52:26Z",
-          "tree_id": "7cb6789e5d3c9bf7b7c9919fe6c5e246c5f85c1e",
-          "url": "https://github.com/pulseengine/rivet/commit/6ef8887cbd03612fe8da3d447c7aa42450926a88"
-        },
-        "date": 1795344216268,
-        "tool": "cargo",
-        "benches": [
-          {
-            "name": "store_insert/100",
-            "value": 68786,
-            "range": "± 919",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_insert/1000",
-            "value": 743314,
-            "range": "± 31368",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_insert/10000",
-            "value": 16686431,
-            "range": "± 2029567",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_lookup/100",
-            "value": 1502,
-            "range": "± 6",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_lookup/1000",
-            "value": 18110,
-            "range": "± 339",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_lookup/10000",
-            "value": 287121,
-            "range": "± 2179",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_by_type/100",
-            "value": 74,
-            "range": "± 0",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_by_type/1000",
-            "value": 75,
-            "range": "± 0",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_by_type/10000",
-            "value": 75,
-            "range": "± 0",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "schema_load_and_merge",
-            "value": 2044921,
-            "range": "± 5787",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "link_graph_build/100",
-            "value": 132026,
-            "range": "± 873",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "link_graph_build/1000",
-            "value": 1493748,
-            "range": "± 25642",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "link_graph_build/10000",
-            "value": 27410393,
-            "range": "± 2168922",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "validate/100",
-            "value": 576122,
-            "range": "± 7552",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "validate/1000",
-            "value": 12603204,
-            "range": "± 193378",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "validate/10000",
-            "value": 820157594,
-            "range": "± 9218997",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "traceability_matrix/100",
-            "value": 3288,
-            "range": "± 42",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "traceability_matrix/1000",
-            "value": 35987,
-            "range": "± 973",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "traceability_matrix/10000",
-            "value": 639273,
-            "range": "± 2339",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "diff/100",
-            "value": 46460,
-            "range": "± 440",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "diff/1000",
-            "value": 530644,
-            "range": "± 2816",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "diff/10000",
-            "value": 7127263,
-            "range": "± 449500",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "query/100",
-            "value": 853,
-            "range": "± 13",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "query/1000",
-            "value": 11395,
-            "range": "± 55",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "query/10000",
-            "value": 202451,
-            "range": "± 1874",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "document_parse/10",
-            "value": 20584,
-            "range": "± 298",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "document_parse/100",
-            "value": 121445,
-            "range": "± 814",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "document_parse/1000",
-            "value": 1120279,
-            "range": "± 29552",
-            "unit": "ns/iter"
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -5759,6 +5567,198 @@ window.BENCHMARK_DATA = {
             "name": "document_parse/1000",
             "value": 1121805,
             "range": "± 15088",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "ralf_beier@me.com",
+            "name": "Ralf Anton Beier",
+            "username": "avrabe"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "a3fa50e64a7af3a1a2529cfa0cbccef87c3b22f5",
+          "message": "chore(release): v0.44.0 (#1416)\n\n* chore(release): v0.44.0 scope; REQ-423 is the v0.43.3 fix on every branch\n\nScope (owner decision 2026-12-03, ship what landed): REQ-318, 374, 375,\n378, 389, 393, 397, 419, 420, 421 and 422 move to v0.45.0 with `rivet\nrelease move`; v0.44.0 keeps REQ-429 and REQ-430, verified in this PR\nafter their independent reviews.\n\n#1371 (owner decision 2026-12-04, option 1): REQ-423 named the v0.43.3\nsecurity fix on release/v0.43.x and a variant-results draft on main.\nThe draft becomes REQ-431 (REQ-424's traces-to link follows), and the\nv0.43.3 REQ-423 (wasmtime-wasi RUSTSEC-2026-0587, verified, release\nv0.43.3) is copied to main with its two tests in\nrivet-core/tests/dependency_floors.rs, so the published v0.43.3\ncitation resolves on every branch. The tests pass on main's\nwasmtime-wasi 51.0.0 (inside the >=50.0.3 patched range).\n\nRefs: REQ-423, REQ-431\nVerifies: REQ-423\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_015HMQUV3u86jN2hmCtXNTc9\n\n* docs(changelog): cut 0.44.0, with the 0.43.4 and 0.43.3 release-branch sections\n\nThe [Unreleased] entries become [0.44.0] with a summary and a\nfalsification statement. The 0.43.3 and 0.43.4 sections from\nrelease/v0.43.x are carried onto main so the history reads in order.\nSince the first draft: the experiment entry covers #1391 (the tag is\nloaded with rivet's own loaders, a typed digest, freeze's refusals),\nwasmtime and wasmtime-wasi 51.0.0 (#1389) replace the 48.0.10 line,\nspar 0.49.0 (#1390) is listed, and #1354 is the documented behaviour of\nthis release (the owner's null-refusal decision lands after it).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_015HMQUV3u86jN2hmCtXNTc9\n\n* docs(changelog): 0.44.0 adds #1406, #1407, #1409, #1412, #1413 and #1414; REQ-429 and REQ-430 verified\n\nThe 0.44.0 section gains these entries:\n- the in-run failure fix (#1413)\n- REQ-430 rounds 33 and 34 (#1410, #1414)\n- serde_json, the vscode-rivet npm overrides and the CI wasmtime CLI under Security\n- the yanked-crate lockfile moves under Dependencies\n\nThe summary states that REQ-430 ships hardened through round 34 and what the independent review of this candidate found and deferred.\n\nDD-085 and DD-086 are named, so changelog-drift.py no longer reports them as undocumented. Fixes to requirements scoped to earlier releases (REQ-346, REQ-413, REQ-428) and REQ-421 (scoped to 0.45.0) are cited in prose, not in claim position. The drift check passes: 5 delivered, 0 withheld, nothing undocumented or claimed but not delivered.\n\nREQ-429 advances implemented to verified via `rivet verify` (4 source markers; the acceptance clauses map to the result_trace unit tests and the CLI test, with the recorded negative control). REQ-430 advances the same way after #1414 (136 source markers, 143 experiment.rs tests; 34 review rounds, round-34 finding 5 deferred to 0.44.1 by the owner). `rivet release status v0.44.0` reports cuttable (2 accepted, 3 verified). traceability-ratchet.py against origin/main reports 0 new findings.\n\nRefs: REQ-429, REQ-430\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01KEjmjc2eE5UAjixxptFkdZ\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-10T18:32:15Z",
+          "tree_id": "46b8c7bebc0f10facba6ad16bc4e1ed0476480c8",
+          "url": "https://github.com/pulseengine/rivet/commit/a3fa50e64a7af3a1a2529cfa0cbccef87c3b22f5"
+        },
+        "date": 1796929198626,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "store_insert/100",
+            "value": 61206,
+            "range": "± 590",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_insert/1000",
+            "value": 742097,
+            "range": "± 2190",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_insert/10000",
+            "value": 10471356,
+            "range": "± 215932",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_lookup/100",
+            "value": 1233,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_lookup/1000",
+            "value": 14450,
+            "range": "± 36",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_lookup/10000",
+            "value": 305787,
+            "range": "± 25425",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_by_type/100",
+            "value": 55,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_by_type/1000",
+            "value": 55,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_by_type/10000",
+            "value": 54,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "schema_load_and_merge",
+            "value": 1997079,
+            "range": "± 9405",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "link_graph_build/100",
+            "value": 122727,
+            "range": "± 461",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "link_graph_build/1000",
+            "value": 1513912,
+            "range": "± 5568",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "link_graph_build/10000",
+            "value": 28314511,
+            "range": "± 554991",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "validate/100",
+            "value": 553064,
+            "range": "± 3100",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "validate/1000",
+            "value": 12924569,
+            "range": "± 63980",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "validate/10000",
+            "value": 819850235,
+            "range": "± 4498029",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traceability_matrix/100",
+            "value": 2968,
+            "range": "± 20",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traceability_matrix/1000",
+            "value": 32066,
+            "range": "± 204",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traceability_matrix/10000",
+            "value": 825613,
+            "range": "± 6388",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "diff/100",
+            "value": 42171,
+            "range": "± 181",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "diff/1000",
+            "value": 474436,
+            "range": "± 1427",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "diff/10000",
+            "value": 5941464,
+            "range": "± 32121",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "query/100",
+            "value": 628,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "query/1000",
+            "value": 9694,
+            "range": "± 34",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "query/10000",
+            "value": 277479,
+            "range": "± 1792",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "document_parse/10",
+            "value": 21203,
+            "range": "± 103",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "document_parse/100",
+            "value": 124046,
+            "range": "± 898",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "document_parse/1000",
+            "value": 1119591,
+            "range": "± 14130",
             "unit": "ns/iter"
           }
         ]
