@@ -22,9 +22,10 @@ on:
   # against merge_group.base_sha, the jobs CI Gate needs run as on a PR, and
   # most advisory jobs (not CI Gate needs) are skipped: they ran on the PR
   # head and run again on the push to main, and nothing in the queue reads
-  # them. Exceptions (owner decision rust-cpu-capacity, 2026-12-09): Kani and
-  # the two diff-scoped mutation jobs run in the queue INSTEAD of on the PR,
-  # and coverage runs on push and schedule only, to free rust-cpu capacity. Concurrency: head_ref is empty in a queue run, so each entry groups
+  # them. Exceptions (owner decisions rust-cpu-capacity, 2026-12-09, and
+  # rivet-mutants-gate, 2026-12-10): the two diff-scoped mutation jobs run in
+  # the queue INSTEAD of on the PR and are CI Gate needs there, and coverage
+  # runs on push and schedule only, to free rust-cpu capacity. Concurrency: head_ref is empty in a queue run, so each entry groups
   # on its own sha and is never cancelled.
   merge_group:
   # Nightly + manual: drives the runner-heavy rivet-core mutation matrix
@@ -1402,9 +1403,13 @@ jobs:
   mutants-cli:
     name: Mutation Testing (rivet-cli)
     needs: [changes, test]
-    # Not a CI Gate need. Runs in the merge queue only, diffed against
-    # merge_group.base_sha (owner decision rust-cpu-capacity, 2026-12-09): off
-    # pull_request and push to free rust-cpu capacity. dispatch keeps a manual path.
+    # A CI Gate need, run in the merge queue only, diffed against
+    # merge_group.base_sha (owner decisions rust-cpu-capacity, 2026-12-09, and
+    # rivet-mutants-gate, 2026-12-10): a surviving mutant in the queue entry's
+    # diff blocks the merge. Off pull_request and push to free rust-cpu
+    # capacity; dispatch keeps a manual path. Kill criterion: if the rust-cpu
+    # queue p90 goes above 60 min after #1417, mutation moves to nightly
+    # advisory, a change that goes back to the owner.
     if: (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch') && needs.changes.outputs.rust == 'true'
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","rust-cpu"]') || 'ubuntu-24.04' }}
     timeout-minutes: 45
@@ -1519,7 +1524,7 @@ jobs:
           path: mutants-out/mutants.out/
           if-no-files-found: warn
 
-  # rivet-core mutation — ADVISORY diff-scoped gate, single shard, every
+  # rivet-core mutation — diff-scoped gate, single shard, every
   # merge-queue entry (#816 / REQ-299; moved off push and PR by
   # rust-cpu-capacity, 2026-12-09). Sibling to `mutants-cli` above: same
   # `--in-diff` cost model (proportional to changed lines, not crate size),
@@ -1530,14 +1535,11 @@ jobs:
   # stays schedule-only for the long tail (3677 mutants, known-surviving
   # ones outside PR diffs).
   #
-  # Advisory (`continue-on-error: true`), NOT a hard gate: rivet-core has
-  # known-surviving mutants at full scope. Diff-scoped only asks "is the
-  # code THIS PR changed covered by a test?" which is a fair bar, but the
-  # honest posture per the issue is to start advisory for one or two
-  # releases so the noise level surfaces before promotion. Deliberately
-  # NOT in `ci-gate.needs` — mirrors the mutants-cli decision recorded on
-  # ci-gate (§ "Deliberately NOT gated on: … Mutation Testing (honest
-  # since REQ-288 but young)").
+  # A hard gate in the merge queue since owner decision rivet-mutants-gate
+  # (2026-12-10), which replaced the earlier advisory start (no
+  # `continue-on-error`, a CI Gate need). rivet-core has known-surviving
+  # mutants at full scope, but diff-scoped asks only "is the code THIS
+  # queue entry changed covered by a test?", a fair bar for every merge.
   #
   # Runner pool: `rust-cpu`, not `lean-mem` (same argument as mutants-cli
   # above — per-PR jobs on lean-mem starve Miri/Verus). Diff-scoped
@@ -1552,14 +1554,11 @@ jobs:
   mutants-core-pr:
     name: Mutation Testing (rivet-core, PR-diff)
     needs: [changes, test]
-    # Advisory, not a CI Gate need. Merge queue only, like mutants-cli above.
+    # A CI Gate need in the merge queue, like mutants-cli above
+    # (rivet-mutants-gate, 2026-12-10).
     if: (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch') && needs.changes.outputs.rust == 'true'
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","rust-cpu"]') || 'ubuntu-24.04' }}
     timeout-minutes: 45
-    # ADVISORY — see the header comment above. Promote to a hard gate only
-    # after diff-scoped rivet-core noise has been observed across a
-    # release or two and the survivors have been triaged.
-    continue-on-error: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1613,11 +1612,8 @@ jobs:
           echo "cargo-mutants exit status: $(cat mutants-exit-status)"
       - name: Check surviving mutants
         # Mirrors the mutants-cli gate: missing evidence is RED, an
-        # empty-scope run (rivet-cli-only PR) is honest green. Because
-        # this job is advisory (`continue-on-error: true`), a real MISSED
-        # count reports at the job level as failed but does not fail the
-        # workflow — the diff-scoped survivors surface in the PR checks
-        # so a reviewer can act on them before promotion.
+        # empty-scope run (rivet-cli-only change) is honest green. A real
+        # MISSED count fails the job, and CI Gate with it.
         run: |
           REPORT=mutants-out/mutants.out
           if [ ! -s pr.diff ]; then
@@ -1774,14 +1770,12 @@ jobs:
   kani:
     name: Kani Proofs
     # REQ-412: runs only when its inputs changed (`changes.outputs.rust`;
-    # push, schedule and dispatch always run it). Runs in the merge queue and
-    # not on pull_request (owner decision rust-cpu-capacity, 2026-12-09), so a
-    # Kani failure blocks the queue entry instead of the PR. `needs: changes`
-    # puts this hosted job behind the self-hosted light runner for the short
-    # detector job. It is a CI Gate need (REQ-420), so a failure blocks the
-    # merge.
+    # push, schedule and dispatch always run it) and never in the merge
+    # queue, where nothing reads it. `needs: changes` puts this hosted job
+    # behind the self-hosted light runner for the short detector job. It is
+    # a CI Gate need (REQ-420), so a failure blocks the merge.
     needs: changes
-    if: github.event_name != 'pull_request' && needs.changes.outputs.rust == 'true'
+    if: github.event_name != 'merge_group' && needs.changes.outputs.rust == 'true'
     # Decoupled from `test` (#299): Kani harnesses are bounded model
     # checks against rivet-core; they don't read cargo-test status.
     # Keeping the gate blocked an ubuntu-latest job behind self-hosted
@@ -2099,8 +2093,9 @@ jobs:
   # the filter itself (rather than a legitimate skip) still fails the gate.
   #
   # Deliberately NOT gated on: Kani (exit-143 runner-shutdown flake would
-  # wedge the queue on infrastructure, not correctness), Mutation Testing
-  # (honest since REQ-288 but young), Coverage (advisory by design),
+  # wedge the queue on infrastructure, not correctness), the weekly full
+  # mutation sweep (the diff-scoped mutation jobs ARE gated, in the merge
+  # queue, since rivet-mutants-gate, 2026-12-10), Coverage (advisory by design),
   # Playwright (no timeout-minutes — a hung apt-get blocks for 6h, see #822),
   # Supply Chain (cargo-vet; real since #1110, but every dependency bump now
   # needs a vet step, and gating would turn each Dependabot PR red until then —
@@ -2145,6 +2140,10 @@ jobs:
       - verus
       - rocq
       - trust-ledger
+      # rivet-mutants-gate (owner, 2026-12-10): diff-scoped mutation, run in
+      # the merge queue only; a surviving mutant blocks the merge.
+      - mutants-cli
+      - mutants-core-pr
     # Self-hosted, deliberately. This job is a `jq` read of `toJSON(needs)` —
     # a sparse checkout of tools/ci, no toolchain, no sudo — and every one of the
     # twelve jobs above runs on the self-hosted pool. Its availability was
