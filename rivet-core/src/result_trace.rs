@@ -1028,4 +1028,21 @@ mod tests {
         assert_eq!(quoted.state, EvidenceState::Passing);
         assert!(missing.is_empty());
     }
+
+    // rivet: verifies REQ-413
+    /// One run that records the same artifact
+    /// twice (JUnit: two testcases of class `TEST-1`, the second failing)
+    /// must read as failing: a failure outweighs a pass.
+    #[test]
+    fn a_failure_recorded_after_a_pass_in_the_same_run_is_failing() {
+        let mut rs = ResultStore::new();
+        rs.insert(run_at(
+            "junit",
+            "2026-12-01T10:00:00Z",
+            Some("enva"),
+            &[("TEST-1", TestStatus::Pass), ("TEST-1", TestStatus::Fail)],
+        ));
+        let ev = evidence_for("REQ-1", &two_verifiers(), &rs, EVIDENCE_DEPTH);
+        assert_eq!(ev.state, EvidenceState::Failing, "hits: {:?}", ev.hits);
+    }
 }

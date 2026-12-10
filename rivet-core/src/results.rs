@@ -65,6 +65,17 @@ impl TestStatus {
     }
 }
 
+/// The result a run records for an artifact. A run can record one artifact
+/// more than once (two JUnit testcases of one class); a failure among them
+/// outweighs a pass, so the first failing entry is the run's result, and
+/// otherwise its first entry.
+fn result_in<'a>(run: &'a TestRun, artifact_id: &str) -> Option<&'a TestResult> {
+    let mine = || run.results.iter().filter(|r| r.artifact == artifact_id);
+    mine()
+        .find(|r| r.status.is_fail())
+        .or_else(|| mine().next())
+}
+
 impl std::fmt::Display for TestStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -197,7 +208,7 @@ impl ResultStore {
     pub fn latest_for(&self, artifact_id: &str) -> Option<(&RunMetadata, &TestResult)> {
         // runs are sorted newest first, so first match is latest
         for run in &self.runs {
-            if let Some(result) = run.results.iter().find(|r| r.artifact == artifact_id) {
+            if let Some(result) = result_in(run, artifact_id) {
                 return Some((&run.run, result));
             }
         }
@@ -241,12 +252,7 @@ impl ResultStore {
     pub fn history_for(&self, artifact_id: &str) -> Vec<(&RunMetadata, &TestResult)> {
         self.runs
             .iter()
-            .filter_map(|run| {
-                run.results
-                    .iter()
-                    .find(|r| r.artifact == artifact_id)
-                    .map(|result| (&run.run, result))
-            })
+            .filter_map(|run| result_in(run, artifact_id).map(|result| (&run.run, result)))
             .collect()
     }
 
@@ -570,6 +576,32 @@ mod tests {
         let history_b = store.history_for("B-1");
         assert_eq!(history_b.len(), 1);
         assert_eq!(history_b[0].0.id, "run-3");
+    }
+
+    // rivet: verifies REQ-413
+    #[test]
+    fn a_failure_after_a_pass_in_one_run_is_the_runs_result() {
+        let mut store = ResultStore::new();
+        store.insert(make_run(
+            "run-1",
+            "2026-03-01T00:00:00Z",
+            vec![
+                make_result("A-1", TestStatus::Pass),
+                make_result("A-1", TestStatus::Error),
+                make_result("A-1", TestStatus::Fail),
+                make_result("B-1", TestStatus::Skip),
+                make_result("B-1", TestStatus::Pass),
+            ],
+        ));
+        assert_eq!(store.latest_for("A-1").unwrap().1.status, TestStatus::Error);
+        let history = store.history_for("A-1");
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].1.status, TestStatus::Error);
+        // No failure: the run's first entry stands.
+        assert_eq!(store.latest_for("B-1").unwrap().1.status, TestStatus::Skip);
+        assert_eq!(store.history_for("B-1")[0].1.status, TestStatus::Skip);
+        assert!(store.latest_for("C-1").is_none());
+        assert!(store.history_for("C-1").is_empty());
     }
 
     // rivet: verifies REQ-009
