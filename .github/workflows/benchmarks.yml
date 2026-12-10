@@ -8,10 +8,12 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 on:
+  # Push to main only (owner decision rust-cpu-capacity, 2026-12-09): the PR
+  # run took a rust-cpu-sized hosted build per push and fed nothing a merge
+  # reads. The gh-pages baseline still gets a data point on every merge.
   push:
     branches: [main]
-  pull_request:
-    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: write

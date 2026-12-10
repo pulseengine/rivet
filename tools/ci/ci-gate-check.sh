@@ -32,7 +32,8 @@ skip_events() {
   case "$1" in
     semver-checks) echo "push merge_group schedule workflow_dispatch" ;;
     supply-chain) echo "merge_group" ;;
-    kani | verus | rocq) echo "merge_group" ;;
+    kani) echo "pull_request" ;;
+    verus | rocq) echo "merge_group" ;;
   esac
 }
 

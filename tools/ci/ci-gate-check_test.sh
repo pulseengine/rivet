@@ -64,21 +64,25 @@ sed -i.bak 's/"clippy":{"result":"success"/"clippy":{"result":"cancelled"/' "$tm
 expect fail pull_request "a cancelled job fails the gate"
 
 # Proof jobs (v0.44.0 bet 2a, REQ-420): kani skips only when rust=false,
-# verus/rocq/trust-ledger only when proofs=false; kani/verus/rocq also skip in
-# the merge queue, trust-ledger does not.
+# verus/rocq/trust-ledger only when proofs=false; kani skips on pull_request (it
+# runs in the merge queue instead), verus/rocq skip in the merge queue,
+# trust-ledger skips on neither.
 needs success true true true $ALL_OK $PROOFS_OK
 expect pass pull_request "proof jobs succeeded"
 PROOFS=false needs success false false false fmt=skipped clippy=skipped test=skipped msrv=skipped semver-checks=skipped deny=skipped docs-check=success yaml-lint=success traceability=success wasm-seam=skipped supply-chain=skipped kani=skipped verus=skipped rocq=skipped trust-ledger=skipped
 expect pass pull_request "docs change: proof jobs skipped by the detector pass"
 PROOFS=false needs success true true true $ALL_OK kani=skipped verus=skipped rocq=skipped trust-ledger=skipped
-expect fail pull_request "kani skipped although rust=true"
+expect fail push "kani skipped although rust=true (push)"
+expect pass pull_request "PR run: kani skips by event (it runs in the merge queue)"
 needs success true true true $ALL_OK kani=success verus=success rocq=skipped trust-ledger=success
 expect fail pull_request "rocq skipped although proofs=true"
 needs success true true true $ALL_OK kani=success verus=success rocq=success trust-ledger=skipped
 expect fail pull_request "trust-ledger skipped although proofs=true"
+needs success true true true fmt=success clippy=success test=success msrv=success semver-checks=skipped deny=success docs-check=success yaml-lint=success traceability=success wasm-seam=success supply-chain=skipped kani=success verus=skipped rocq=skipped trust-ledger=success
+expect pass merge_group "queue run: verus and rocq skip by event, kani runs"
 needs success true true true fmt=success clippy=success test=success msrv=success semver-checks=skipped deny=success docs-check=success yaml-lint=success traceability=success wasm-seam=success supply-chain=skipped kani=skipped verus=skipped rocq=skipped trust-ledger=success
-expect pass merge_group "queue run: kani, verus and rocq skip by event"
-needs success true true true fmt=success clippy=success test=success msrv=success semver-checks=skipped deny=success docs-check=success yaml-lint=success traceability=success wasm-seam=success supply-chain=skipped kani=skipped verus=skipped rocq=skipped trust-ledger=skipped
+expect fail merge_group "queue run: kani skipped although rust=true"
+needs success true true true fmt=success clippy=success test=success msrv=success semver-checks=skipped deny=success docs-check=success yaml-lint=success traceability=success wasm-seam=success supply-chain=skipped kani=success verus=skipped rocq=skipped trust-ledger=skipped
 expect fail merge_group "queue run: trust-ledger has no event exclusion"
 for j in kani verus rocq trust-ledger; do
   needs success true true true $ALL_OK $PROOFS_OK
