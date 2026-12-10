@@ -1,200 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796862371130,
+  "lastUpdate": 1796891204157,
   "repoUrl": "https://github.com/pulseengine/rivet",
   "entries": {
     "Rivet Criterion Benchmarks": [
-      {
-        "commit": {
-          "author": {
-            "email": "ralf_beier@me.com",
-            "name": "Ralf Anton Beier",
-            "username": "avrabe"
-          },
-          "committer": {
-            "email": "noreply@github.com",
-            "name": "GitHub",
-            "username": "web-flow"
-          },
-          "distinct": false,
-          "id": "fce7fd2f7af3260aa7f16068e7d9adb392ae7013",
-          "message": "ci: Kani, Verus, Rocq and the trust ledger join CI Gate (v0.44.0 bet 2a) (#1305)\n\n* ci: Kani, Verus, Rocq and the trust ledger join CI Gate (v0.44.0 bet 2a)\n\nThe owner approved bet 2a on 2026-11-20 (notice 20261119T231817-1ad860,\napprove-all). The four proof jobs become CI Gate needs and kani, verus and\nrocq lose continue-on-error, so a failed proof or ledger check blocks the\nmerge.\n\nThe plan's kill condition held: on the 10 main CI runs before this change,\nevery step of the three proof jobs succeeded (Kani's full 27-harness path,\nVerus, Rocq with the coqchk kernel audit), with no fetch failure.\n\nci-gate-check.sh accepts a proof job's skip only for a recorded reason:\nkani when the detector says rust=false, verus/rocq/trust-ledger when it\nsays proofs=false, and kani/verus/rocq in the merge queue, where their\nif: excludes them. trust-ledger has no event exclusion. Eleven new cases\nin ci-gate-check_test.sh; with the new skip rules deleted, the two\nskip-acceptance cases fail.\n\nPull requests still run Kani with --only-codegen, so the gate makes the\nharnesses compile; a Kani proof that no longer holds is caught by the\nfull run on push to main. The job comments say so.\n\nImplements: REQ-420\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_015HMQUV3u86jN2hmCtXNTc9\n\n* ci: the traceability job runs rivet check trust-ledger, shrink-only on PRs\n\nThe gated traceability job already builds rivet, so it runs the full\nledger check (kani::assume included) on every event, and on a pull\nrequest with --base at the merge base, so a PR that adds a ledger row\nfails CI Gate. Locally on this branch: PASS with 0 entries added; with\none extra row appended, FAIL with \"1 entry added\".\n\nImplements: REQ-420\nRefs: REQ-421\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_015HMQUV3u86jN2hmCtXNTc9\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
-          "timestamp": "2026-11-22T06:31:09Z",
-          "tree_id": "f92ffe91027326631a0728d2c63eb0a18d37ae68",
-          "url": "https://github.com/pulseengine/rivet/commit/fce7fd2f7af3260aa7f16068e7d9adb392ae7013"
-        },
-        "date": 1795334617039,
-        "tool": "cargo",
-        "benches": [
-          {
-            "name": "store_insert/100",
-            "value": 61435,
-            "range": "± 186",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_insert/1000",
-            "value": 721504,
-            "range": "± 2044",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_insert/10000",
-            "value": 9628874,
-            "range": "± 224457",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_lookup/100",
-            "value": 1180,
-            "range": "± 6",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_lookup/1000",
-            "value": 14306,
-            "range": "± 73",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_lookup/10000",
-            "value": 374534,
-            "range": "± 2733",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_by_type/100",
-            "value": 54,
-            "range": "± 0",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_by_type/1000",
-            "value": 55,
-            "range": "± 0",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_by_type/10000",
-            "value": 55,
-            "range": "± 0",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "schema_load_and_merge",
-            "value": 1991412,
-            "range": "± 7552",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "link_graph_build/100",
-            "value": 127360,
-            "range": "± 296",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "link_graph_build/1000",
-            "value": 1550753,
-            "range": "± 24009",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "link_graph_build/10000",
-            "value": 21183198,
-            "range": "± 413473",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "validate/100",
-            "value": 543996,
-            "range": "± 2930",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "validate/1000",
-            "value": 11645385,
-            "range": "± 59587",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "validate/10000",
-            "value": 692275935,
-            "range": "± 3299468",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "traceability_matrix/100",
-            "value": 2961,
-            "range": "± 18",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "traceability_matrix/1000",
-            "value": 31642,
-            "range": "± 217",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "traceability_matrix/10000",
-            "value": 778336,
-            "range": "± 4540",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "diff/100",
-            "value": 41722,
-            "range": "± 158",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "diff/1000",
-            "value": 464978,
-            "range": "± 1092",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "diff/10000",
-            "value": 5788678,
-            "range": "± 38356",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "query/100",
-            "value": 634,
-            "range": "± 3",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "query/1000",
-            "value": 8430,
-            "range": "± 59",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "query/10000",
-            "value": 276475,
-            "range": "± 2074",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "document_parse/10",
-            "value": 21567,
-            "range": "± 276",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "document_parse/100",
-            "value": 126066,
-            "range": "± 390",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "document_parse/1000",
-            "value": 1128268,
-            "range": "± 13381",
-            "unit": "ns/iter"
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -5759,6 +5567,198 @@ window.BENCHMARK_DATA = {
             "name": "document_parse/1000",
             "value": 1550533,
             "range": "± 13454",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "ralf_beier@me.com",
+            "name": "Ralf Anton Beier",
+            "username": "avrabe"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2a7bcb17a7b5d7313667e8841ac4245d05133cde",
+          "message": "fix(results): a failure outweighs a pass within one run (#1413)\n\nA run can record one artifact more than once (two JUnit testcases of\none class). ResultStore::latest_for and history_for took the first\nentry, so a pass followed by a failure in the same run read as a pass:\nunder release.require: results (and verify-on) `rivet release status`\nreported the release cuttable with a recorded failure.\n\nBoth now read a run's result through result_in: the first failing\nentry (fail or error) if there is one, else the first entry. Found by\nan independent review of the v0.44.0 candidate; its reproducer is kept\nas a regression test.\n\nFixes: REQ-413\nVerifies: REQ-413\n\n\n\nClaude-Session: https://claude.ai/code/session_01KEjmjc2eE5UAjixxptFkdZ\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-10T07:16:19Z",
+          "tree_id": "7e678a30672a2a02f413576508d7628253b4a93f",
+          "url": "https://github.com/pulseengine/rivet/commit/2a7bcb17a7b5d7313667e8841ac4245d05133cde"
+        },
+        "date": 1796891202936,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "store_insert/100",
+            "value": 62225,
+            "range": "± 326",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_insert/1000",
+            "value": 744017,
+            "range": "± 2301",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_insert/10000",
+            "value": 10381429,
+            "range": "± 536322",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_lookup/100",
+            "value": 1239,
+            "range": "± 14",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_lookup/1000",
+            "value": 14497,
+            "range": "± 68",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_lookup/10000",
+            "value": 359981,
+            "range": "± 22196",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_by_type/100",
+            "value": 58,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_by_type/1000",
+            "value": 58,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_by_type/10000",
+            "value": 58,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "schema_load_and_merge",
+            "value": 1986701,
+            "range": "± 9734",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "link_graph_build/100",
+            "value": 127338,
+            "range": "± 596",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "link_graph_build/1000",
+            "value": 1552010,
+            "range": "± 27369",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "link_graph_build/10000",
+            "value": 26425008,
+            "range": "± 1374093",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "validate/100",
+            "value": 557026,
+            "range": "± 4021",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "validate/1000",
+            "value": 13103508,
+            "range": "± 118957",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "validate/10000",
+            "value": 825061197,
+            "range": "± 3799152",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traceability_matrix/100",
+            "value": 2950,
+            "range": "± 11",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traceability_matrix/1000",
+            "value": 35699,
+            "range": "± 437",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traceability_matrix/10000",
+            "value": 767536,
+            "range": "± 3413",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "diff/100",
+            "value": 43953,
+            "range": "± 211",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "diff/1000",
+            "value": 477840,
+            "range": "± 3625",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "diff/10000",
+            "value": 6426741,
+            "range": "± 289433",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "query/100",
+            "value": 636,
+            "range": "± 8",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "query/1000",
+            "value": 8613,
+            "range": "± 39",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "query/10000",
+            "value": 267524,
+            "range": "± 1765",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "document_parse/10",
+            "value": 21741,
+            "range": "± 157",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "document_parse/100",
+            "value": 126033,
+            "range": "± 1567",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "document_parse/1000",
+            "value": 1121805,
+            "range": "± 15088",
             "unit": "ns/iter"
           }
         ]
