@@ -663,4 +663,81 @@ mod tests {
         let r = Row::new("source", "a/b.rs", "kani-assume", "h");
         assert_eq!(parse_ledger(&r.to_tsv()).unwrap(), vec![r]);
     }
+
+    // fable044 review reproducers: escapes the source scan does not report.
+
+    /// `Local Axiom`, an attributed axiom and an axiom after another
+    /// sentence on its line are axioms; the scan anchors on line start.
+    #[test]
+    fn fable044_rocq_axiom_not_at_line_start_is_found() {
+        let src = "Local Axiom local_axiom : False.\n\
+                   #[local] Axiom attr_axiom : False.\n\
+                   Lemma ok : True. Proof. exact I. Qed. Axiom same_line : False.\n";
+        let names: Vec<String> = scan_rocq("a.v", src).into_iter().map(|r| r.name).collect();
+        assert_eq!(names, vec!["local_axiom", "attr_axiom", "same_line"]);
+    }
+
+    /// A string literal holding the comment opener is not a comment: what
+    /// follows it is still scanned.
+    #[test]
+    fn fable044_rocq_comment_opener_in_a_string_hides_nothing() {
+        let open = concat!("(", "*");
+        let src = format!(
+            "Definition s := \"{open}\".\nAxiom after_string : False.\nLemma l : False. Proof. Admitted.\n"
+        );
+        assert_eq!(
+            kinds(&scan_rocq("a.v", &src)),
+            vec![
+                ("axiom".to_string(), "after_string".to_string()),
+                ("admitted".to_string(), "l".to_string()),
+            ]
+        );
+    }
+
+    /// `//` inside a string literal does not start a comment.
+    #[test]
+    fn fable044_kani_assume_after_a_url_string_is_found() {
+        let src = concat!(
+            "fn h() { let u = \"http://example.com\"; kani",
+            "::assume(true); }\n"
+        );
+        assert_eq!(
+            kinds(&scan_kani("k.rs", src)),
+            vec![("kani-assume".to_string(), "h".to_string())]
+        );
+    }
+
+    /// An imported `assume` narrows a Kani harness like the qualified call.
+    #[test]
+    fn fable044_kani_assume_called_through_a_use_is_found() {
+        let src = concat!(
+            "use kani",
+            "::assume;\n#[kani::proof]\nfn h() { let x: u8 = kani::any(); assume",
+            "(x < 3); }\n"
+        );
+        assert_eq!(
+            kinds(&scan_kani("k.rs", src)),
+            vec![("kani-assume".to_string(), "h".to_string())]
+        );
+    }
+
+    /// `cfg_attr(verus_keep_ghost, verifier::external_body)` is the usual
+    /// spelling in a crate that also builds with plain cargo, and a
+    /// path-qualified `assume` is still Verus's `assume`.
+    #[test]
+    fn fable044_verus_cfg_attr_external_body_and_qualified_assume_are_found() {
+        let src = concat!(
+            "verus",
+            "! {\n#[cfg_attr(verus_keep_ghost, verifier::external",
+            "_body)]\nfn eb() {}\nproof fn p() { vstd::prelude::assume",
+            "(false); }\n}\n"
+        );
+        assert_eq!(
+            kinds(&scan_verus("v.rs", src)),
+            vec![
+                ("external_body".to_string(), "eb".to_string()),
+                ("assume".to_string(), "p".to_string()),
+            ]
+        );
+    }
 }
