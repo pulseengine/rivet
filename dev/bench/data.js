@@ -1,200 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796822360886,
+  "lastUpdate": 1796862371130,
   "repoUrl": "https://github.com/pulseengine/rivet",
   "entries": {
     "Rivet Criterion Benchmarks": [
-      {
-        "commit": {
-          "author": {
-            "email": "ralf_beier@me.com",
-            "name": "Ralf Anton Beier",
-            "username": "avrabe"
-          },
-          "committer": {
-            "email": "noreply@github.com",
-            "name": "GitHub",
-            "username": "web-flow"
-          },
-          "distinct": false,
-          "id": "bc26179fee460bdfecc0e6baf7bbe10868b8d9d0",
-          "message": "ci: pin every third-party action to a full commit SHA (#1303)\n\n* ci: pin every third-party action to a full commit SHA\n\nThe org will require SHA-pinned actions; this pins the 29 references that\nstill used a ref name and adds a version comment to the one pin that lacked\none. Each SHA was resolved from upstream with git ls-remote:\n\n- dtolnay/rust-toolchain@stable (26) and @1.89.0 (1): the head of the\n  branch of that name, since the branch name selects the toolchain;\n  39008827 (stable) and d92bbbb0 (1.89.0).\n- bazel-contrib/setup-bazel@0.19.2 (2): the commit the annotated tag points\n  to, f34d6a05, not the tag object e1614ab8.\n- pulseengine/temper gate-probe, already pinned to 03a53ca7: temper has no\n  release tags, so the comment names main, 2026-11-11, temper#90.\n\nEvery uses: line in .github/workflows and .github/actions now reads\nowner/action@<40-hex> # <version>, local ./ actions aside. The README\nexamples in .github/actions/compliance are documentation for consumers and\nkeep their ref names.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_015HMQUV3u86jN2hmCtXNTc9\n\n* ci(release): pin Rust 1.100.0 on the SHA-pinned toolchain action\n\nSame change as release/v0.43.x (#1322): the five release.yml toolchain\nsteps use dtolnay/rust-toolchain@fa04a145 with toolchain: 1.100.0, so\nmain and the release branch carry one pin. Owner fleet rule 2026-11-21.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_015HMQUV3u86jN2hmCtXNTc9\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
-          "timestamp": "2026-11-22T04:35:28Z",
-          "tree_id": "f3ea89d6bd547bc782570d1b12c7e4c08db79d79",
-          "url": "https://github.com/pulseengine/rivet/commit/bc26179fee460bdfecc0e6baf7bbe10868b8d9d0"
-        },
-        "date": 1795326680206,
-        "tool": "cargo",
-        "benches": [
-          {
-            "name": "store_insert/100",
-            "value": 82858,
-            "range": "± 693",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_insert/1000",
-            "value": 942141,
-            "range": "± 11694",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_insert/10000",
-            "value": 15525652,
-            "range": "± 497401",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_lookup/100",
-            "value": 1570,
-            "range": "± 11",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_lookup/1000",
-            "value": 19157,
-            "range": "± 162",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_lookup/10000",
-            "value": 327056,
-            "range": "± 3391",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_by_type/100",
-            "value": 76,
-            "range": "± 0",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_by_type/1000",
-            "value": 76,
-            "range": "± 0",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_by_type/10000",
-            "value": 75,
-            "range": "± 0",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "schema_load_and_merge",
-            "value": 2639117,
-            "range": "± 17101",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "link_graph_build/100",
-            "value": 174492,
-            "range": "± 1233",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "link_graph_build/1000",
-            "value": 1980625,
-            "range": "± 10969",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "link_graph_build/10000",
-            "value": 36197816,
-            "range": "± 886909",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "validate/100",
-            "value": 737743,
-            "range": "± 7538",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "validate/1000",
-            "value": 17030390,
-            "range": "± 214259",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "validate/10000",
-            "value": 1059379363,
-            "range": "± 4442866",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "traceability_matrix/100",
-            "value": 3926,
-            "range": "± 26",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "traceability_matrix/1000",
-            "value": 42134,
-            "range": "± 273",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "traceability_matrix/10000",
-            "value": 936021,
-            "range": "± 7255",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "diff/100",
-            "value": 54845,
-            "range": "± 467",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "diff/1000",
-            "value": 576400,
-            "range": "± 3059",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "diff/10000",
-            "value": 8069040,
-            "range": "± 429832",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "query/100",
-            "value": 1076,
-            "range": "± 7",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "query/1000",
-            "value": 11836,
-            "range": "± 99",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "query/10000",
-            "value": 339991,
-            "range": "± 2872",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "document_parse/10",
-            "value": 29239,
-            "range": "± 194",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "document_parse/100",
-            "value": 171880,
-            "range": "± 1262",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "document_parse/1000",
-            "value": 1541468,
-            "range": "± 19475",
-            "unit": "ns/iter"
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -5759,6 +5567,198 @@ window.BENCHMARK_DATA = {
             "name": "document_parse/1000",
             "value": 1090759,
             "range": "± 6498",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "ralf_beier@me.com",
+            "name": "Ralf Anton Beier",
+            "username": "avrabe"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1c1e5d48ce7b9ffb8af8b3285c318ed8f9bb0048",
+          "message": "build(deps): move serde crates and pin-project-lite off yanked versions (#1412)\n\n* build(deps): move serde, serde_core, serde_derive off yanked 1.0.229\n\nserde, serde_core and serde_derive 1.0.229 are yanked on crates.io.\nThis is a lockfile-only update to 1.0.230 in Cargo.lock and\nfuzz/Cargo.lock; no manifest changes.\n\ncargo-deny reports the yanked crates as warnings on main (rivet's\ndeny.toml leaves yanked at the default), so this clears the warnings\nrather than unblocking a failing check.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01KEjmjc2eE5UAjixxptFkdZ\n\n* build(deps): move pin-project-lite off yanked 0.2.17\n\npin-project-lite 0.2.17 and 0.2.18 are yanked on crates.io. This\nupdates Cargo.lock and fuzz/Cargo.lock to 0.2.19, the next version that\nisn't yanked. Lockfile only; no manifest changes. cargo-deny\nreports no yanked crates in either lockfile now.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01KEjmjc2eE5UAjixxptFkdZ\n\n* build(deps): move the cargo-vet exemptions to the replacement versions\n\nserde, serde_core, serde_derive 1.0.229 and pin-project-lite 0.2.17\nwere vetted by exemption, not audit, and no imported audit covers the\nreplacement versions yet. Each exemption moves to the version that\nreplaces it (1.0.230, 0.2.19): the same four crates, the same\ncriteria, no new trust entry and no added exemption. cargo vet\n--locked passes.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01KEjmjc2eE5UAjixxptFkdZ\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-09T23:28:14Z",
+          "tree_id": "11db6fd25b1cd03ba5072e955f06d49c923d984a",
+          "url": "https://github.com/pulseengine/rivet/commit/1c1e5d48ce7b9ffb8af8b3285c318ed8f9bb0048"
+        },
+        "date": 1796862370061,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "store_insert/100",
+            "value": 87179,
+            "range": "± 2766",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_insert/1000",
+            "value": 931391,
+            "range": "± 5303",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_insert/10000",
+            "value": 15625599,
+            "range": "± 1330875",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_lookup/100",
+            "value": 1979,
+            "range": "± 81",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_lookup/1000",
+            "value": 24108,
+            "range": "± 362",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_lookup/10000",
+            "value": 373478,
+            "range": "± 3833",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_by_type/100",
+            "value": 96,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_by_type/1000",
+            "value": 97,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_by_type/10000",
+            "value": 98,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "schema_load_and_merge",
+            "value": 2656722,
+            "range": "± 47887",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "link_graph_build/100",
+            "value": 173204,
+            "range": "± 1023",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "link_graph_build/1000",
+            "value": 1974725,
+            "range": "± 9146",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "link_graph_build/10000",
+            "value": 31716422,
+            "range": "± 1365340",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "validate/100",
+            "value": 770458,
+            "range": "± 20247",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "validate/1000",
+            "value": 19551715,
+            "range": "± 285666",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "validate/10000",
+            "value": 1413608306,
+            "range": "± 24183153",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traceability_matrix/100",
+            "value": 4260,
+            "range": "± 24",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traceability_matrix/1000",
+            "value": 46052,
+            "range": "± 644",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traceability_matrix/10000",
+            "value": 840023,
+            "range": "± 10773",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "diff/100",
+            "value": 62052,
+            "range": "± 954",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "diff/1000",
+            "value": 725030,
+            "range": "± 5663",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "diff/10000",
+            "value": 8715394,
+            "range": "± 253142",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "query/100",
+            "value": 1311,
+            "range": "± 11",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "query/1000",
+            "value": 15250,
+            "range": "± 138",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "query/10000",
+            "value": 270020,
+            "range": "± 3538",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "document_parse/10",
+            "value": 27782,
+            "range": "± 613",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "document_parse/100",
+            "value": 170589,
+            "range": "± 2064",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "document_parse/1000",
+            "value": 1550533,
+            "range": "± 13454",
             "unit": "ns/iter"
           }
         ]
