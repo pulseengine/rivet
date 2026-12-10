@@ -86,5 +86,27 @@ for j in kani verus rocq trust-ledger; do
   expect fail pull_request "a failed $j fails the gate"
 done
 
+# Mutation jobs (rivet-mutants-gate, 2026-12-10): CI Gate needs that run in
+# the merge queue only. A skip passes on pull_request, push and schedule, or
+# when rust=false; a queue run with rust=true must have run them.
+MUT_OK="mutants-cli=success mutants-core-pr=success"
+Q_OK="fmt=success clippy=success test=success msrv=success semver-checks=skipped deny=success docs-check=success yaml-lint=success traceability=success wasm-seam=success supply-chain=skipped kani=skipped verus=skipped rocq=skipped trust-ledger=success"
+needs success true true true $Q_OK $MUT_OK
+expect pass merge_group "queue run: mutation jobs succeeded"
+needs success true true true $Q_OK mutants-cli=skipped mutants-core-pr=success
+expect fail merge_group "queue run: mutants-cli skipped although rust=true"
+needs success true true true $Q_OK mutants-cli=success mutants-core-pr=skipped
+expect fail merge_group "queue run: mutants-core-pr skipped although rust=true"
+needs success true true true $ALL_OK $PROOFS_OK mutants-cli=skipped mutants-core-pr=skipped
+expect pass pull_request "PR run: mutation jobs skip by event"
+expect pass push "push run: mutation jobs skip by event"
+PROOFS=false needs success false true false fmt=skipped clippy=skipped test=success msrv=skipped semver-checks=skipped deny=skipped docs-check=success yaml-lint=success traceability=success wasm-seam=skipped supply-chain=skipped kani=skipped verus=skipped rocq=skipped trust-ledger=skipped mutants-cli=skipped mutants-core-pr=skipped
+expect pass merge_group "queue run, rust=false: mutation jobs skipped by the detector"
+for j in mutants-cli mutants-core-pr; do
+  needs success true true true $Q_OK $MUT_OK
+  sed -i.bak "s/\"$j\":{\"result\":\"success\"/\"$j\":{\"result\":\"failure\"/" "$tmp/needs.json"
+  expect fail merge_group "queue run: a failed $j (surviving mutant) fails the gate"
+done
+
 if [ "$fails" -ne 0 ]; then echo "ci-gate-check_test: $fails failure(s)"; exit 1; fi
 echo "ci-gate-check_test: all passed"

@@ -24,6 +24,7 @@ skip_output() {
     test | supply-chain) echo tests ;;
     wasm-seam) echo wasm ;;
     kani) echo rust ;;
+    mutants-cli | mutants-core-pr) echo rust ;;
     verus | rocq | trust-ledger) echo proofs ;;
   esac
 }
@@ -33,6 +34,8 @@ skip_events() {
     semver-checks) echo "push merge_group schedule workflow_dispatch" ;;
     supply-chain) echo "merge_group" ;;
     kani | verus | rocq) echo "merge_group" ;;
+    # rivet-mutants-gate (2026-12-10): they run in the merge queue only
+    mutants-cli | mutants-core-pr) echo "pull_request push schedule" ;;
   esac
 }
 
