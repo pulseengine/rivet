@@ -10809,7 +10809,7 @@ artifacts:
   - id: REQ-429
     type: requirement
     title: "a requirement declares where it must pass (verify-on), and require: results needs a pass in each (#1241)"
-    status: implemented
+    status: verified
     description: |-
       REQ-417 keeps the latest result per environment, so a failure on one target is no longer hidden by a newer pass on another. A requirement still could not say where it must pass: a pass on macos-arm64 alone made it ready under release.require: results (REQ-413) although it never ran on rpi5. The owner chose a declared field over deriving the list from variant bindings (#1241; gale's semaphore variants share a feature but do not all run on every lane).
 
@@ -10833,7 +10833,7 @@ artifacts:
   - id: REQ-430
     type: requirement
     title: "experiment cards are frozen at a git tag before they run, and validate refuses an edited card or a verdict from another commit (#1385)"
-    status: implemented
+    status: verified
     description: |-
       Experiments (friction x model, proofbench, the System One classifier pre-registration) each had their own harness and their own idea of when a result counts; none was an artifact, so a requirement resting on an experiment could not link to it and nothing checked that the prediction and judging rule were fixed before the data was seen. The owner chose this design on 2026-12-03 (#1385): two types, a new card supersedes an inconclusive one, a frozen card is never edited or re-frozen, `rivet experiment freeze` is in scope, and the System One classifier pre-registration pilots it.
 
