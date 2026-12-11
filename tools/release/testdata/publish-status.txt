@@ -1,0 +1,2 @@
+vscode-marketplace=success
+open-vsx=success

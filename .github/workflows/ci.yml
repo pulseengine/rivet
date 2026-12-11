@@ -296,6 +296,8 @@ jobs:
         run: bash tools/release/changelog-drift_test.sh
       - name: Open VSX publish mode tests (REQ-397)
         run: bash tools/release/openvsx-publish_test.sh
+      - name: Release publish-status tests
+        run: bash tools/release/publish-status_test.sh
       - name: Mutation test-process memory cap tests (#1031)
         run: bash tools/ci/memcap_test.sh
       # CI steps count as verification evidence only with a gate test: these
@@ -1590,57 +1592,15 @@ jobs:
             exit 1
           fi
           echo "diff lines: $(wc -l < pr.diff | tr -d ' ')"
-      - name: Run cargo-mutants
-        # #590 memory guard (see mutants-core above): cap address space at
-        # 48 GiB so a memory-runaway mutant aborts ENOMEM process-local
-        # instead of OOM-killing the shared host. `|| true` keeps a clipped
-        # mutant as error, not a gate failure — the explicit check step
-        # below is what would report a real failure.
-        run: |
-          ulimit -v 50331648
-          if [ ! -s pr.diff ]; then
-            echo "no Rust changes in this diff — nothing to mutate"
-            exit 0
-          fi
-          # Record cargo-mutants' own exit status. The check step needs
-          # it to tell "ran fine, nothing in scope" apart from "crashed"
-          # — both leave no mutants-out/.
-          set +e
-          cargo mutants -p rivet-core -p rivet-yaml --timeout 60 --jobs 1 --output mutants-out --in-diff pr.diff -- --lib
-          echo "$?" > mutants-exit-status
-          set -e
-          echo "cargo-mutants exit status: $(cat mutants-exit-status)"
-      - name: Check surviving mutants
-        # Mirrors the mutants-cli gate: missing evidence is RED, an
-        # empty-scope run (rivet-cli-only change) is honest green. A real
-        # MISSED count fails the job, and CI Gate with it.
-        run: |
-          REPORT=mutants-out/mutants.out
-          if [ ! -s pr.diff ]; then
-            echo "no Rust changes in this diff — nothing to mutate, nothing to check"
-            exit 0
-          fi
-          if [ ! -f "$REPORT/outcomes.json" ]; then
-            STATUS="$(cat mutants-exit-status 2>/dev/null || echo missing)"
-            if [ "$STATUS" = "0" ]; then
-              echo "cargo-mutants exited 0 and wrote no report: this PR's diff contains no rivet-core mutants (the changed code lives in another crate). Nothing for this gate to check."
-              echo "NOTE: rivet-cli changes are covered by the sibling mutants-cli hard gate."
-              exit 0
-            fi
-            echo "::error::no $REPORT/outcomes.json and cargo-mutants exited '$STATUS' — it crashed or its output layout changed; refusing to report a pass over missing evidence"
-            ls -R mutants-out 2>/dev/null || echo "(no mutants-out/ at all)"
-            exit 1
-          fi
-          MISSED=0
-          if [ -f "$REPORT/missed.txt" ]; then
-            MISSED=$(wc -l < "$REPORT/missed.txt" | tr -d ' ')
-          fi
-          echo "Surviving mutants in rivet-core (diff-scoped): $MISSED"
-          if [ "$MISSED" -gt 0 ]; then
-            echo "::error::$MISSED mutant(s) survived in code this PR changed — add tests to kill them (advisory — the workflow does not fail on this until promotion)"
-            head -30 "$REPORT/missed.txt"
-            exit 1
-          fi
+      - name: Run cargo-mutants and check surviving mutants
+        # tools/ci/mutants-in-diff.sh holds the run (with the #590 memory
+        # cap) and the verdict: missing evidence is RED, an empty-scope run
+        # (rivet-cli-only change) is honest green, a real MISSED count fails
+        # the job and CI Gate with it. The plant control
+        # mutation-gate-surviving-mutant (ci-controls.toml, ci-controls job
+        # below) runs the same script on a planted untested function and
+        # requires it to go red.
+        run: bash tools/ci/mutants-in-diff.sh pr.diff rivet-core rivet-yaml
       - name: Upload mutants report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -1648,6 +1608,35 @@ jobs:
           name: mutants-report-rivet-core-pr-0-of-1
           path: mutants-out/mutants.out/
           if-no-files-found: warn
+
+  # ── Planted controls (nightly + manual) ──────────────────────────
+  # ci-controls.toml lists checks that must be shown able to fail: each
+  # control runs its check on a copy of HEAD (must pass) and on a copy with a
+  # planted bad input (must fail with the named output). Run by
+  # pulseengine/plant, pinned by commit (pre-1.0, no release), the way
+  # witness's ci.yml runs it. Scheduled and dispatched runs only, so no fork
+  # code reaches it (plant executes the manifest's run commands), and on a
+  # GitHub-hosted runner, so the mutation control's build stays out of the
+  # rust-cpu queue the rivet-mutants-gate kill criterion watches. Not a CI
+  # Gate need: it never runs on a PR or in the queue.
+  ci-controls:
+    name: Planted controls (plant)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # SHA-pinned (REQ-267)
+        with:
+          toolchain: 1.100.0
+      - name: Install cargo-mutants
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        with:
+          tool: cargo-mutants
+      - name: Every planted control must fail its check
+        uses: pulseengine/plant@1cda8c9afe5c00a7d21d82ecb3729a813234c892 # pre-1.0, adds action.yml (plant#3)
+        with:
+          manifest: ci-controls.toml
 
   # ── Fuzz testing (main only — too slow for PRs) ───────────────────
   fuzz:

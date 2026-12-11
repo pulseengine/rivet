@@ -1,0 +1,35 @@
+# Planted controls for rivet CI checks, run by pulseengine/plant in the
+# ci-controls job of .github/workflows/ci.yml (nightly and on dispatch). Each
+# control runs its check on a copy of HEAD (must pass) and on a copy with the
+# directory named in `plant` overlaid (must fail with the given output).
+# Locally: `plant` from the repository root (needs cargo-mutants on PATH for
+# the mutation control).
+
+# The diff-scoped mutation gate (mutants-core-pr, a CI Gate need in the merge
+# queue since rivet-mutants-gate, 2026-12-10) must go red on a surviving
+# mutant. The plant appends an untested function to rivet-core/src/lib.rs,
+# writes the diff of that edit, and runs the gate's own script on it. The
+# function is appended rather than patched in so the control does not rot as
+# lib.rs changes. On the unplanted copy the diff is empty and the script
+# reports nothing to mutate: the baseline proves the script runs, not that
+# it can pass on mutants; the gate's own queue runs show that.
+[[control]]
+id = "mutation-gate-surviving-mutant"
+check = "Mutation Testing (rivet-core, PR-diff)"
+run = 'if [ -f planted-untested-fn.rs ]; then cp rivet-core/src/lib.rs lib.rs.orig && cat planted-untested-fn.rs >> rivet-core/src/lib.rs && { diff -u --label a/rivet-core/src/lib.rs --label b/rivet-core/src/lib.rs lib.rs.orig rivet-core/src/lib.rs > planted.diff; [ $? -eq 1 ]; }; else : > planted.diff; fi && bash tools/ci/mutants-in-diff.sh planted.diff rivet-core rivet-yaml'
+plant = "ci-controls/mutation-gate-surviving-mutant"
+expect = "fail"
+stderr_or_stdout_matches = 'Surviving mutants in rivet-core rivet-yaml \(diff-scoped\): [1-9][\s\S]*planted_control_untested'
+timeout = 3600
+
+# A failed publish channel must turn the release's publish-status job red
+# (release.yml). The plant replaces the all-success fixture with one where
+# Open VSX failed, the v0.43.3..v0.44.0 case that went unseen.
+[[control]]
+id = "release-publish-failure-flagged"
+check = "Publish channels status"
+run = "bash tools/release/publish-status.sh tools/release/testdata/publish-status.txt"
+plant = "ci-controls/release-publish-failure-flagged"
+expect = "fail"
+stderr_or_stdout_matches = '::error::open-vsx publish did not succeed \(failure\)'
+timeout = 60

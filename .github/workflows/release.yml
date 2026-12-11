@@ -740,6 +740,10 @@ jobs:
     # `build-test-evidence` is already continue-on-error for the same reason; the
     # core release (binaries + GitHub Release via create-release) still gates.
     continue-on-error: true
+    # Read by publish-status below: continue-on-error hides this job's failure
+    # from the run conclusion, so the result travels as an output.
+    outputs:
+      result: ${{ steps.result.outputs.result }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -749,15 +753,28 @@ jobs:
         with:
           node-version: '22'
       - name: Publish to Marketplace
+        id: publish
         env:
           VSCE_PAT: ${{ secrets.VSCE_PAT }}
         run: |
           if [ -z "$VSCE_PAT" ]; then
             echo "::warning::VSCE_PAT secret is not configured. VSIX is attached to the GitHub Release but WILL NOT be published to the Marketplace."
             echo "::warning::See https://code.visualstudio.com/api/working-with-extensions/publishing-extension for PAT setup."
+            echo "published=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           npx @vscode/vsce publish --packagePath vsix/*.vsix
+          echo "published=true" >> "$GITHUB_OUTPUT"
+      - name: Record publish result
+        id: result
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+          PUBLISHED: ${{ steps.publish.outputs.published }}
+        run: |
+          r="$JOB_STATUS"
+          if [ "$r" = success ] && [ "$PUBLISHED" != true ]; then r=skipped; fi
+          echo "result=$r" >> "$GITHUB_OUTPUT"
 
   # REQ-397: Open VSX is the registry VSCodium, Cursor, Windsurf and other
   # VS Code forks install from. Same VSIX as the Marketplace (the artifact
@@ -776,6 +793,8 @@ jobs:
     permissions:
       contents: read
       id-token: write
+    outputs:
+      result: ${{ steps.result.outputs.result }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -809,3 +828,44 @@ jobs:
           done
           echo "::error::Open VSX does not list pulseengine.rivet-sdlc ${ver} after publishing (last HTTP ${code})"
           exit 1
+      - name: Record publish result
+        id: result
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+          PUBLISHED: ${{ steps.publish.outputs.published }}
+        run: |
+          r="$JOB_STATUS"
+          if [ "$r" = success ] && [ "$PUBLISHED" != true ]; then r=skipped; fi
+          echo "result=$r" >> "$GITHUB_OUTPUT"
+
+  # A failed publish channel must be visible. Both publish jobs are
+  # continue-on-error (release-npm.yml fires only on a `success` Release
+  # run), so a failure there leaves the run green: Open VSX failed from
+  # v0.43.3 to v0.44.0 without anyone seeing it. This job reads each
+  # channel's recorded result and goes red, with an error annotation per
+  # channel, when one did not publish. It is continue-on-error itself for the
+  # same npm reason, so it flags the release without blocking release-npm.
+  # npm publishing is release-npm.yml's own run and goes red there.
+  # The plant control release-publish-failure-flagged (ci-controls.toml)
+  # requires tools/release/publish-status.sh to fail on a planted failed
+  # channel.
+  publish-status:
+    name: Publish channels status
+    needs: [create-release, publish-vsix-marketplace, publish-vsix-openvsx]
+    if: always() && needs.create-release.result == 'success'
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: tools/release
+      - name: Check every channel published
+        env:
+          MARKETPLACE: ${{ needs.publish-vsix-marketplace.outputs.result }}
+          OPENVSX: ${{ needs.publish-vsix-openvsx.outputs.result }}
+        run: |
+          printf 'vscode-marketplace=%s\nopen-vsx=%s\n' "$MARKETPLACE" "$OPENVSX" > "$RUNNER_TEMP/publish-status.txt"
+          bash tools/release/publish-status.sh "$RUNNER_TEMP/publish-status.txt"
