@@ -10852,3 +10852,24 @@ artifacts:
       model: claude-opus-5-5
       timestamp: 2026-12-03T10:30:00Z
     release: v0.44.0
+  - id: REQ-432
+    type: requirement
+    title: "rivet-yaml refuses nesting deeper than a fixed cap with a file:line:column error instead of overflowing the stack (#1392)"
+    status: draft
+    description: |-
+      Owner decision rivet-1392-depth (2026-12-10): planned in the post-v0.44.0 order directly after #1380; no release until the owner scopes it. Measured on rivet 0.44.0 (debug build f57e5bf9): `rivet yaml to-json` on `x: ` followed by 10,000 `[`, `1` and 10,000 `]` (about 20 KB) aborts with "thread 'main' has overflowed its stack", exit 134; 1,000 deep parses. #1392 measured the release build aborting at 20,000 and at 50,000 nested `{a: `. The parser and deserializer recurse once per flow level, so every surface that reads YAML (validate, serve, LSP, MCP, yaml to-json) can be aborted by one crafted file in the repository it checks, where a parse error is the specified outcome. Alias expansion is already bounded (repetition limit exceeded); nesting depth is not.
+
+      ACCEPTANCE (draft): rivet-yaml refuses a document whose flow or block nesting exceeds a fixed cap, reporting file:line:column of the first level past the cap, in the same way as the alias repetition limit. `rivet yaml to-json` on 20,000 and 50,000 nested `[` and on 50,000 nested `{a: ` exits 1 with that error on stderr and nothing on stdout, never 134, in debug and release builds. A unit test lives in rivet-yaml (the mutation gate runs --lib). The pinned yaml-test-suite oracle does not regress: no case it matched before is refused or changed. Negative control: nesting exactly at the cap parses; one level more is refused.
+    tags: [yaml, robustness, parser]
+    fields:
+      category: functional
+      priority: should
+    links:
+      - type: traces-to
+        target: REQ-346
+      - type: traces-to
+        target: REQ-408
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-11T00:00:00Z
