@@ -300,6 +300,8 @@ jobs:
         run: bash tools/release/publish-status_test.sh
       - name: Mutation test-process memory cap tests (#1031)
         run: bash tools/ci/memcap_test.sh
+      - name: Diff-scoped mutation gate verdict tests
+        run: bash tools/ci/mutants-in-diff_test.sh
       # CI steps count as verification evidence only with a gate test: these
       # fail if the Kani proof selection or the release test-evidence build
       # regresses, neither of which blocks a PR on its own.

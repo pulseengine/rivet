@@ -12,9 +12,14 @@
 # than a copy of it.
 #
 # Exit codes: 0 nothing to mutate, or every mutant caught; 1 a mutant
-# survived, or the evidence is missing (cargo-mutants crashed or its output
-# layout changed). Output goes to ./mutants-out (the job uploads
+# survived, or the evidence is missing or void (cargo-mutants crashed, its
+# output layout changed, or its unmutated baseline failed so no mutant was
+# tested). Output goes to ./mutants-out (the job uploads
 # mutants-out/mutants.out/).
+#
+# MUTANTS_TIMEOUT (seconds, default 60) is cargo-mutants' --timeout, which
+# also bounds the unmutated baseline. The gate uses the default; the plant
+# control raises it because it builds from scratch on a slower runner.
 set -u
 
 if [ "$#" -lt 2 ]; then
@@ -37,12 +42,12 @@ for p in "${pkgs[@]}"; do pkg_args+=(-p "$p"); done
 # #590 memory guard: cap address space at 48 GiB so a memory-runaway mutant
 # aborts ENOMEM process-local instead of OOM-killing the shared host. Linux
 # only (macOS refuses `ulimit -v`); a local run elsewhere goes uncapped.
-# cargo-mutants' own exit status is recorded, not acted on: the verdict below
-# reads the report, and the status only tells "ran fine, nothing in scope"
-# apart from "crashed" when no report exists.
+# cargo-mutants' own exit status is recorded and checked below: without a
+# report it tells "ran fine, nothing in scope" apart from "crashed"; with one
+# it must say the mutants were actually tested.
 (
   if [ "$(uname -s)" = Linux ]; then ulimit -v 50331648 || exit 99; fi
-  cargo mutants "${pkg_args[@]}" --timeout 60 --jobs 1 --output mutants-out --in-diff "$diff_file" -- --lib
+  cargo mutants "${pkg_args[@]}" --timeout "${MUTANTS_TIMEOUT:-60}" --jobs 1 --output mutants-out --in-diff "$diff_file" -- --lib
 )
 STATUS=$?
 echo "cargo-mutants exit status: $STATUS"
@@ -61,6 +66,18 @@ if [ ! -f "$REPORT/outcomes.json" ]; then
   ls -R mutants-out 2>/dev/null || echo "(no mutants-out/ at all)"
   exit 1
 fi
+
+# A report alone is not enough: exit 4 means the unmutated baseline failed
+# or timed out, so no mutant was tested. The gate accepts a report only with
+# 0 (all caught), 2 (a mutant missed, counted below) or 3 (a mutant timed
+# out).
+case "$STATUS" in
+  0 | 2 | 3) ;;
+  *)
+    echo "::error::cargo-mutants exited $STATUS with a report present (4 = the unmutated baseline failed or timed out, so no mutant was tested); refusing to report a pass"
+    exit 1
+    ;;
+esac
 
 MISSED=0
 if [ -f "$REPORT/missed.txt" ]; then

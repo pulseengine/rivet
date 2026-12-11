@@ -13,10 +13,13 @@
 # lib.rs changes. On the unplanted copy the diff is empty and the script
 # reports nothing to mutate: the baseline proves the script runs, not that
 # it can pass on mutants; the gate's own queue runs show that.
+# MUTANTS_TIMEOUT is raised from the gate's 60 s because cargo-mutants'
+# --timeout also bounds the unmutated baseline, which here runs on a fresh
+# build on a GitHub-hosted runner; a timed-out baseline fails the gate.
 [[control]]
 id = "mutation-gate-surviving-mutant"
 check = "Mutation Testing (rivet-core, PR-diff)"
-run = 'if [ -f planted-untested-fn.rs ]; then cp rivet-core/src/lib.rs lib.rs.orig && cat planted-untested-fn.rs >> rivet-core/src/lib.rs && { diff -u --label a/rivet-core/src/lib.rs --label b/rivet-core/src/lib.rs lib.rs.orig rivet-core/src/lib.rs > planted.diff; [ $? -eq 1 ]; }; else : > planted.diff; fi && bash tools/ci/mutants-in-diff.sh planted.diff rivet-core rivet-yaml'
+run = 'if [ -f planted-untested-fn.rs ]; then cp rivet-core/src/lib.rs lib.rs.orig && cat planted-untested-fn.rs >> rivet-core/src/lib.rs && { diff -u --label a/rivet-core/src/lib.rs --label b/rivet-core/src/lib.rs lib.rs.orig rivet-core/src/lib.rs > planted.diff; [ $? -eq 1 ]; }; else : > planted.diff; fi && MUTANTS_TIMEOUT=900 bash tools/ci/mutants-in-diff.sh planted.diff rivet-core rivet-yaml'
 plant = "ci-controls/mutation-gate-surviving-mutant"
 expect = "fail"
 stderr_or_stdout_matches = 'Surviving mutants in rivet-core rivet-yaml \(diff-scoped\): [1-9][\s\S]*planted_control_untested'
