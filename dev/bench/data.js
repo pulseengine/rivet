@@ -1,200 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796929199779,
+  "lastUpdate": 1796947834505,
   "repoUrl": "https://github.com/pulseengine/rivet",
   "entries": {
     "Rivet Criterion Benchmarks": [
-      {
-        "commit": {
-          "author": {
-            "email": "ralf_beier@me.com",
-            "name": "Ralf Anton Beier",
-            "username": "avrabe"
-          },
-          "committer": {
-            "email": "noreply@github.com",
-            "name": "GitHub",
-            "username": "web-flow"
-          },
-          "distinct": true,
-          "id": "d9e7913b01214bb4285e0e7903bfef31766c135f",
-          "message": "security: url 2.5.9 for RUSTSEC-2026-0592 (#1327)\n\n* fix(deps): url 2.5.9 for RUSTSEC-2026-0592\n\nurl 2.5.8 -> 2.5.9 (Url::origin() stack overflow, RUSTSEC-2026-0592),\nwith form_urlencoded 1.2.2 -> 1.2.3. Lockfile only, via\ncargo update -p url --precise 2.5.9. Of the three Cargo.lock files\nonly the root one carries url; compose-witness and fuzz have none.\n\nConfirmed with cargo audit 0.22.1 on each lock: root exits 0 with CI's\none ignore (RUSTSEC-2026-0462, recorded in deny.toml) and exits 1 on\nmain's lock, naming RUSTSEC-2026-0592; compose-witness and fuzz exit 0;\ncargo deny check advisories is ok. Fleet rule relayed by pulseengine.eu.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_015HMQUV3u86jN2hmCtXNTc9\n\n* chore(vet): exempt url 2.5.9 and form_urlencoded 1.2.3\n\ncargo vet --locked failed on #1327 with url 2.5.9 and form_urlencoded\n1.2.3 missing safe-to-deploy. url was already vetted by an exemption\n(2.5.8), which moves to 2.5.9; form_urlencoded 1.2.2 was covered by a\nmozilla audit import that stops at 1.2.2, so 1.2.3 gets an exemption.\nBoth are published by Manishearth. cargo vet --locked now succeeds.\n\nTrace: skip\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_015HMQUV3u86jN2hmCtXNTc9\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
-          "timestamp": "2026-11-22T14:42:45Z",
-          "tree_id": "420882cc1e24af66709e0a880e5a4561d717774a",
-          "url": "https://github.com/pulseengine/rivet/commit/d9e7913b01214bb4285e0e7903bfef31766c135f"
-        },
-        "date": 1795373839672,
-        "tool": "cargo",
-        "benches": [
-          {
-            "name": "store_insert/100",
-            "value": 84879,
-            "range": "± 381",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_insert/1000",
-            "value": 896790,
-            "range": "± 32642",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_insert/10000",
-            "value": 13416479,
-            "range": "± 656788",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_lookup/100",
-            "value": 2148,
-            "range": "± 44",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_lookup/1000",
-            "value": 25885,
-            "range": "± 251",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_lookup/10000",
-            "value": 423523,
-            "range": "± 5182",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_by_type/100",
-            "value": 94,
-            "range": "± 1",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_by_type/1000",
-            "value": 94,
-            "range": "± 0",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_by_type/10000",
-            "value": 94,
-            "range": "± 1",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "schema_load_and_merge",
-            "value": 2540936,
-            "range": "± 42661",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "link_graph_build/100",
-            "value": 173808,
-            "range": "± 616",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "link_graph_build/1000",
-            "value": 1917924,
-            "range": "± 61344",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "link_graph_build/10000",
-            "value": 26460646,
-            "range": "± 1017814",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "validate/100",
-            "value": 776669,
-            "range": "± 12451",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "validate/1000",
-            "value": 17678802,
-            "range": "± 410885",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "validate/10000",
-            "value": 1282124324,
-            "range": "± 14227359",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "traceability_matrix/100",
-            "value": 4483,
-            "range": "± 49",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "traceability_matrix/1000",
-            "value": 66947,
-            "range": "± 1100",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "traceability_matrix/10000",
-            "value": 932769,
-            "range": "± 32692",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "diff/100",
-            "value": 62988,
-            "range": "± 1536",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "diff/1000",
-            "value": 700350,
-            "range": "± 7208",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "diff/10000",
-            "value": 8578407,
-            "range": "± 449845",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "query/100",
-            "value": 1220,
-            "range": "± 25",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "query/1000",
-            "value": 15774,
-            "range": "± 509",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "query/10000",
-            "value": 383377,
-            "range": "± 2774",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "document_parse/10",
-            "value": 29338,
-            "range": "± 96",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "document_parse/100",
-            "value": 180799,
-            "range": "± 1519",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "document_parse/1000",
-            "value": 1631076,
-            "range": "± 18253",
-            "unit": "ns/iter"
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -5759,6 +5567,198 @@ window.BENCHMARK_DATA = {
             "name": "document_parse/1000",
             "value": 1119591,
             "range": "± 14130",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "ralf_beier@me.com",
+            "name": "Ralf Anton Beier",
+            "username": "avrabe"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6744dec74a5a7329ced6ba6597e4cec77e46ddff",
+          "message": "ci: move coverage, PR-diff mutation and bench off pull_request; gate mutation in the queue (#1417)\n\n* ci: move coverage, PR-diff mutation, bench and Kani off pull_request\n\nOwner decision rust-cpu-capacity (2026-12-09, after the v0.44.0 tag):\nfree rust-cpu capacity by running the heavy advisory jobs off the\nper-PR path.\n\n- mutants-cli and mutants-core-pr run in the merge queue (and on\n  workflow_dispatch) only, diffed against merge_group.base_sha.\n- Kani runs in the merge queue, on push, schedule and dispatch, and\n  no longer on pull_request. CI Gate's skip rule follows: kani may\n  skip on pull_request, no longer in the merge queue.\n- Code Coverage runs on push to main, schedule and dispatch only.\n- Benchmarks drops its pull_request trigger; push keeps the gh-pages\n  baseline, and workflow_dispatch is added.\n- Fuzz was already off pull_request (push and schedule), unchanged.\n\nci-gate-check_test.sh: 25 cases pass. Negative control: with the old\nci-gate-check.sh the two new cases fail (PR kani skip, queue kani skip).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01KEjmjc2eE5UAjixxptFkdZ\n\n* ci: gate diff-scoped mutation in the merge queue; keep Kani on PRs\n\nOwner decision rivet-mutants-gate (2026-12-10) replaces the recorded\n\"deliberately NOT gated\" mutation decision. mutants-cli and\nmutants-core-pr become CI Gate needs; both run in the merge queue on\nmerge_group.base_sha, so a surviving mutant in the queue entry's diff\nblocks the merge. mutants-core-pr drops continue-on-error.\nci-gate-check.sh lets them skip on pull_request, push and schedule, or\nwhen rust=false. Kill criterion, recorded in ci.yml: if the rust-cpu\nqueue p90 goes above 60 min after #1417, mutation moves to nightly\nadvisory, a change that goes back to the owner.\n\nThe Kani move from the previous commit is reverted. Kani runs on hosted\nubuntu, so the move freed no rust-cpu time; it stays on pull_request\nand skips in the queue, as on main.\n\nci-gate-check_test.sh passes, including 8 new mutation cases. Negative\ncontrols: main's ci-gate-check.sh fails 3 of them (the skips by event\nand detector), and a variant that also excludes merge_group fails 2\n(the queue skips with rust=true).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01KEjmjc2eE5UAjixxptFkdZ\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-10T21:39:21Z",
+          "tree_id": "96f119727fffa85c28fa52c88b551cf2393b6dc7",
+          "url": "https://github.com/pulseengine/rivet/commit/6744dec74a5a7329ced6ba6597e4cec77e46ddff"
+        },
+        "date": 1796947833107,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "store_insert/100",
+            "value": 61612,
+            "range": "± 338",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_insert/1000",
+            "value": 740319,
+            "range": "± 2478",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_insert/10000",
+            "value": 9856540,
+            "range": "± 482829",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_lookup/100",
+            "value": 1198,
+            "range": "± 9",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_lookup/1000",
+            "value": 14654,
+            "range": "± 87",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_lookup/10000",
+            "value": 307355,
+            "range": "± 24224",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_by_type/100",
+            "value": 57,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_by_type/1000",
+            "value": 58,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_by_type/10000",
+            "value": 58,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "schema_load_and_merge",
+            "value": 2009896,
+            "range": "± 17818",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "link_graph_build/100",
+            "value": 122549,
+            "range": "± 550",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "link_graph_build/1000",
+            "value": 1517752,
+            "range": "± 12180",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "link_graph_build/10000",
+            "value": 21462512,
+            "range": "± 149209",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "validate/100",
+            "value": 552381,
+            "range": "± 2177",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "validate/1000",
+            "value": 12822164,
+            "range": "± 111980",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "validate/10000",
+            "value": 809359107,
+            "range": "± 3676303",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traceability_matrix/100",
+            "value": 2923,
+            "range": "± 20",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traceability_matrix/1000",
+            "value": 31134,
+            "range": "± 248",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traceability_matrix/10000",
+            "value": 794696,
+            "range": "± 7240",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "diff/100",
+            "value": 41938,
+            "range": "± 187",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "diff/1000",
+            "value": 464355,
+            "range": "± 4814",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "diff/10000",
+            "value": 5942549,
+            "range": "± 28138",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "query/100",
+            "value": 670,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "query/1000",
+            "value": 8805,
+            "range": "± 58",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "query/10000",
+            "value": 285384,
+            "range": "± 1606",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "document_parse/10",
+            "value": 21192,
+            "range": "± 297",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "document_parse/100",
+            "value": 123090,
+            "range": "± 537",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "document_parse/1000",
+            "value": 1111749,
+            "range": "± 7939",
             "unit": "ns/iter"
           }
         ]
