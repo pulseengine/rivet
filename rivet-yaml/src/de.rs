@@ -120,8 +120,9 @@ fn build(src: &str, lines: &Lines) -> Result<Option<Node>> {
 
 struct Builder<'a> {
     lines: &'a Lines,
-    /// Nodes named by an anchor so far, in document order.
-    anchors: std::cell::RefCell<std::collections::HashMap<String, Node>>,
+    /// Nodes named by an anchor so far, in document order, each with its
+    /// height: the collections on its deepest path once expanded.
+    anchors: std::cell::RefCell<std::collections::HashMap<String, (Node, usize)>>,
     /// Nodes copied by alias expansion so far.
     expanded: std::cell::Cell<usize>,
 }
@@ -136,6 +137,20 @@ impl Node {
                 .map(|(k, v)| k.size().saturating_add(v.size()))
                 .fold(1, usize::saturating_add),
         }
+    }
+
+    /// Collections on the deepest path: 0 for a scalar. Every node the
+    /// builder makes is bounded by `RECURSION_LIMIT`, so this recursion is.
+    fn height(&self) -> usize {
+        let below = match &self.kind {
+            Kind::Scalar { .. } => return 0,
+            Kind::Seq(items) => items.iter().map(Node::height).max(),
+            Kind::Map(entries) => entries
+                .iter()
+                .map(|(k, v)| k.height().max(v.height()))
+                .max(),
+        };
+        below.unwrap_or(0).saturating_add(1)
     }
 }
 
@@ -162,19 +177,36 @@ impl Builder<'_> {
 
     fn define(&self, anchor_text: &str, node: &Node) {
         let name = anchor_text.trim_start_matches('&').to_string();
-        self.anchors.borrow_mut().insert(name, node.clone());
+        self.anchors
+            .borrow_mut()
+            .insert(name, (node.clone(), node.height()));
     }
 
-    /// The node an alias (`*name`) stands for, copied.
-    fn alias(&self, alias_text: &str, offset: usize) -> Result<Node> {
+    /// The node an alias (`*name`) stands for, copied. `depth` counts the
+    /// collections around the alias: the copy may not take the tree past
+    /// `RECURSION_LIMIT`, or chained anchors that are each shallow would
+    /// build a tree deep enough to overflow the stack (#1392).
+    fn alias(&self, alias_text: &str, offset: usize, depth: usize) -> Result<Node> {
         let name = alias_text.trim_start_matches('*');
-        let Some(node) = self.anchors.borrow().get(name).cloned() else {
+        let anchors = self.anchors.borrow();
+        let Some((node, height)) = anchors.get(name) else {
             return Err(syntax_error(
                 self.lines,
                 format!("unknown anchor `{name}`"),
                 offset,
             ));
         };
+        if depth.saturating_add(*height) > RECURSION_LIMIT {
+            return Err(syntax_error(
+                self.lines,
+                format!(
+                    "nesting depth limit exceeded: alias `{name}` expands past {RECURSION_LIMIT} nested collections"
+                ),
+                offset,
+            ));
+        }
+        let node = node.clone();
+        drop(anchors);
         let total = self.expanded.get().saturating_add(node.size());
         if total > ALIAS_EXPANSION_LIMIT {
             return Err(syntax_error(
@@ -228,7 +260,7 @@ impl Builder<'_> {
                         offset,
                     });
                 }
-                SyntaxKind::Alias => return self.alias(token.text(), offset),
+                SyntaxKind::Alias => return self.alias(token.text(), offset, depth),
                 SyntaxKind::PlainScalar => {
                     let text = cst_text::scalar_text(container)
                         .unwrap_or_else(|| token.text().to_string());
@@ -457,7 +489,11 @@ impl Builder<'_> {
                     }
                     SyntaxKind::Alias => {
                         flush(&mut plain, &mut plain_at, &mut items)?;
-                        items.push(self.alias(t.text(), usize::from(t.text_range().start()))?);
+                        items.push(self.alias(
+                            t.text(),
+                            usize::from(t.text_range().start()),
+                            depth,
+                        )?);
                     }
                     _ => {}
                 },
@@ -1156,6 +1192,60 @@ mod tests {
             err("a: *missing\n"),
             "unknown anchor `missing` at line 1 column 4"
         );
+    }
+
+    // rivet: verifies REQ-432
+    #[test]
+    fn an_alias_may_not_expand_past_the_nesting_cap() {
+        // `a` holds 127 nested sequences under the root mapping: 128 in all.
+        let k = 127;
+        let anchor = format!("a: &a {}1{}\n", "[".repeat(k), "]".repeat(k));
+        // At the root mapping's level the copy reaches exactly 128.
+        let ok: Value = from_str(&format!("{anchor}b: *a\n")).unwrap();
+        assert_eq!(ok["b"], ok["a"]);
+        // One sequence more around it is 129: refused at the alias, with its
+        // position, before anything is copied.
+        let line2 = format!("{anchor}c: [*a]\n");
+        assert_eq!(
+            err(&line2),
+            "nesting depth limit exceeded: alias `a` expands past 128 nested collections \
+             at line 2 column 5"
+        );
+        // Block form takes the same bound.
+        assert!(err(&format!("{anchor}c:\n  - *a\n")).starts_with("nesting depth limit exceeded"));
+        // A mapping counts as one level too: `{k: ...}` around 126
+        // sequences is 127 high, so 128 at the root mapping, 129 one deeper.
+        let map = format!("m: &m {{k: {}1{}}}\n", "[".repeat(126), "]".repeat(126));
+        let ok: Value = from_str(&format!("{map}n: *m\n")).unwrap();
+        assert_eq!(ok["n"], ok["m"]);
+        assert_eq!(
+            err(&format!("{map}o: [*m]\n")),
+            "nesting depth limit exceeded: alias `m` expands past 128 nested collections \
+             at line 2 column 5"
+        );
+    }
+
+    // rivet: verifies REQ-432
+    #[test]
+    fn chained_shallow_anchors_cannot_build_a_deep_tree() {
+        // Each anchor wraps the previous one in 126 sequences: every line is
+        // under the parser's cap, the expansion would be thousands deep.
+        let k = 126;
+        let mut doc = String::from("a0: &a0 1\n");
+        for i in 1..60 {
+            doc.push_str(&format!(
+                "a{i}: &a{i} {}*a{}{}\n",
+                "[".repeat(k),
+                i - 1,
+                "]".repeat(k)
+            ));
+        }
+        let e = err(&doc);
+        assert!(
+            e.starts_with("nesting depth limit exceeded: alias `a1` expands"),
+            "{e}"
+        );
+        assert!(e.ends_with("at line 3 column 135"), "{e}");
     }
 
     #[test]
