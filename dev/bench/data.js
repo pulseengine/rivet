@@ -1,200 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796947834505,
+  "lastUpdate": 1797043653176,
   "repoUrl": "https://github.com/pulseengine/rivet",
   "entries": {
     "Rivet Criterion Benchmarks": [
-      {
-        "commit": {
-          "author": {
-            "email": "ralf_beier@me.com",
-            "name": "Ralf Anton Beier",
-            "username": "avrabe"
-          },
-          "committer": {
-            "email": "noreply@github.com",
-            "name": "GitHub",
-            "username": "web-flow"
-          },
-          "distinct": true,
-          "id": "0be207c96ae585cdfa7748f52bbbc7fd10bba52a",
-          "message": "ci(release): the release note runs from the last published tag (#1325)\n\nCarries the v0.43.x fix to main (#1318). release-note.sh gains\nrelease_published and previous_published_tag: walking back from the\nnew tag, a predecessor whose GitHub release is missing or still a\ndraft is skipped, and a predecessor whose state cannot be read (no gh,\nan API error) fails the step rather than guessing. release.yml's\nGenerate release note step uses it, with GH_TOKEN for the API read.\nWithout it, v0.43.3's note would have run from the unpublished v0.43.2\nand listed nothing users had not received.\n\nrelease-note_test.sh covers: unpublished predecessor skipped, published\nkept, first release empty, unreadable state fails with no output, and a\nrunner without gh fails. Same code as tag v0.43.3, whose Release run\n44949910277 used it.\n\nRefs: REQ-369\n\nClaude-Session: https://claude.ai/code/session_015HMQUV3u86jN2hmCtXNTc9\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
-          "timestamp": "2026-11-24T22:27:26Z",
-          "tree_id": "d69a6fed90fa4b3363fb89ba62732909075a212f",
-          "url": "https://github.com/pulseengine/rivet/commit/0be207c96ae585cdfa7748f52bbbc7fd10bba52a"
-        },
-        "date": 1795564411340,
-        "tool": "cargo",
-        "benches": [
-          {
-            "name": "store_insert/100",
-            "value": 61425,
-            "range": "± 243",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_insert/1000",
-            "value": 744944,
-            "range": "± 3543",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_insert/10000",
-            "value": 9908989,
-            "range": "± 93600",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_lookup/100",
-            "value": 1240,
-            "range": "± 5",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_lookup/1000",
-            "value": 14436,
-            "range": "± 23",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_lookup/10000",
-            "value": 352572,
-            "range": "± 23394",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_by_type/100",
-            "value": 59,
-            "range": "± 0",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_by_type/1000",
-            "value": 59,
-            "range": "± 0",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_by_type/10000",
-            "value": 58,
-            "range": "± 0",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "schema_load_and_merge",
-            "value": 1976424,
-            "range": "± 3092",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "link_graph_build/100",
-            "value": 127342,
-            "range": "± 183",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "link_graph_build/1000",
-            "value": 1530912,
-            "range": "± 14929",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "link_graph_build/10000",
-            "value": 21417241,
-            "range": "± 44170",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "validate/100",
-            "value": 540969,
-            "range": "± 1329",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "validate/1000",
-            "value": 11697627,
-            "range": "± 78764",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "validate/10000",
-            "value": 671770084,
-            "range": "± 3031903",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "traceability_matrix/100",
-            "value": 2964,
-            "range": "± 18",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "traceability_matrix/1000",
-            "value": 32950,
-            "range": "± 201",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "traceability_matrix/10000",
-            "value": 761891,
-            "range": "± 5317",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "diff/100",
-            "value": 43717,
-            "range": "± 116",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "diff/1000",
-            "value": 456650,
-            "range": "± 6724",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "diff/10000",
-            "value": 5815438,
-            "range": "± 16808",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "query/100",
-            "value": 590,
-            "range": "± 2",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "query/1000",
-            "value": 9041,
-            "range": "± 44",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "query/10000",
-            "value": 286250,
-            "range": "± 1211",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "document_parse/10",
-            "value": 20904,
-            "range": "± 191",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "document_parse/100",
-            "value": 125153,
-            "range": "± 437",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "document_parse/1000",
-            "value": 1126032,
-            "range": "± 9337",
-            "unit": "ns/iter"
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -5759,6 +5567,198 @@ window.BENCHMARK_DATA = {
             "name": "document_parse/1000",
             "value": 1111749,
             "range": "± 7939",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "359794617+pulseengine-agents[bot]@users.noreply.github.com",
+            "name": "pulseengine-agents[bot]",
+            "username": "pulseengine-agents[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "26b92a1498db415f6b8430c043a9f66fbffc4d34",
+          "message": "fix(yaml): cap nesting at 128 collections with a located error instead of a stack overflow (#1392) (#1419)\n\n* fix(yaml): cap nesting at 128 collections with a located error instead of a stack overflow (#1392)\n\nrivet-yaml's parser recursed once per nested collection, so a file of\n20,000 nested `[` aborted every command that reads YAML with exit 134.\nThe parser now counts open block and flow collections and refuses the\n129th with \"nesting depth limit exceeded: more than 128 nested\ncollections\" at that collection's offset. The remaining tokens go into\none error node, so the tree stays lossless, and the errors the unwinding\nwould add are dropped. 128 equals the deserializer's RECURSION_LIMIT.\n\n`rivet yaml to-json` on a debug build exits 1 with file:line:column on\nstderr and nothing on stdout for 20k and 50k nested `[` and 50k nested\n`{a: `; v0.44.0 exits 134 on the same files. Depth 128 parses, 129 is\nrefused, and 384 siblings of each collection kind parse.\n\nConfirmed with the pinned yaml-test-suite (402 cases, 0 wrong), the\ncli_commands yaml tests (14 passed), a negative control (cap disabled:\nboth refusal tests fail on their assertions) and diff-scoped\ncargo-mutants --lib (18 caught, 0 missed, 2 timeouts that are parser\ninfinite loops). The first mutants pass found the sibling gap and a\nredundant hint filter, both fixed here.\n\nREQ-432 moves to implemented with release v0.44.1; DD-087 records the\ndesign and its kill criterion.\n\nImplements: REQ-432\nRefs: DD-087\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01KEjmjc2eE5UAjixxptFkdZ\n\n* fix(yaml): bound alias expansion by the same 128-collection depth (#1392)\n\nThe parser cap bounds the depth a document is written at, not the depth\nit expands to. Sixty anchors that each wrapped the previous one in 126\nsequences kept every line under the cap and expanded to about 7,400\nlevels, which still overflowed the stack (exit 134).\n\nEach anchor now records its expanded height when it is defined. An\nalias whose position plus that height passes 128 collections is refused\nat the alias with its line and column, before the node is copied or\nmeasured. A document whose aliases expand past 128 levels is refused\nfrom now on; 0.44.0 accepted those when it did not crash.\n\nConfirmed with the rivet-yaml suites (126 lib tests), the pinned\nyaml-test-suite (0 wrong), the cli_commands yaml tests (14 passed), and\na negative control: with the check disabled one new test fails its\nassertion and the other overflows the stack. Diff-scoped cargo-mutants\nleft two survivors in the mapping arm of the height function; a\nmapping-headed boundary case now catches both.\n\nAn automated security review of the first push found the gap.\n\nImplements: REQ-432\nRefs: DD-087\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01KEjmjc2eE5UAjixxptFkdZ\n\n* test(yaml): skip the three size-bound depth tests under Miri (#1392)\n\nMiri (safety surface) timed out after 20 minutes interpreting the\n50,000-deep refusal test. The 50k-deep, 384-sibling and 60-chained-anchor\ntests exercise only rivet-yaml's safe parser and deserializer at scale;\nthey keep running natively. The 128/129 boundary tests, which reach the\nerror-node unwinding through rowan's unsafe code, still run under Miri.\nThe same cfg_attr(miri, ignore) pattern is used in rivet-core/src/reqif.rs.\n\nVerifies: REQ-432\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01KEjmjc2eE5UAjixxptFkdZ\n\n---------\n\nCo-authored-by: pulseengine-agent (rivet) <363721516+pulseengine-agent@users.noreply.github.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-12T02:22:53Z",
+          "tree_id": "b82156777db709ad7b7b40c40f9aaf52c05c3ef0",
+          "url": "https://github.com/pulseengine/rivet/commit/26b92a1498db415f6b8430c043a9f66fbffc4d34"
+        },
+        "date": 1797043651902,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "store_insert/100",
+            "value": 67586,
+            "range": "± 293",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_insert/1000",
+            "value": 730046,
+            "range": "± 10246",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_insert/10000",
+            "value": 13477146,
+            "range": "± 1114512",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_lookup/100",
+            "value": 1521,
+            "range": "± 10",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_lookup/1000",
+            "value": 17943,
+            "range": "± 27",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_lookup/10000",
+            "value": 276959,
+            "range": "± 2048",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_by_type/100",
+            "value": 75,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_by_type/1000",
+            "value": 75,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_by_type/10000",
+            "value": 75,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "schema_load_and_merge",
+            "value": 2051278,
+            "range": "± 3983",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "link_graph_build/100",
+            "value": 120940,
+            "range": "± 590",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "link_graph_build/1000",
+            "value": 1427885,
+            "range": "± 11400",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "link_graph_build/10000",
+            "value": 22153600,
+            "range": "± 1013063",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "validate/100",
+            "value": 579920,
+            "range": "± 6047",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "validate/1000",
+            "value": 14159207,
+            "range": "± 190269",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "validate/10000",
+            "value": 975199652,
+            "range": "± 6742501",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traceability_matrix/100",
+            "value": 3306,
+            "range": "± 18",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traceability_matrix/1000",
+            "value": 35559,
+            "range": "± 227",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traceability_matrix/10000",
+            "value": 650738,
+            "range": "± 12955",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "diff/100",
+            "value": 46525,
+            "range": "± 769",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "diff/1000",
+            "value": 525358,
+            "range": "± 4629",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "diff/10000",
+            "value": 7981758,
+            "range": "± 672226",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "query/100",
+            "value": 834,
+            "range": "± 14",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "query/1000",
+            "value": 11385,
+            "range": "± 132",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "query/10000",
+            "value": 204020,
+            "range": "± 2225",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "document_parse/10",
+            "value": 20845,
+            "range": "± 647",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "document_parse/100",
+            "value": 124350,
+            "range": "± 1777",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "document_parse/1000",
+            "value": 1120907,
+            "range": "± 14205",
             "unit": "ns/iter"
           }
         ]
