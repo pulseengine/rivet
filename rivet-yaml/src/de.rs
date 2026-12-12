@@ -1227,6 +1227,7 @@ mod tests {
 
     // rivet: verifies REQ-432
     #[test]
+    #[cfg_attr(miri, ignore)] // size-bound, safe code only: Miri times out; the 128/129 boundary tests run under it
     fn chained_shallow_anchors_cannot_build_a_deep_tree() {
         // Each anchor wraps the previous one in 126 sequences: every line is
         // under the parser's cap, the expansion would be thousands deep.

@@ -3796,6 +3796,7 @@ artifacts:
 
     // rivet: verifies REQ-432
     #[test]
+    #[cfg_attr(miri, ignore)] // size-bound, safe code only: Miri times out; the 128/129 boundary tests run under it
     fn deep_flow_sequences_and_mappings_are_refused_not_a_stack_overflow() {
         for src in [
             nested_flow(20_000),
@@ -3822,6 +3823,7 @@ artifacts:
 
     // rivet: verifies REQ-432
     #[test]
+    #[cfg_attr(miri, ignore)] // size-bound, safe code only: Miri times out; the 128/129 boundary tests run under it
     fn many_sibling_collections_do_not_count_as_depth() {
         // Depth is nesting, not a running total: leaving a collection gives
         // its level back. 3 × MAX siblings of each kind must all parse.
