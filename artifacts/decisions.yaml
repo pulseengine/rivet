@@ -2029,3 +2029,21 @@ artifacts:
       created-by: ai-assisted
       model: claude-opus-5-5
       timestamp: 2026-12-03T10:30:00Z
+  - id: DD-087
+    type: design-decision
+    title: rivet-yaml caps nesting at 128 collections in the parser and stops there with one located error
+    status: accepted
+    release: v0.44.1
+    description: "How rivet-yaml bounds nesting depth so a crafted file gives a parse error, not a stack overflow (#1392, REQ-432)."
+    tags: [yaml, parser, robustness]
+    fields:
+      alternatives: "Cap only the deserializer (rejected: the CST parser recurses first and overflows before the deserializer runs; yaml_hir and the LSP walk the tree too); rewrite the parser iteratively (rejected for now: a large change to a parser that passes the yaml-test-suite, and the tree walkers would still recurse); grow the stack on demand with a stacker-style crate (rejected: a new dependency that moves the limit to memory instead of removing it); keep parsing past the cap and report every unclosed collection (rejected: 50,000 errors for one cause)."
+      decision: "The parser counts open block and flow collections and refuses the 129th with `nesting depth limit exceeded: more than 128 nested collections` at that collection's offset. It then bumps every remaining token into one error node, so the tree stays lossless, and drops the errors the unwinding would add. 128 equals the deserializer's existing RECURSION_LIMIT, so a depth the parser accepts the deserializer also accepts. Leaving a collection gives its level back: depth is nesting, not a count of collections."
+      rationale: "One bound at the entry point covers every consumer of the tree (validate, serve, LSP, MCP, yaml to-json) because each walks a tree whose depth the parser now bounds. Matching the deserializer's limit leaves no depth that parses but fails later. Kill criterion: a file at most 128 collections deep that rivet-yaml refuses, or any input that still aborts with a stack overflow."
+    links:
+      - type: satisfies
+        target: REQ-432
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-12T00:00:00Z

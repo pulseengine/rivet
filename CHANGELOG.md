@@ -5,6 +5,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- **Deeply nested YAML is a parse error, not a crash** (REQ-432, DD-087, #1392). rivet-yaml stops at the 129th nested block or flow collection with `nesting depth limit exceeded: more than 128 nested collections` at that collection's line and column. Every command that reads YAML used to abort with a stack overflow (exit 134) on such a file: on 0.44.0 a 20 KB file of 10,000 nested `[` was enough. Now `rivet yaml to-json` exits 1 on 20,000 or 50,000 nested `[` and 50,000 nested `{a: `. The cap equals the deserializer's existing recursion limit of 128. Sibling collections do not count toward the depth.
+
 ## [0.44.0] - 2026-12-10
 
 Pre-registered experiments, requirements that say where they must pass, and a commit-pinned review snapshot. An experiment card is frozen at a git tag before it runs, and `rivet validate` refuses an edited card or a verdict from another commit. A requirement can list the environments it must pass on, and `release.require: results` waits for a pass in each. `rivet review export` gives an external reviewer one JSON document pinned to a commit. Four YAML 1.2 conformance fixes, and the Intel macOS builds are gone. REQ-421 (`rivet check trust-ledger`) ships its command here but stays draft and moves to the next release with ten other unfinished items, by the owner's choice. Experiment cards (REQ-430) ship hardened through 34 rounds of fresh-context review; one round-34 finding (choosing the card reading by the source's format) moves to 0.44.1. An independent review of this release candidate found four defects: the one that let a recorded failure read as a pass is fixed here (#1413), and three (trust-ledger escape coverage, a YAML anchor before a flow pair, timestamps compared as text) move to 0.44.1.
