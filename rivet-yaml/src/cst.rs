@@ -742,6 +742,14 @@ pub struct ParseError {
     pub message: String,
 }
 
+/// The deepest nesting of collections (flow or block mappings and
+/// sequences) the parser accepts (#1392, REQ-432). The parser, the
+/// deserializer and every CST walker recurse once per level, so without a cap
+/// one crafted file aborts the process on a stack overflow instead of
+/// failing with a parse error. 128 matches the deserializer's recursion
+/// limit, so a document the parser accepts is never refused deeper in.
+pub const MAX_NESTING_DEPTH: usize = 128;
+
 /// Parse a YAML source string into a rowan green tree.
 ///
 /// Returns the green node and any parse errors. The tree is lossless:
@@ -761,6 +769,12 @@ pub fn parse(source: &str) -> (rowan::GreenNode, Vec<ParseError>) {
     let green = parser.builder.finish();
     let mut errors = parser.errors;
     let skipped = parser.skipped;
+    // Past the nesting cap the parse stopped: every error after the cap's is
+    // an unclosed collection unwinding. A hint past it then has no parser
+    // error on its line, so the filter below drops it.
+    if let Some(i) = parser.depth_error {
+        errors.truncate(i + 1);
+    }
     // An under-indented double-quoted scalar surfaces as a confusing parser
     // error on its continuation line ("expected ':' after mapping key",
     // #1209). Keep the precise diagnosis of each such scalar whose
@@ -936,6 +950,12 @@ struct Parser<'src> {
     /// A byte order mark that preceded `source_bytes`, put back into the tree
     /// as the root's first token.
     bom: &'src str,
+    /// Collections currently open around the parse position.
+    depth: usize,
+    /// Index in `errors` of the nesting-depth error, once reported. Parsing
+    /// stops there: the rest of the input is kept as one error node, and
+    /// errors reported while the open collections unwind are dropped.
+    depth_error: Option<usize>,
 }
 
 impl<'src> Parser<'src> {
@@ -947,6 +967,8 @@ impl<'src> Parser<'src> {
             errors: Vec::new(),
             skipped: Vec::new(),
             byte_offset: 0,
+            depth: 0,
+            depth_error: None,
             source_bytes: source.as_bytes(),
             bom: "",
         }
@@ -1177,7 +1199,40 @@ impl<'src> Parser<'src> {
         self.builder.finish_node();
     }
 
+    /// Open one more collection level, or, past `MAX_NESTING_DEPTH`, report
+    /// the error once and keep the rest of the input as an error node, so no
+    /// deeper level is ever parsed (#1392).
+    fn enter_collection(&mut self) -> bool {
+        if self.depth_error.is_some() {
+            return false;
+        }
+        if self.depth >= MAX_NESTING_DEPTH {
+            self.depth_error = Some(self.errors.len());
+            self.errors.push(ParseError {
+                offset: self.byte_offset,
+                message: format!(
+                    "nesting depth limit exceeded: more than {MAX_NESTING_DEPTH} nested collections"
+                ),
+            });
+            self.builder.start_node(SyntaxKind::Error.into());
+            while !self.at_eof() {
+                self.bump();
+            }
+            self.builder.finish_node();
+            return false;
+        }
+        self.depth += 1;
+        true
+    }
+
     fn parse_block_mapping(&mut self, min_indent: usize) {
+        if self.enter_collection() {
+            self.parse_block_mapping_body(min_indent);
+            self.depth -= 1;
+        }
+    }
+
+    fn parse_block_mapping_body(&mut self, min_indent: usize) {
         self.builder.start_node(SyntaxKind::Mapping.into());
         // The first key may follow an anchor or a `- ` on its line, so its
         // token column can exceed `min_indent` (`&a a: b`, yaml-test-suite
@@ -1412,6 +1467,13 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_block_sequence(&mut self, min_indent: usize) {
+        if self.enter_collection() {
+            self.parse_block_sequence_body(min_indent);
+            self.depth -= 1;
+        }
+    }
+
+    fn parse_block_sequence_body(&mut self, min_indent: usize) {
         self.builder.start_node(SyntaxKind::Sequence.into());
         loop {
             self.eat_trivia();
@@ -1553,6 +1615,13 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_flow_sequence(&mut self) {
+        if self.enter_collection() {
+            self.parse_flow_sequence_body();
+            self.depth -= 1;
+        }
+    }
+
+    fn parse_flow_sequence_body(&mut self) {
         self.builder.start_node(SyntaxKind::FlowSequence.into());
         self.bump(); // consume `[`
 
@@ -1722,6 +1791,13 @@ impl<'src> Parser<'src> {
     /// sibling-collection stops at the entry boundary instead of swallowing
     /// `, model: …}` into the first value.
     fn parse_flow_mapping(&mut self) {
+        if self.enter_collection() {
+            self.parse_flow_mapping_body();
+            self.depth -= 1;
+        }
+    }
+
+    fn parse_flow_mapping_body(&mut self) {
         self.builder.start_node(SyntaxKind::Mapping.into());
         self.bump(); // consume `{`
 
@@ -3657,5 +3733,123 @@ artifacts:
             let src = format!("k: |{header}\n          x\n");
             assert_eq!(errors_of(&src), Vec::<String>::new(), "{src:?}");
         }
+    }
+
+    // ── Nesting-depth cap (#1392, REQ-432) ──────────────────────────────
+
+    fn nested_flow(levels: usize) -> String {
+        format!("x: {}1{}\n", "[".repeat(levels), "]".repeat(levels))
+    }
+
+    /// A value nested `levels` collections deep: the root mapping is one, so
+    /// `levels - 1` flow sequences sit under `x:`.
+    fn nested_total(levels: usize) -> String {
+        nested_flow(levels - 1)
+    }
+
+    fn nested_block(levels: usize) -> String {
+        let mut src = String::new();
+        for i in 0..levels {
+            src.push_str(&" ".repeat(2 * i));
+            src.push_str("a:\n");
+        }
+        src.push_str(&" ".repeat(2 * levels));
+        src.push_str("1\n");
+        src
+    }
+
+    // rivet: verifies REQ-432
+    #[test]
+    fn nesting_exactly_at_the_cap_parses() {
+        let src = nested_total(MAX_NESTING_DEPTH);
+        let (green, errors) = parse(&src);
+        assert!(errors.is_empty(), "{:?}", errors.first());
+        assert_eq!(SyntaxNode::new_root(green).text().to_string(), src);
+        let v: crate::Value =
+            crate::from_str(&src).expect("at the cap the whole pipeline accepts it");
+        assert!(matches!(v, crate::Value::Mapping(_)));
+    }
+
+    // rivet: verifies REQ-432
+    #[test]
+    fn one_level_past_the_cap_is_one_error_at_its_bracket() {
+        let src = nested_total(MAX_NESTING_DEPTH + 1);
+        let (green, errors) = parse(&src);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(
+            errors[0].message,
+            format!(
+                "nesting depth limit exceeded: more than {MAX_NESTING_DEPTH} nested collections"
+            )
+        );
+        // `x: ` then 127 brackets open; the 128th `[` is the 129th collection.
+        assert_eq!(errors[0].offset, 3 + MAX_NESTING_DEPTH - 1);
+        assert_eq!(&src[errors[0].offset..errors[0].offset + 1], "[");
+        // Lossless even though parsing stopped.
+        assert_eq!(SyntaxNode::new_root(green).text().to_string(), src);
+        let err = crate::from_str::<crate::Value>(&src)
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with("nesting depth limit exceeded"), "{err}");
+        assert!(err.contains("line 1 column 131"), "{err}");
+    }
+
+    // rivet: verifies REQ-432
+    #[test]
+    #[cfg_attr(miri, ignore)] // size-bound, safe code only: Miri times out; the 128/129 boundary tests run under it
+    fn deep_flow_sequences_and_mappings_are_refused_not_a_stack_overflow() {
+        for src in [
+            nested_flow(20_000),
+            nested_flow(50_000),
+            format!("{}1{}", "{a: ".repeat(50_000), "}".repeat(50_000)),
+        ] {
+            let (green, errors) = parse(&src);
+            assert_eq!(errors.len(), 1, "{:?}", errors.first());
+            assert!(
+                errors[0]
+                    .message
+                    .starts_with("nesting depth limit exceeded")
+            );
+            assert_eq!(
+                usize::from(SyntaxNode::new_root(green).text().len()),
+                src.len()
+            );
+            let err = crate::from_str::<crate::Value>(&src)
+                .unwrap_err()
+                .to_string();
+            assert!(err.starts_with("nesting depth limit exceeded"), "{err}");
+        }
+    }
+
+    // rivet: verifies REQ-432
+    #[test]
+    #[cfg_attr(miri, ignore)] // size-bound, safe code only: Miri times out; the 128/129 boundary tests run under it
+    fn many_sibling_collections_do_not_count_as_depth() {
+        // Depth is nesting, not a running total: leaving a collection gives
+        // its level back. 3 × MAX siblings of each kind must all parse.
+        let n = 3 * MAX_NESTING_DEPTH;
+        let mut src = String::new();
+        for i in 0..n {
+            src.push_str(&format!(
+                "f{i}: [1]\ng{i}: {{a: 1}}\nb{i}:\n  - 1\nm{i}:\n  k: 1\n"
+            ));
+        }
+        let (_, errors) = parse(&src);
+        assert!(errors.is_empty(), "{:?}", errors.first());
+        let v: crate::Value = crate::from_str(&src).expect("siblings parse");
+        match v {
+            crate::Value::Mapping(m) => assert_eq!(m.len(), 4 * n),
+            other => panic!("expected a mapping, got {other:?}"),
+        }
+    }
+
+    // rivet: verifies REQ-432
+    #[test]
+    fn block_nesting_is_capped_like_flow_nesting() {
+        let (_, at) = parse(&nested_block(MAX_NESTING_DEPTH));
+        assert!(at.is_empty(), "{:?}", at.first());
+        let (_, past) = parse(&nested_block(MAX_NESTING_DEPTH + 1));
+        assert_eq!(past.len(), 1, "{past:?}");
+        assert!(past[0].message.starts_with("nesting depth limit exceeded"));
     }
 }
