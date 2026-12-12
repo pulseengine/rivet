@@ -1433,9 +1433,13 @@ mod tests {
         assert_eq!(m["l"], Value::from("en"));
         assert_eq!(m.as_mapping().map(|m| m.len()), Some(2));
         assert_eq!(v("{a: x\n\n  y\n}\n")["a"], Value::from("x\ny"));
-        // A next line that starts `key:` is an entry of its own.
-        assert_eq!(v("{a: b\n c: d}\n")["c"], Value::from("d"));
-        assert_eq!(v("{a: b\n c : d}\n")["c"], Value::from("d"));
+        // A next line that starts `key:` does not fold into the value, and
+        // with no `,` before it it is an error, as in libyaml (#1380).
+        for src in ["{a: b\n c: d}\n", "{a: b\n c : d}\n"] {
+            let e = from_str::<Value>(src).unwrap_err().to_string();
+            assert!(e.starts_with("expected ',' or '}'"), "{src:?}: {e}");
+        }
+        assert_eq!(v("{a: b,\n c: d}\n")["c"], Value::from("d"));
         // A quoted value does not take the next line in.
         assert_eq!(v("{a: \"q\",\n  b: 1}\n")["a"], Value::from("q"));
     }
@@ -1551,6 +1555,43 @@ mod tests {
         assert_eq!(v("k: Hello, world\n")["k"], Value::from("Hello, world"));
     }
 
+    /// A flow mapping's value may start on the line after its `:` (§6.7),
+    /// and two flow entries with no `,` between them are an error, never a
+    /// silent extra entry or a dropped value (#1380). Reference readings are
+    /// libyaml's.
+    // rivet: verifies REQ-346
+    #[test]
+    fn flow_values_cross_lines_and_entries_need_a_comma() {
+        let v = |src: &str| from_str::<Value>(src).unwrap();
+        let err = |src: &str| from_str::<Value>(src).unwrap_err().to_string();
+        // The reported inputs.
+        assert_eq!(v("{a:\n  c}\n")["a"], Value::from("c"));
+        assert_eq!(
+            err("{a: \"q\" b}\n"),
+            "expected ',' or '}' between flow mapping entries at line 1 column 9"
+        );
+        assert_eq!(
+            err("[\"q\"\n  b]\n"),
+            "expected ',' or ']' between flow sequence entries at line 2 column 3"
+        );
+        assert_eq!(
+            err("[&x a, b: *x\n  c]\n"),
+            "expected ',' or ']' between flow sequence entries at line 2 column 3"
+        );
+        // A comment may sit between the `:` and the value.
+        assert_eq!(v("{a: # note\n  c, d: 1}\n")["a"], Value::from("c"));
+        // What still reads: values on later lines, a plain scalar folded
+        // across lines, an empty value before `}`, entries split by commas.
+        let m = v("{a:\n  [1, 2],\n b: x\n  y,\n c:\n}\n");
+        assert_eq!(m["a"], v("[1, 2]\n"));
+        assert_eq!(m["b"], Value::from("x y"));
+        assert_eq!(m["c"], Value::Null);
+        assert_eq!(v("[\"q\",\n  b]\n")[1], Value::from("b"));
+        assert_eq!(v("{a: \"q\", b: 1}\n")["a"], Value::from("q"));
+        assert_eq!(v("[a, b\n  c, d]\n")[1], Value::from("b c"));
+        assert!(err("{t: a\n  b: 1}\n").starts_with("expected ',' or '}'"));
+    }
+
     /// A single-pair flow sequence entry is a one-entry mapping, and an
     /// integer outside i64/u64 is an error that says so (#1259).
     // rivet: verifies REQ-346
@@ -1576,19 +1617,19 @@ mod tests {
         assert_eq!(v("[a: {b: 1, c: 2}]\n")[0], pair("a", v("{b: 1, c: 2}\n")));
         // A quoted value ends at its closing quote, so the text after it is
         // never dropped; only a plain value folds onto the next line.
-        let s = v("[a: \"q\"\n  b]\n");
-        assert_eq!(
-            (s[0].clone(), s[1].clone()),
-            (pair("a", Value::from("q")), Value::from("b"))
-        );
-        assert_eq!(v("[a: 'q' b]\n")[1], Value::from("b"));
+        // Text after the quote with no `,` is an error, as in libyaml; it
+        // read as a second item before #1380.
+        assert!(err("[a: \"q\"\n  b]\n").starts_with("expected ',' or ']'"));
+        assert!(err("[a: 'q' b]\n").starts_with("expected ',' or ']'"));
         // The value may start on a later line, after a comment (§6.7);
         // libyaml reads these the same way.
         assert_eq!(v("[a:\n  c]\n")[0], pair("a", Value::from("c")));
         assert_eq!(v("[a: # note\n  c]\n")[0], pair("a", Value::from("c")));
         assert_eq!(v("[a:\n  , b]\n")[0], pair("a", Value::Null));
-        // An alias value does not fold the next line into itself.
-        assert_eq!(v("[&x a, b: *x\n  c]\n")[2], Value::from("c"));
+        // An alias value does not fold the next line into itself, and the
+        // line after it needs a `,` (#1380).
+        assert!(err("[&x a, b: *x\n  c]\n").starts_with("expected ',' or ']'"));
+        assert_eq!(v("[&x a, b: *x,\n  c]\n")[2], Value::from("c"));
         assert_eq!(v("[a:1]\n")[0], Value::from("a:1"));
         assert_eq!(v("[http://x.y]\n")[0], Value::from("http://x.y"));
         // The key is implicit, so it is on one line (§7.4.2).
