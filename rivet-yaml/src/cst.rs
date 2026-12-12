@@ -1646,6 +1646,9 @@ impl<'src> Parser<'src> {
             }
             let checkpoint = self.builder.checkpoint();
             let (key_offset, earlier) = (self.byte_offset, item_started);
+            // A bare plain scalar folds onto the next line (`[a\n  b]` is
+            // `["a b"]`); anything else must be followed by `,` or `]`.
+            let mut folds = self.at(SyntaxKind::PlainScalar);
             // Consume a value
             let node = match self.current_kind() {
                 Some(
@@ -1687,12 +1690,22 @@ impl<'src> Parser<'src> {
                 item_started = true;
                 if self.colon_follows() {
                     self.parse_flow_pair(checkpoint, key_offset, earlier || multi_line);
+                    folds = false;
                 }
             }
             self.eat_flow_trivia();
+            let closes = self.at_eof() || self.at(SyntaxKind::RBracket);
+            let folded = folds && self.at(SyntaxKind::PlainScalar);
             if self.at(SyntaxKind::Comma) {
                 self.bump();
                 item_started = false;
+            } else if node.is_some() && !closes && !folded {
+                // `["q"\n  b]`: two entries with nothing between them used to
+                // read as two items (#1380).
+                self.errors.push(ParseError {
+                    offset: self.byte_offset,
+                    message: "expected ',' or ']' between flow sequence entries".into(),
+                });
             }
         }
 
@@ -1826,7 +1839,23 @@ impl<'src> Parser<'src> {
                     SyntaxKind::PlainScalar
                     | SyntaxKind::SingleQuotedScalar
                     | SyntaxKind::DoubleQuotedScalar,
-                ) => self.parse_flow_mapping_entry(),
+                ) => {
+                    let before = self.errors.len();
+                    self.parse_flow_mapping_entry();
+                    self.eat_flow_trivia();
+                    // `{a: "q" b}` dropped `b` (#1380). An entry that already
+                    // failed has said what is wrong.
+                    if self.errors.len() == before
+                        && !self.at_eof()
+                        && !self.at(SyntaxKind::Comma)
+                        && !self.at(SyntaxKind::RBrace)
+                    {
+                        self.errors.push(ParseError {
+                            offset: self.byte_offset,
+                            message: "expected ',' or '}' between flow mapping entries".into(),
+                        });
+                    }
+                }
                 _ => {
                     self.builder.start_node(SyntaxKind::Error.into());
                     self.errors.push(ParseError {
@@ -1875,13 +1904,23 @@ impl<'src> Parser<'src> {
             self.builder.finish_node();
             return;
         }
-        self.eat_spaces();
+        // The value may start on a later line, after comments (s-separate,
+        // §6.7): `{a:\n  c}` is `{a: c}`, not keys `a` and `c` (#1380).
+        while self.at(SyntaxKind::Whitespace)
+            || self.at(SyntaxKind::Newline)
+            || self.at(SyntaxKind::Comment)
+        {
+            self.bump();
+        }
 
         self.builder.start_node(SyntaxKind::Value.into());
         self.eat_anchor();
         match self.current_kind() {
             Some(SyntaxKind::LBrace) => self.parse_flow_mapping(),
             Some(SyntaxKind::LBracket) => self.parse_flow_sequence(),
+            // A quoted value ends at its closing quote: text after it is the
+            // mapping's to judge, never silently part of this value.
+            Some(SyntaxKind::SingleQuotedScalar | SyntaxKind::DoubleQuotedScalar) => self.bump(),
             _ => {
                 let plain = self.at(SyntaxKind::PlainScalar);
                 // Everything up to the entry boundary. Nested braces/brackets
