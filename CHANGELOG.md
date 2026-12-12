@@ -6,6 +6,7 @@
 ## [Unreleased]
 
 ### Fixed
+- **`[a:, b]` reads its first item as the pair `{a: null}`** (#1379). In a flow collection `,` `]` `}` are not plain-safe (YAML 1.2 §7.3.3), so a `:` right before one is the value indicator with an empty value. rivet-yaml read `[a:, b]` as `["a:", "b"]` without a diagnostic and refused `{a:, b: 1}`; both now read as YAML does. A `:` before any other character stays part of the scalar (`[a:b]`, `[http://x]`).
 - **Deeply nested YAML is a parse error, not a crash** (REQ-432, DD-087, #1392). rivet-yaml stops at the 129th nested block or flow collection with `nesting depth limit exceeded: more than 128 nested collections` at that collection's line and column. Every command that reads YAML used to abort with a stack overflow (exit 134) on such a file: on 0.44.0 a 20 KB file of 10,000 nested `[` was enough. Now `rivet yaml to-json` exits 1 on 20,000 or 50,000 nested `[` and 50,000 nested `{a: `. The cap equals the deserializer's existing recursion limit of 128. Sibling collections do not count toward the depth. Aliases take the same bound: an alias whose expanded copy would sit more than 128 collections deep is refused at its own position (`alias `a` expands past 128 nested collections`). Before, 60 chained anchors that each wrapped the previous one in 126 sequences overflowed the stack as well; a document whose aliases expand past 128 levels, which 0.44.0 accepted when it did not crash, is now refused.
 
 ## [0.44.0] - 2026-12-10

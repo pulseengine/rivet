@@ -302,7 +302,7 @@ fn lex_with_hints(source: &str) -> (Vec<Token<'_>>, Vec<ParseError>) {
                     });
                 } else {
                     // Part of a plain scalar (e.g., `- ` is NOT this, but `-foo` is)
-                    pos = lex_plain_scalar(source, bytes, pos);
+                    pos = lex_plain_scalar(source, bytes, pos, flow_depth > 0);
                     tokens.push(Token {
                         kind: SyntaxKind::PlainScalar,
                         text: &source[start..pos],
@@ -330,7 +330,8 @@ fn lex_with_hints(source: &str) -> (Vec<Token<'_>>, Vec<ParseError>) {
                                 | SyntaxKind::RBrace
                         )
                     });
-                if (flow_depth > 0 && after_json_node)
+                if (flow_depth > 0
+                    && (after_json_node || matches!(bytes.get(pos + 1), Some(b',' | b']' | b'}'))))
                     || pos + 1 >= bytes.len()
                     || bytes[pos + 1] == b' '
                     || bytes[pos + 1] == b'\t'
@@ -344,7 +345,7 @@ fn lex_with_hints(source: &str) -> (Vec<Token<'_>>, Vec<ParseError>) {
                     });
                 } else {
                     // Part of plain scalar (e.g., `http://example.com`)
-                    pos = lex_plain_scalar(source, bytes, pos);
+                    pos = lex_plain_scalar(source, bytes, pos, flow_depth > 0);
                     tokens.push(Token {
                         kind: SyntaxKind::PlainScalar,
                         text: &source[start..pos],
@@ -459,7 +460,7 @@ fn lex_with_hints(source: &str) -> (Vec<Token<'_>>, Vec<ParseError>) {
                         {
                             hints.push(under_indented_hint(bytes, start, at, indent, open_indent));
                         }
-                        pos = lex_plain_scalar(source, bytes, start);
+                        pos = lex_plain_scalar(source, bytes, start, flow_depth > 0);
                         tokens.push(Token {
                             kind: SyntaxKind::PlainScalar,
                             text: &source[start..pos],
@@ -486,7 +487,7 @@ fn lex_with_hints(source: &str) -> (Vec<Token<'_>>, Vec<ParseError>) {
             }
             // Plain scalar (anything else)
             _ => {
-                pos = lex_plain_scalar(source, bytes, pos);
+                pos = lex_plain_scalar(source, bytes, pos, flow_depth > 0);
                 tokens.push(Token {
                     kind: SyntaxKind::PlainScalar,
                     text: &source[start..pos],
@@ -690,7 +691,10 @@ fn valid_block_header(header: &str) -> bool {
 /// Advance past a plain (unquoted) scalar value.
 ///
 /// Stops at: newline, `#` preceded by a space or tab, `: ` (colon+space), `,`, `]`, `}`.
-fn lex_plain_scalar(_source: &str, bytes: &[u8], start: usize) -> usize {
+/// In a flow collection it also stops at a `:` right before `,` `]` `}`:
+/// those are not plain-safe there (YAML 1.2 §7.3.3), so the `:` is the value
+/// indicator. `[a:, b]` read its first item as the text `a:` (#1379).
+fn lex_plain_scalar(_source: &str, bytes: &[u8], start: usize, in_flow: bool) -> usize {
     let mut pos = start;
     while pos < bytes.len() {
         match bytes[pos] {
@@ -710,6 +714,7 @@ fn lex_plain_scalar(_source: &str, bytes: &[u8], start: usize) -> usize {
                 break;
             }
             b':' if pos + 1 >= bytes.len() => break,
+            b':' if in_flow && matches!(bytes[pos + 1], b',' | b']' | b'}') => break,
             // `{` is deliberately NOT a break byte, though `}` is. `{` only
             // opens a flow mapping in node position, where the main lexer
             // already tokenizes it; mid-scalar it is ordinary text. Breaking
