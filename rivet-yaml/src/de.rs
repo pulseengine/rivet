@@ -1510,6 +1510,47 @@ mod tests {
         assert_eq!(v("\"one line\": 2\n")["one line"], Value::from(2u64));
     }
 
+    /// In a flow collection `,` `]` `}` are not plain-safe (YAML 1.2 §7.3.3),
+    /// so a `:` right before one is the value indicator with an empty value.
+    /// `[a:, b]` read as `["a:", "b"]` (#1379). In block context those
+    /// characters are plain-safe, so `k: a:,b` is the text `a:,b` (#1420).
+    // rivet: verifies REQ-346
+    #[test]
+    fn a_colon_before_a_flow_indicator_is_an_empty_value() {
+        let v = |src: &str| from_str::<Value>(src).unwrap();
+        let pair = |k: &str, val: Value| {
+            let mut m = crate::Mapping::new();
+            m.insert(Value::from(k), val);
+            Value::Mapping(m)
+        };
+        // The reported input.
+        let s = v("[a:, b]\n");
+        assert_eq!(s[0], pair("a", Value::Null));
+        assert_eq!(s[1], Value::from("b"));
+        assert_eq!(v("[a:]\n")[0], pair("a", Value::Null));
+        assert_eq!(v("[[a:], b]\n")[0][0], pair("a", Value::Null));
+        // The flow-mapping form was refused; YAML reads it as a null value.
+        let m = v("{a:, b: 1}\n");
+        assert_eq!(m["a"], Value::Null);
+        assert_eq!(m["b"], Value::from(1u64));
+        assert_eq!(v("{a:}\n")["a"], Value::Null);
+        // A scalar may start with `-` or `:` (§7.3.3, ns-plain-first).
+        assert_eq!(v("[-a:, b]\n")[0], pair("-a", Value::Null));
+        assert_eq!(v("[:a:, b]\n")[0], pair(":a", Value::Null));
+        // A `:` before anything else stays part of the scalar.
+        assert_eq!(v("[a:b, c]\n")[0], Value::from("a:b"));
+        assert_eq!(v("[http://x, y]\n")[0], Value::from("http://x"));
+        assert_eq!(v("k: a:b\n")["k"], Value::from("a:b"));
+        // In block context `,` `]` `}` are ordinary characters, so the `:`
+        // before them is too; these were refused (#1420). libyaml agrees.
+        assert_eq!(v("k: a:,b\n")["k"], Value::from("a:,b"));
+        assert_eq!(v("k: -a:,b\n")["k"], Value::from("-a:,b"));
+        assert_eq!(v("k: a:]\n")["k"], Value::from("a:]"));
+        assert_eq!(v("k: a:}x\n")["k"], Value::from("a:}x"));
+        assert_eq!(v("- a:,b\n")[0], Value::from("a:,b"));
+        assert_eq!(v("k: Hello, world\n")["k"], Value::from("Hello, world"));
+    }
+
     /// A single-pair flow sequence entry is a one-entry mapping, and an
     /// integer outside i64/u64 is an error that says so (#1259).
     // rivet: verifies REQ-346
