@@ -1083,6 +1083,25 @@ impl<'src> Parser<'src> {
         }
     }
 
+    /// The first token from the current one on that is not a comment, a
+    /// line break or white space: its column and its index. `None` at end
+    /// of input.
+    fn next_content(&self) -> Option<(usize, usize)> {
+        let mut offset = self.byte_offset;
+        for (i, token) in self.tokens.iter().enumerate().skip(self.pos) {
+            if !matches!(
+                token.kind,
+                SyntaxKind::Comment | SyntaxKind::Newline | SyntaxKind::Whitespace
+            ) {
+                let line = &self.source_bytes[..offset];
+                let column = line.iter().rev().take_while(|&&b| b != b'\n').count();
+                return Some((column, i));
+            }
+            offset += token.text.len();
+        }
+        None
+    }
+
     /// Get the column (indent level) of the current token in the source text.
     ///
     /// Computes from `byte_offset` by walking back to find the last newline.
@@ -1257,6 +1276,27 @@ impl<'src> Parser<'src> {
             }
             let indent = self.current_indent();
             if indent < min_indent {
+                // A comment line carries no indentation (YAML 1.2 §6.6). If
+                // the next content line still belongs to this mapping, the
+                // comment is trivia inside it; a comment at the `- ` column
+                // between two keys of an item's mapping ended the mapping
+                // (#1372). Otherwise it stays with what follows.
+                // One lookahead per run of comment lines, which is then
+                // consumed whole: a lookahead per line made a long run of
+                // shallow comments quadratic.
+                if self.at(SyntaxKind::Comment)
+                    && let Some((column, at)) = self.next_content()
+                    && column >= min_indent
+                {
+                    // Up to the content line's own indent, which the next
+                    // turn of the loop reads (and checks for tabs) as usual.
+                    // The content sits at a column of at least 1, so the
+                    // token before it is that indent.
+                    while self.pos + 1 < at {
+                        self.bump();
+                    }
+                    continue;
+                }
                 break;
             }
             // Must be at a key (plain scalar, quoted scalar)
@@ -3900,5 +3940,102 @@ artifacts:
         let (_, past) = parse(&nested_block(MAX_NESTING_DEPTH + 1));
         assert_eq!(past.len(), 1, "{past:?}");
         assert!(past[0].message.starts_with("nesting depth limit exceeded"));
+    }
+
+    // ── Comment lines carry no indentation (#1372) ───────────────────────
+
+    // rivet: verifies REQ-346
+    #[test]
+    fn a_comment_at_a_shallower_column_does_not_end_the_mapping() {
+        // The reported input: a comment at the `- ` column between two keys
+        // of the item's mapping (YAML 1.2 §6.6).
+        let src = "a:\n  - k: 1\n  # comment at the sequence column\n    p: 2\n";
+        assert!(errors_of(src).is_empty(), "{:?}", errors_of(src));
+        let v: crate::Value = crate::from_str(src).unwrap();
+        assert_eq!(v["a"][0]["k"], crate::Value::from(1u64));
+        assert_eq!(v["a"][0]["p"], crate::Value::from(2u64));
+        assert_eq!(v["a"].as_sequence().map(Vec::len), Some(1));
+        // Several comment lines and a blank line, at any shallower column.
+        let src = "a:\n  - k: 1\n# c0\n\n # c1\n  # c2\n    p: 2\n";
+        let v: crate::Value = crate::from_str(src).unwrap();
+        assert_eq!(v["a"][0]["p"], crate::Value::from(2u64));
+        // A nested mapping, not only a sequence item.
+        let v: crate::Value = crate::from_str("x:\n  a:\n    k: 1\n  # c\n    p: 2\n").unwrap();
+        assert_eq!(v["x"]["a"]["p"], crate::Value::from(2u64));
+        // When the line after the comment is shallower, the mapping still
+        // ends there: the next item and the next outer key stay where they are.
+        let v: crate::Value = crate::from_str("a:\n  - k: 1\n    # c\n  - k: 2\n").unwrap();
+        assert_eq!(v["a"].as_sequence().map(Vec::len), Some(2));
+        let v: crate::Value = crate::from_str("x:\n  a:\n    k: 1\n  # about b\n  b: 2\n").unwrap();
+        assert_eq!(v["x"]["b"], crate::Value::from(2u64));
+        assert!(v["x"]["a"].get("b").is_none());
+    }
+
+    // rivet: verifies REQ-346
+    #[test]
+    #[cfg_attr(miri, ignore)] // size-bound, safe code only
+    fn a_long_run_of_shallow_comments_parses_in_linear_time() {
+        // One lookahead per run: with one per line, 200,000 comment lines
+        // took minutes; linear, a fraction of a second even in debug.
+        let n = 200_000;
+        let src = format!("a:\n  - k: 1\n{}    p: 2\n", "  # c\n".repeat(n));
+        let started = std::time::Instant::now();
+        let (_, errors) = parse(&src);
+        let took = started.elapsed();
+        assert!(errors.is_empty(), "{:?}", errors.first());
+        assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+        let v: crate::Value = crate::from_str(&src).unwrap();
+        assert_eq!(v["a"][0]["p"], crate::Value::from(2u64));
+    }
+
+    // rivet: verifies REQ-346
+    #[test]
+    fn a_tab_indenting_the_key_after_a_comment_run_is_still_reported() {
+        // The run is consumed up to the key's own indent, not through it, so
+        // the tab check still sees that indent (#1248).
+        let src = "a:\n  - k: 1\n  # c\n\t   p: 2\n";
+        assert!(
+            errors_of(src)
+                .iter()
+                .any(|e| e.contains("a tab in indentation")),
+            "{:?}",
+            errors_of(src)
+        );
+    }
+
+    // rivet: verifies REQ-346
+    #[test]
+    fn a_comment_before_a_shallower_key_stays_outside_the_inner_mapping() {
+        // A section comment above the next outer key is that key's, not the
+        // tail of the mapping before it: an edit that appends to `a` must
+        // not land below `# about b`.
+        let src = "x:\n  a:\n    k: 1\n  # about b\n  b: 2\n";
+        let (green, errors) = parse(src);
+        assert!(errors.is_empty(), "{errors:?}");
+        let root = SyntaxNode::new_root(green);
+        assert_eq!(root.text().to_string(), src);
+        let comment = root
+            .descendants_with_tokens()
+            .filter_map(|e| e.into_token())
+            .find(|t| t.kind() == SyntaxKind::Comment)
+            .expect("the comment is in the tree");
+        let holder = comment
+            .parent_ancestors()
+            .find(|n| n.kind() == SyntaxKind::Mapping)
+            .expect("inside a mapping");
+        assert!(holder.text().to_string().contains("b: 2"), "{holder:?}");
+        // And the comment of the reported shape sits inside the item's mapping.
+        let src = "a:\n  - k: 1\n  # c\n    p: 2\n";
+        let root = SyntaxNode::new_root(parse(src).0);
+        let comment = root
+            .descendants_with_tokens()
+            .filter_map(|e| e.into_token())
+            .find(|t| t.kind() == SyntaxKind::Comment)
+            .unwrap();
+        let holder = comment
+            .parent_ancestors()
+            .find(|n| n.kind() == SyntaxKind::Mapping)
+            .unwrap();
+        assert!(holder.text().to_string().starts_with("k: 1"), "{holder:?}");
     }
 }
