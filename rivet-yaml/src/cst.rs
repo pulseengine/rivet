@@ -225,6 +225,9 @@ fn lex_with_hints(source: &str) -> (Vec<Token<'_>>, Vec<ParseError>) {
     while pos < bytes.len() {
         let start = pos;
         let b = bytes[pos];
+        // Inside `[`/`{`: the flow indicators end a plain scalar there, and
+        // only there (YAML 1.2 §7.3.3).
+        let in_flow = flow_depth > 0;
 
         match b {
             // Newline
@@ -302,7 +305,7 @@ fn lex_with_hints(source: &str) -> (Vec<Token<'_>>, Vec<ParseError>) {
                     });
                 } else {
                     // Part of a plain scalar (e.g., `- ` is NOT this, but `-foo` is)
-                    pos = lex_plain_scalar(source, bytes, pos, flow_depth > 0);
+                    pos = lex_plain_scalar(source, bytes, pos, in_flow);
                     tokens.push(Token {
                         kind: SyntaxKind::PlainScalar,
                         text: &source[start..pos],
@@ -330,7 +333,7 @@ fn lex_with_hints(source: &str) -> (Vec<Token<'_>>, Vec<ParseError>) {
                                 | SyntaxKind::RBrace
                         )
                     });
-                if (flow_depth > 0
+                if (in_flow
                     && (after_json_node || matches!(bytes.get(pos + 1), Some(b',' | b']' | b'}'))))
                     || pos + 1 >= bytes.len()
                     || bytes[pos + 1] == b' '
@@ -345,7 +348,7 @@ fn lex_with_hints(source: &str) -> (Vec<Token<'_>>, Vec<ParseError>) {
                     });
                 } else {
                     // Part of plain scalar (e.g., `http://example.com`)
-                    pos = lex_plain_scalar(source, bytes, pos, flow_depth > 0);
+                    pos = lex_plain_scalar(source, bytes, pos, in_flow);
                     tokens.push(Token {
                         kind: SyntaxKind::PlainScalar,
                         text: &source[start..pos],
@@ -460,7 +463,7 @@ fn lex_with_hints(source: &str) -> (Vec<Token<'_>>, Vec<ParseError>) {
                         {
                             hints.push(under_indented_hint(bytes, start, at, indent, open_indent));
                         }
-                        pos = lex_plain_scalar(source, bytes, start, flow_depth > 0);
+                        pos = lex_plain_scalar(source, bytes, start, in_flow);
                         tokens.push(Token {
                             kind: SyntaxKind::PlainScalar,
                             text: &source[start..pos],
@@ -487,7 +490,7 @@ fn lex_with_hints(source: &str) -> (Vec<Token<'_>>, Vec<ParseError>) {
             }
             // Plain scalar (anything else)
             _ => {
-                pos = lex_plain_scalar(source, bytes, pos, flow_depth > 0);
+                pos = lex_plain_scalar(source, bytes, pos, in_flow);
                 tokens.push(Token {
                     kind: SyntaxKind::PlainScalar,
                     text: &source[start..pos],
@@ -690,10 +693,12 @@ fn valid_block_header(header: &str) -> bool {
 
 /// Advance past a plain (unquoted) scalar value.
 ///
-/// Stops at: newline, `#` preceded by a space or tab, `: ` (colon+space), `,`, `]`, `}`.
-/// In a flow collection it also stops at a `:` right before `,` `]` `}`:
-/// those are not plain-safe there (YAML 1.2 §7.3.3), so the `:` is the value
-/// indicator. `[a:, b]` read its first item as the text `a:` (#1379).
+/// Stops at: newline, `#` preceded by a space or tab, `: ` (colon+space), and
+/// in a flow collection at `,` `]` `}` and at a `:` right before one of them.
+/// The flow indicators are not plain-safe there (YAML 1.2 §7.3.3), so that
+/// `:` is the value indicator: `[a:, b]` read its first item as the text
+/// `a:` (#1379). In block context they are ordinary characters: breaking on
+/// them refused `k: a:,b`, which is the text `a:,b` (#1420).
 fn lex_plain_scalar(_source: &str, bytes: &[u8], start: usize, in_flow: bool) -> usize {
     let mut pos = start;
     while pos < bytes.len() {
@@ -723,7 +728,7 @@ fn lex_plain_scalar(_source: &str, bytes: &[u8], start: usize, in_flow: bool) ->
             // "expected ':' after mapping key" and "expected mapping key,
             // found Some(LBrace)". Verified by probing both variants; see
             // `braces_inside_a_key_do_not_create_structure`.
-            b',' | b']' | b'}' => break,
+            b',' | b']' | b'}' if in_flow => break,
             _ => pos += 1,
         }
     }
