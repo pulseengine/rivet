@@ -257,6 +257,17 @@ impl YamlEditor {
     /// block (the `--set-release`/`--set-field` regression on a trailing
     /// `provenance:`/`links:` block) nor orphan a replaced block-list's items
     /// (the `--add-tag`/`--remove-tag` corruption, #618).
+    /// The end of the field that starts at `start` and runs to `end`, with
+    /// its trailing blank lines left out. Those blank lines separate this
+    /// artifact from the next one, so a rewrite of the field keeps them
+    /// (#1358). `start` is the field's key line, so it is never blank.
+    fn end_before_trailing_blanks(&self, start: usize, end: usize) -> usize {
+        self.lines
+            .get(start..end)
+            .and_then(|range| range.iter().rposition(|l| !l.trim().is_empty()))
+            .map_or(end, |last| start.saturating_add(last).saturating_add(1))
+    }
+
     fn field_block_end(&self, field_line: usize, block_end: usize, field_indent: usize) -> usize {
         let mut end = field_line + 1;
         while end < block_end {
@@ -579,11 +590,7 @@ impl YamlEditor {
                 }
                 prov_end += 1;
             }
-            // Blank lines that end the range separate this artifact from the
-            // next one; they stay (#1358).
-            while prov_end > prov_line + 1 && self.lines[prov_end - 1].trim().is_empty() {
-                prov_end -= 1;
-            }
+            let prov_end = self.end_before_trailing_blanks(prov_line, prov_end);
             // Replace the old provenance block
             self.lines.splice(prov_line..prov_end, prov_lines);
         } else {
@@ -770,16 +777,7 @@ impl YamlEditor {
                 }
                 prov_end = prov_end.saturating_add(1);
             }
-            // Blank lines that end the range separate this artifact from the
-            // next one; they stay (#1358).
-            while prov_end > prov_line.saturating_add(1)
-                && self
-                    .lines
-                    .get(prov_end.saturating_sub(1))
-                    .is_some_and(|l| l.trim().is_empty())
-            {
-                prov_end = prov_end.saturating_sub(1);
-            }
+            let prov_end = self.end_before_trailing_blanks(prov_line, prov_end);
             self.lines.splice(prov_line..prov_end, prov_lines);
         } else {
             let mut insert_at = block_end;
