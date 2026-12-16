@@ -15582,3 +15582,81 @@ fn coverage_and_trace_show_clause_discharge() {
     let j = json_of(&run(&["trace-results", "REQ-1", "--format", "json"]));
     assert_eq!(j["discharge"]["stale"], serde_json::json!(true), "{j:#}");
 }
+
+/// #1403 kill criterion: `rivet coverage --format json` shows
+/// `swe1-allocated-to-swe2` as covered/total, and one more unallocated sw-req
+/// raises that rule's warning count by exactly one.
+// rivet: verifies REQ-010
+#[test]
+fn swe1_allocated_to_swe2_counts_unallocated_sw_reqs() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("rivet.yaml"),
+        "project:\n  name: t\n  schemas: [common, aspice]\n\
+         sources:\n  - path: artifacts\n    format: generic-yaml\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("artifacts")).unwrap();
+    let base = "artifacts:\n  \
+                - id: SWR-1\n    type: sw-req\n    title: a\n    status: approved\n  \
+                - id: SWR-2\n    type: sw-req\n    title: b\n    status: approved\n  \
+                - id: ARC-1\n    type: sw-arch-component\n    title: c\n    status: approved\n    \
+                links:\n      - type: allocated-from\n        target: SWR-1\n";
+    let run = |args: &[&str]| -> serde_json::Value {
+        let out = Command::new(rivet_bin())
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .expect("run rivet");
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "{args:?} must print JSON ({e}). stdout: {} stderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        })
+    };
+    let rule = |cov: &serde_json::Value| -> serde_json::Value {
+        cov["rules"]
+            .as_array()
+            .expect("coverage rules")
+            .iter()
+            .find(|r| r["name"] == "swe1-allocated-to-swe2")
+            .cloned()
+            .expect("swe1-allocated-to-swe2 in coverage")
+    };
+    let warnings = |v: &serde_json::Value| -> Vec<String> {
+        v["diagnostics"]
+            .as_array()
+            .expect("diagnostics")
+            .iter()
+            .filter(|d| d["rule"] == "swe1-allocated-to-swe2" && d["severity"] == "warning")
+            .map(|d| d["artifact_id"].as_str().unwrap_or_default().to_string())
+            .collect()
+    };
+
+    std::fs::write(dir.path().join("artifacts/a.yaml"), base).unwrap();
+    let r = rule(&run(&["coverage", "--format", "json"]));
+    assert_eq!(
+        (r["covered"].as_u64(), r["total"].as_u64()),
+        (Some(1), Some(2))
+    );
+    assert_eq!(r["uncovered_ids"], serde_json::json!(["SWR-2"]));
+    assert_eq!(
+        warnings(&run(&["validate", "--format", "json"])),
+        vec!["SWR-2"]
+    );
+
+    let more =
+        format!("{base}  - id: SWR-3\n    type: sw-req\n    title: d\n    status: approved\n");
+    std::fs::write(dir.path().join("artifacts/a.yaml"), more).unwrap();
+    let r = rule(&run(&["coverage", "--format", "json"]));
+    assert_eq!(
+        (r["covered"].as_u64(), r["total"].as_u64()),
+        (Some(1), Some(3))
+    );
+    assert_eq!(
+        warnings(&run(&["validate", "--format", "json"])),
+        vec!["SWR-2", "SWR-3"]
+    );
+}

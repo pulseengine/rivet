@@ -32,7 +32,7 @@
 
 schema:
   name: aspice
-  version: "0.3.0"
+  version: "0.4.0"
   namespace: "http://pulseengine.dev/ns/aspice#"
   extends: [common]
   description: >
@@ -548,6 +548,17 @@ traceability-rules:
     source-type: sw-req
     required-backlink: verifies
     from-types: [sw-verification, unit-verification, sw-integration-verification]
+    severity: warning
+
+  # The reverse of swe2-allocated-from-swe1, which asks only that each
+  # arch component traces to a requirement and so reads 100% while most
+  # sw-req have no architecture element (#1403). Warning fleet-wide; a
+  # project moves it to error once its model and allocations catch up.
+  - name: swe1-allocated-to-swe2
+    description: Every SW requirement should be allocated to an architecture element (SWE.2)
+    source-type: sw-req
+    required-backlink: allocated-from
+    from-types: [sw-arch-component]
     severity: warning
 
   - name: sys2-has-verification

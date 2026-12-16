@@ -5,6 +5,9 @@
 
 ## [Unreleased]
 
+### Added
+- **aspice: `swe1-allocated-to-swe2` reports an SW requirement with no architecture element** (#1403). `swe2-allocated-from-swe1` checks only that each `sw-arch-component` is allocated from a requirement, so it read 100% while most `sw-req` had no architecture element: 108 of 369 in gale, 90 of 322 in relay (survey of 2026-12-05). The reverse rule is a warning for every project loading `aspice` (draft artifacts report at info, as the other coverage rules do), and `rivet coverage`, `--format json` and the HTML export show its covered/total. aspice schema 0.3.0 → 0.4.0.
+
 ### Fixed
 - **`[a:, b]` reads its first item as the pair `{a: null}`** (#1379). In a flow collection `,` `]` `}` are not plain-safe (YAML 1.2 §7.3.3), so a `:` right before one is the value indicator with an empty value. rivet-yaml read `[a:, b]` as `["a:", "b"]` without a diagnostic and refused `{a:, b: 1}`; both now read as YAML does. A `:` before any other character stays part of the scalar (`[a:b]`, `[http://x]`).
 - **A block value may contain `:` before `,` `]` `}`** (#1420). Outside flow collections those characters are ordinary text (YAML 1.2 §7.3.3), so `k: a:,b` is the string `a:,b`; rivet-yaml refused it with "mapping values are not allowed in this context". An Ansible task in four smithy checkouts (`when: ... ~ temper_rivet_varve_tag[1:]`) was refused this way and now parses as libyaml reads it. Across 3,604 YAML files in 41 pulseengine checkouts, every file that parsed before gives byte-identical JSON. The yaml-test-suite matches 3 more cases (167 to 170), with 0 wrong.
