@@ -504,6 +504,24 @@ pub fn validate_modify_for_verify(
     // Reject attempts to write reserved top-level keys through `set_fields`.
     // See [`RESERVED_TOP_LEVEL_KEYS`] for the rationale (scope + YAML safety).
     for (key, _) in &params.set_fields {
+        // `provenance.reviewed-by` is not a path into the provenance block:
+        // it was stored as a literal dotted key under `fields:`, which the
+        // `ai-generated-needs-review` rule cannot see (#1358).
+        if let Some((head, _)) = key.split_once('.')
+            && RESERVED_TOP_LEVEL_KEYS.contains(&head)
+        {
+            let hint = if head == "provenance" {
+                " — use `rivet stamp <ID>` with --created-by, --model, --session-id \
+                 or --reviewed-by"
+            } else {
+                ""
+            };
+            return Err(Error::Validation(format!(
+                "'{key}' names a sub-field of the reserved top-level key '{head}'; \
+                 `set_fields` writes keys under `fields:` and would store it as a \
+                 literal dotted key{hint}"
+            )));
+        }
         if RESERVED_TOP_LEVEL_KEYS.contains(&key.as_str()) {
             let hint = match key.as_str() {
                 "title" => " — use the `title` / `set_title` parameter",
@@ -1966,5 +1984,41 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("'yes' is not a boolean"), "{e}");
+    }
+
+    /// `--set-field provenance.reviewed-by=x` wrote a literal dotted key under
+    /// `fields:` that no rule reads (#1358). Refuse it and name `rivet stamp`.
+    // rivet: verifies REQ-337
+    #[test]
+    fn validate_modify_refuses_a_dotted_key_into_a_reserved_block() {
+        let schema = crate::test_helpers::schema_with_fields("requirement", &[]);
+        let mut store = Store::new();
+        store
+            .insert(crate::test_helpers::minimal_artifact(
+                "REQ-1",
+                "requirement",
+            ))
+            .unwrap();
+        let with = |k: &str| ModifyParams {
+            set_fields: vec![(k.into(), "x".into())],
+            ..Default::default()
+        };
+        let e = validate_modify("REQ-1", &with("provenance.reviewed-by"), &store, &schema)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("'provenance.reviewed-by' names a sub-field of the reserved")
+                && e.contains("rivet stamp <ID>")
+                && e.contains("--reviewed-by"),
+            "{e}"
+        );
+        let e = validate_modify("REQ-1", &with("links.target"), &store, &schema)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("reserved top-level key 'links'"), "{e}");
+        assert!(!e.contains("rivet stamp"), "{e}");
+        // A dotted key whose head is not reserved is still a domain field.
+        assert!(validate_modify("REQ-1", &with("asil.level"), &store, &schema).is_ok());
+        assert!(validate_modify("REQ-1", &with("priority"), &store, &schema).is_ok());
     }
 }

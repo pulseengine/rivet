@@ -257,6 +257,17 @@ impl YamlEditor {
     /// block (the `--set-release`/`--set-field` regression on a trailing
     /// `provenance:`/`links:` block) nor orphan a replaced block-list's items
     /// (the `--add-tag`/`--remove-tag` corruption, #618).
+    /// The end of the field that starts at `start` and runs to `end`, with
+    /// its trailing blank lines left out. Those blank lines separate this
+    /// artifact from the next one, so a rewrite of the field keeps them
+    /// (#1358). `start` is the field's key line, so it is never blank.
+    fn end_before_trailing_blanks(&self, start: usize, end: usize) -> usize {
+        self.lines
+            .get(start..end)
+            .and_then(|range| range.iter().rposition(|l| !l.trim().is_empty()))
+            .map_or(end, |last| start.saturating_add(last).saturating_add(1))
+    }
+
     fn field_block_end(&self, field_line: usize, block_end: usize, field_indent: usize) -> usize {
         let mut end = field_line + 1;
         while end < block_end {
@@ -579,6 +590,7 @@ impl YamlEditor {
                 }
                 prov_end += 1;
             }
+            let prov_end = self.end_before_trailing_blanks(prov_line, prov_end);
             // Replace the old provenance block
             self.lines.splice(prov_line..prov_end, prov_lines);
         } else {
@@ -610,7 +622,11 @@ impl YamlEditor {
     /// 4 in this repository's own tree, and advanced `timestamp` on 575 (#912).
     ///
     /// Rules:
-    /// - `created-by` is always written (it is a required argument).
+    /// - `created-by`: the caller's value wins when supplied; the existing
+    ///   value survives when not, and `ai-assisted` is written only when the
+    ///   artifact has no `created-by` yet. Writing the default over a stored
+    ///   value turned `created-by: human` into `ai-assisted` whenever a
+    ///   reviewer was recorded with `rivet stamp <ID> --reviewed-by` (#1358).
     /// - `model`, `session-id`, `reviewed-by`: the caller's value wins when
     ///   supplied; the existing value survives when not.
     /// - `timestamp` is CREATE-ONLY. `model.rs` documents it as the timestamp
@@ -623,7 +639,7 @@ impl YamlEditor {
     pub fn merge_provenance(
         &mut self,
         id: &str,
-        created_by: &str,
+        created_by: Option<&str>,
         model: Option<&str>,
         session_id: Option<&str>,
         timestamp: Option<&str>,
@@ -730,6 +746,7 @@ impl YamlEditor {
             .cloned()
             .or_else(|| timestamp.map(str::to_string));
 
+        let created_by = pick(created_by, "created-by").unwrap_or_else(|| "ai-assisted".into());
         let mut prov_lines = vec![
             format!("{}provenance:", " ".repeat(field_indent)),
             format!("{sub_indent}created-by: {created_by}"),
@@ -760,6 +777,7 @@ impl YamlEditor {
                 }
                 prov_end = prov_end.saturating_add(1);
             }
+            let prov_end = self.end_before_trailing_blanks(prov_line, prov_end);
             self.lines.splice(prov_line..prov_end, prov_lines);
         } else {
             let mut insert_at = block_end;
@@ -1925,7 +1943,7 @@ artifacts:
         editor
             .merge_provenance(
                 "REQ-001",
-                "ai-assisted",
+                Some("ai-assisted"),
                 None,
                 None,
                 Some("2026-09-09T00:00:00Z"),
@@ -1968,7 +1986,7 @@ artifacts:
         editor
             .merge_provenance(
                 "REQ-001",
-                "ai-assisted",
+                Some("ai-assisted"),
                 None,
                 None,
                 Some("2026-09-09T00:00:00Z"),
@@ -2000,7 +2018,7 @@ artifacts:
         editor
             .merge_provenance(
                 "REQ-001",
-                "ai",
+                Some("ai"),
                 None,
                 None,
                 Some("2026-09-09T00:00:00Z"),
@@ -2010,6 +2028,65 @@ artifacts:
         let out = editor.to_string();
         assert!(out.contains("timestamp: 2026-09-09T00:00:00Z"), "{out}");
         assert!(out.contains("created-by: ai"), "{out}");
+    }
+
+    /// Recording a reviewer must not rewrite who created the artifact (#1358).
+    // rivet: verifies REQ-337
+    #[test]
+    fn merge_provenance_without_created_by_keeps_the_stored_author() {
+        let yaml = "\
+artifacts:
+  - id: REQ-001
+    type: requirement
+    title: First
+    provenance:
+      created-by: human
+      timestamp: 2026-12-16T11:04:50Z
+
+  - id: REQ-002
+    type: requirement
+    title: Second
+";
+        let mut editor = YamlEditor::parse(yaml);
+        editor
+            .merge_provenance("REQ-001", None, None, None, None, Some("alice"))
+            .unwrap();
+        editor
+            .merge_provenance("REQ-002", None, None, None, None, Some("bob"))
+            .unwrap();
+        assert_eq!(
+            editor.to_string(),
+            "\
+artifacts:
+  - id: REQ-001
+    type: requirement
+    title: First
+    provenance:
+      created-by: human
+      timestamp: 2026-12-16T11:04:50Z
+      reviewed-by: alice
+
+  - id: REQ-002
+    type: requirement
+    title: Second
+    provenance:
+      created-by: ai-assisted
+      reviewed-by: bob
+"
+        );
+
+        // The wholesale replace keeps the separating blank line too.
+        let mut editor = YamlEditor::parse(yaml);
+        editor
+            .set_provenance("REQ-001", "ai", None, None, None, None)
+            .unwrap();
+        assert!(
+            editor
+                .to_string()
+                .contains("    provenance:\n      created-by: ai\n\n  - id: REQ-002\n"),
+            "{}",
+            editor
+        );
     }
 
     // rivet: verifies REQ-034
