@@ -587,3 +587,33 @@ fn aspice_wish_detector_covers_system_and_sw_reqs_only() {
     );
     assert_eq!(got, ["SWR-1", "SYS-2"]);
 }
+
+/// #1403: `swe2-allocated-from-swe1` only checks arch components, so it read
+/// 100% while most sw-req had no architecture element. The reverse rule
+/// reports each agreed sw-req that no sw-arch-component is allocated from, at
+/// warning severity, and an allocation clears it.
+// rivet: verifies REQ-010
+#[test]
+fn aspice_reports_a_sw_req_with_no_architecture_element() {
+    let schema = Schema::merge(&[parse_schema("common"), parse_schema("aspice")]);
+    let mut store = Store::default();
+    store.upsert(artifact("SWR-1", "sw-req", "approved", &[]));
+    store.upsert(artifact("SWR-2", "sw-req", "approved", &[]));
+    store.upsert(artifact(
+        "ARC-1",
+        "sw-arch-component",
+        "approved",
+        &[("allocated-from", "SWR-1")],
+    ));
+    let graph = LinkGraph::build(&store, &schema);
+    let hits: Vec<(String, rivet_core::schema::Severity)> = validate(&store, &schema, &graph)
+        .into_iter()
+        .filter(|d| d.rule == "swe1-allocated-to-swe2")
+        .map(|d| (d.artifact_id.unwrap_or_default(), d.severity))
+        .collect();
+    assert_eq!(
+        hits,
+        vec![("SWR-2".to_string(), rivet_core::schema::Severity::Warning)],
+        "only the unallocated sw-req is reported, at warning"
+    );
+}
