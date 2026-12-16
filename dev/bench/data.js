@@ -1,200 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797079881715,
+  "lastUpdate": 1797426334827,
   "repoUrl": "https://github.com/pulseengine/rivet",
   "entries": {
     "Rivet Criterion Benchmarks": [
-      {
-        "commit": {
-          "author": {
-            "email": "49699333+dependabot[bot]@users.noreply.github.com",
-            "name": "dependabot[bot]",
-            "username": "dependabot[bot]"
-          },
-          "committer": {
-            "email": "noreply@github.com",
-            "name": "GitHub",
-            "username": "web-flow"
-          },
-          "distinct": false,
-          "id": "a5f57097a9aa96425a149283aa22369144629492",
-          "message": "build(deps): bump serial_test from 3.5.0 to 4.0.1 (#1338)\n\nBumps [serial_test](https://github.com/palfrey/serial_test) from 3.5.0 to 4.0.1.\n- [Release notes](https://github.com/palfrey/serial_test/releases)\n- [Commits](https://github.com/palfrey/serial_test/compare/v3.5.0...v4.0.1)\n\n---\nupdated-dependencies:\n- dependency-name: serial_test\n  dependency-version: 4.0.1\n  dependency-type: direct:production\n  update-type: version-update:semver-major\n...\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>",
-          "timestamp": "2026-11-26T04:42:24Z",
-          "tree_id": "cd53cd198eb08f80fbc2754b92350dd04103a01d",
-          "url": "https://github.com/pulseengine/rivet/commit/a5f57097a9aa96425a149283aa22369144629492"
-        },
-        "date": 1795680953614,
-        "tool": "cargo",
-        "benches": [
-          {
-            "name": "store_insert/100",
-            "value": 78777,
-            "range": "± 389",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_insert/1000",
-            "value": 951647,
-            "range": "± 25245",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_insert/10000",
-            "value": 16329363,
-            "range": "± 1052627",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_lookup/100",
-            "value": 1714,
-            "range": "± 4",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_lookup/1000",
-            "value": 19527,
-            "range": "± 73",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_lookup/10000",
-            "value": 380427,
-            "range": "± 3768",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_by_type/100",
-            "value": 87,
-            "range": "± 0",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_by_type/1000",
-            "value": 87,
-            "range": "± 1",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_by_type/10000",
-            "value": 87,
-            "range": "± 0",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "schema_load_and_merge",
-            "value": 2547469,
-            "range": "± 18143",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "link_graph_build/100",
-            "value": 166453,
-            "range": "± 1814",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "link_graph_build/1000",
-            "value": 1963819,
-            "range": "± 56431",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "link_graph_build/10000",
-            "value": 35163711,
-            "range": "± 1599951",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "validate/100",
-            "value": 753421,
-            "range": "± 11603",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "validate/1000",
-            "value": 18690257,
-            "range": "± 394423",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "validate/10000",
-            "value": 1118552118,
-            "range": "± 5178429",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "traceability_matrix/100",
-            "value": 4543,
-            "range": "± 76",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "traceability_matrix/1000",
-            "value": 45603,
-            "range": "± 776",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "traceability_matrix/10000",
-            "value": 865479,
-            "range": "± 7643",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "diff/100",
-            "value": 53682,
-            "range": "± 892",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "diff/1000",
-            "value": 594761,
-            "range": "± 56091",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "diff/10000",
-            "value": 9019869,
-            "range": "± 614286",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "query/100",
-            "value": 844,
-            "range": "± 8",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "query/1000",
-            "value": 12532,
-            "range": "± 82",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "query/10000",
-            "value": 366123,
-            "range": "± 1859",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "document_parse/10",
-            "value": 27558,
-            "range": "± 729",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "document_parse/100",
-            "value": 164407,
-            "range": "± 4022",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "document_parse/1000",
-            "value": 1479351,
-            "range": "± 37818",
-            "unit": "ns/iter"
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -5759,6 +5567,198 @@ window.BENCHMARK_DATA = {
             "name": "document_parse/1000",
             "value": 1136562,
             "range": "± 7499",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "359794617+pulseengine-agents[bot]@users.noreply.github.com",
+            "name": "pulseengine-agents[bot]",
+            "username": "pulseengine-agents[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "92de725cf9d8a18e1c4942d55ff461a86b6221c9",
+          "message": "fix(yaml_edit): rivet link inserts before the inter-artifact blank line (#1245) (#1425)\n\n* fix(yaml_edit): rivet link inserts before the inter-artifact blank line\n\nadd_link skipped blank lines while scanning the links block and\ninserted at block_end, so the new entry landed below the blank line\nthat separates two artifacts and became part of the next artifact's\nvisual block (#1245). The insertion point is now the line after the\nlast line deeper than `links:`; blank lines after it stay after the\nnew entry.\n\nrivet link, rivet unlink+link, batch mutations and the MCP server all\ngo through this path (mutate.rs add_link_yaml / add_link_to_file,\nmcp.rs).\n\nThe regression test uses the reported REQ-040/REQ-050 input with the\nexact expected output, plus unlink-then-link, three blank lines, the\nlast artifact with trailing blanks, a field after links and a blank\nline between two existing links. It is red on main and green with the\nfix. 6 of 6 hand mutants of the new loop are caught.\n\nFixes: REQ-034\nVerifies: REQ-034\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01KEjmjc2eE5UAjixxptFkdZ\n\n* test(yaml_edit): add_link under an empty links: key\n\nThe merge-queue mutation gate found that no test reaches add_link's\ninitial insertion point (links_line + 1): every case had at least one\nlink under links:, so links_line - 1 and links_line * 1 survived. The\nnew case adds a link under an empty links: key and checks it lands\ndirectly below the key, before the inter-artifact blank line. Both\nmutants now fail the test.\n\nVerifies: REQ-034\nRefs: REQ-034\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01KEjmjc2eE5UAjixxptFkdZ\n\n---------\n\nCo-authored-by: pulseengine-agent (rivet) <363721516+pulseengine-agent@users.noreply.github.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-16T12:39:10Z",
+          "tree_id": "f1b36a3cb5f52ee88175e465946be2d49ed1455a",
+          "url": "https://github.com/pulseengine/rivet/commit/92de725cf9d8a18e1c4942d55ff461a86b6221c9"
+        },
+        "date": 1797426333357,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "store_insert/100",
+            "value": 82059,
+            "range": "± 880",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_insert/1000",
+            "value": 956335,
+            "range": "± 7351",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_insert/10000",
+            "value": 17918535,
+            "range": "± 1221494",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_lookup/100",
+            "value": 1593,
+            "range": "± 6",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_lookup/1000",
+            "value": 19222,
+            "range": "± 360",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_lookup/10000",
+            "value": 418205,
+            "range": "± 3984",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_by_type/100",
+            "value": 77,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_by_type/1000",
+            "value": 77,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_by_type/10000",
+            "value": 77,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "schema_load_and_merge",
+            "value": 2604013,
+            "range": "± 12718",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "link_graph_build/100",
+            "value": 168102,
+            "range": "± 2719",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "link_graph_build/1000",
+            "value": 1940181,
+            "range": "± 15994",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "link_graph_build/10000",
+            "value": 37521683,
+            "range": "± 927195",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "validate/100",
+            "value": 756891,
+            "range": "± 5036",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "validate/1000",
+            "value": 19941514,
+            "range": "± 299165",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "validate/10000",
+            "value": 1303185166,
+            "range": "± 4746608",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traceability_matrix/100",
+            "value": 3958,
+            "range": "± 28",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traceability_matrix/1000",
+            "value": 42501,
+            "range": "± 246",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traceability_matrix/10000",
+            "value": 949271,
+            "range": "± 11096",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "diff/100",
+            "value": 59725,
+            "range": "± 368",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "diff/1000",
+            "value": 592158,
+            "range": "± 3604",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "diff/10000",
+            "value": 9354932,
+            "range": "± 435291",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "query/100",
+            "value": 896,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "query/1000",
+            "value": 12274,
+            "range": "± 107",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "query/10000",
+            "value": 334574,
+            "range": "± 3061",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "document_parse/10",
+            "value": 28314,
+            "range": "± 745",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "document_parse/100",
+            "value": 176036,
+            "range": "± 852",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "document_parse/1000",
+            "value": 1583920,
+            "range": "± 11582",
             "unit": "ns/iter"
           }
         ]
