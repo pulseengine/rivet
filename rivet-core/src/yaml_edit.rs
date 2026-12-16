@@ -366,21 +366,28 @@ impl YamlEditor {
         let link_item_indent = " ".repeat(field_indent + 2);
 
         if let Some(links_line) = self.find_field_in_block(block_start, block_end, "links") {
-            // Find end of links section (all lines deeper than links: indent)
+            // The new entry follows the last line of the links section (the
+            // lines deeper than `links:`). Blank lines after it stay after
+            // the new entry: inserting past them put the link below the
+            // blank line that separates two artifacts (#1245).
             let links_indent = field_indent;
             let mut insert_at = links_line + 1;
-            while insert_at < block_end {
-                let line = &self.lines[insert_at];
+            for (i, line) in self
+                .lines
+                .iter()
+                .enumerate()
+                .take(block_end)
+                .skip(links_line + 1)
+            {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
-                    insert_at += 1;
                     continue;
                 }
                 let this_indent = line.len() - line.trim_start().len();
                 if this_indent <= links_indent {
                     break;
                 }
-                insert_at += 1;
+                insert_at = i + 1;
             }
             // Insert new link entries
             let type_line = format!("{link_item_indent}- type: {link_type}");
@@ -1471,6 +1478,122 @@ artifacts:
         // Existing links should still be there
         assert!(output.contains("- type: satisfies"));
         assert!(output.contains("target: SC-1"));
+    }
+
+    // rivet: verifies REQ-034
+    #[test]
+    fn add_link_goes_before_the_blank_line_that_separates_artifacts() {
+        // #1245: the new entry follows the last link, and the blank line
+        // stays before the next artifact.
+        let before = "\
+artifacts:
+  - id: REQ-040
+    type: requirement
+    title: Migrate
+    links:
+      - type: depends-on
+        target: REQ-010
+
+  - id: REQ-050
+    type: requirement
+    title: Next
+";
+        let after = "\
+artifacts:
+  - id: REQ-040
+    type: requirement
+    title: Migrate
+    links:
+      - type: depends-on
+        target: REQ-010
+      - type: constraint-satisfies
+        target: CC-005
+
+  - id: REQ-050
+    type: requirement
+    title: Next
+";
+        let mut editor = YamlEditor::parse(before);
+        editor
+            .add_link("REQ-040", "constraint-satisfies", "CC-005")
+            .unwrap();
+        assert_eq!(editor.to_string(), after);
+
+        // Unlink then link (changing a link's type) lands in the same place.
+        let mut editor = YamlEditor::parse(&editor.to_string());
+        editor
+            .remove_link("REQ-040", "constraint-satisfies", "CC-005")
+            .unwrap();
+        assert_eq!(editor.to_string(), before);
+        editor.add_link("REQ-040", "satisfies", "CC-005").unwrap();
+        assert_eq!(
+            editor.to_string(),
+            after.replace("constraint-satisfies", "satisfies")
+        );
+
+        // Several blank lines, and the last artifact in the file: blank
+        // lines at the end of the list stay after it.
+        let wide = before.replace("REQ-010\n\n", "REQ-010\n\n\n");
+        let mut editor = YamlEditor::parse(&wide);
+        editor.add_link("REQ-040", "satisfies", "CC-005").unwrap();
+        assert!(
+            editor
+                .to_string()
+                .contains("target: REQ-010\n      - type: satisfies\n        target: CC-005\n\n\n  - id: REQ-050"),
+            "{}",
+            editor.to_string()
+        );
+        let last = "artifacts:\n  - id: A-1\n    links:\n      - type: x\n        target: B\n\n\n";
+        let mut editor = YamlEditor::parse(last);
+        editor.add_link("A-1", "y", "C").unwrap();
+        assert_eq!(
+            editor.to_string(),
+            "artifacts:\n  - id: A-1\n    links:\n      - type: x\n        target: B\n      - type: y\n        target: C\n\n\n"
+        );
+
+        // A field after `links:` in the same artifact ends the list: the
+        // new link goes before it, not after it.
+        let more = before.replace(
+            "        target: REQ-010\n",
+            "        target: REQ-010\n    status: draft\n",
+        );
+        let mut editor = YamlEditor::parse(&more);
+        editor.add_link("REQ-040", "satisfies", "CC-005").unwrap();
+        assert!(
+            editor.to_string().contains(
+                "target: REQ-010\n      - type: satisfies\n        target: CC-005\n    status: draft\n\n  - id: REQ-050"
+            ),
+            "{}",
+            editor.to_string()
+        );
+
+        // A blank line between two links stays where it is; the new link
+        // follows the last one.
+        let gap = before.replace(
+            "        target: REQ-010\n",
+            "        target: REQ-010\n\n      - type: refines\n        target: REQ-011\n",
+        );
+        let mut editor = YamlEditor::parse(&gap);
+        editor.add_link("REQ-040", "satisfies", "CC-005").unwrap();
+        assert!(
+            editor.to_string().contains(
+                "target: REQ-010\n\n      - type: refines\n        target: REQ-011\n      - type: satisfies\n        target: CC-005\n\n  - id: REQ-050"
+            ),
+            "{}",
+            editor.to_string()
+        );
+
+        // An empty `links:` key: the first entry goes directly under it.
+        let empty = before.replace("      - type: depends-on\n        target: REQ-010\n", "");
+        let mut editor = YamlEditor::parse(&empty);
+        editor.add_link("REQ-040", "satisfies", "CC-005").unwrap();
+        assert!(
+            editor.to_string().contains(
+                "    title: Migrate\n    links:\n      - type: satisfies\n        target: CC-005\n\n  - id: REQ-050"
+            ),
+            "{}",
+            editor.to_string()
+        );
     }
 
     // rivet: verifies REQ-034
