@@ -679,7 +679,7 @@ fn current_utc_timestamp() -> String {
 pub(crate) fn cmd_stamp(
     cli: &Cli,
     id: &str,
-    created_by: &str,
+    created_by: Option<&str>,
     model: Option<&str>,
     session_id: Option<&str>,
     reviewed_by: Option<&str>,
@@ -690,7 +690,7 @@ pub(crate) fn cmd_stamp(
     use rivet_core::mutate;
 
     // Validate created-by value
-    match created_by {
+    match created_by.unwrap_or("ai-assisted") {
         "human" | "ai" | "ai-assisted" => {}
         other => anyhow::bail!(
             "invalid --created-by value '{other}'. Must be one of: human, ai, ai-assisted"

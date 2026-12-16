@@ -12942,6 +12942,67 @@ fn stamp_sets_timestamp_when_the_artifact_has_no_provenance() {
     );
 }
 
+/// #1358: recording a reviewer goes through `rivet stamp --reviewed-by`, it
+/// keeps `created-by: human`, and `--set-field provenance.reviewed-by` is
+/// refused instead of storing a dotted key under `fields:`.
+///
+// rivet: verifies REQ-337
+#[test]
+fn stamp_reviewed_by_keeps_the_author_and_set_field_into_provenance_is_refused() {
+    let tmp = tempfile::tempdir().expect("create temp dir");
+    let dir = tmp.path();
+    std::fs::create_dir_all(dir.join("artifacts")).unwrap();
+    std::fs::write(
+        dir.join("rivet.yaml"),
+        "project:\n  name: p\n  schemas: [common, dev]\n\
+         sources:\n  - path: artifacts\n    format: generic-yaml\n",
+    )
+    .unwrap();
+    let before = "artifacts:\n  - id: REQ-033\n    type: requirement\n    title: t\n    \
+                  status: draft\n    provenance:\n      created-by: human\n      \
+                  timestamp: 2026-12-16T11:04:50Z\n";
+    std::fs::write(dir.join("artifacts/a.yaml"), before).unwrap();
+
+    let out = Command::new(rivet_bin())
+        .args([
+            "modify",
+            "REQ-033",
+            "--set-field",
+            "provenance.reviewed-by=x",
+        ])
+        .current_dir(dir)
+        .output()
+        .expect("failed to execute rivet modify");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "modify must refuse. stderr: {stderr}"
+    );
+    assert!(stderr.contains("--reviewed-by"), "stderr: {stderr}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("artifacts/a.yaml")).unwrap(),
+        before,
+        "a refused modify must leave the file untouched"
+    );
+
+    let out = Command::new(rivet_bin())
+        .args(["stamp", "REQ-033", "--reviewed-by", "alice"])
+        .current_dir(dir)
+        .output()
+        .expect("failed to execute rivet stamp");
+    assert!(
+        out.status.success(),
+        "rivet stamp must exit 0. stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("artifacts/a.yaml")).unwrap(),
+        "artifacts:\n  - id: REQ-033\n    type: requirement\n    title: t\n    \
+         status: draft\n    provenance:\n      created-by: human\n      \
+         timestamp: 2026-12-16T11:04:50Z\n      reviewed-by: alice\n"
+    );
+}
+
 // ── rivet release notes (REQ-327) ───────────────────────────────────────
 
 /// A project with one release-ready artifact carrying a source marker, and

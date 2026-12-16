@@ -1509,9 +1509,10 @@ enum Command {
         /// Artifact ID to stamp, "all" for every artifact, or a glob/prefix
         /// when combined with --type or --pattern.
         id: String,
-        /// Who created it: "human", "ai", or "ai-assisted"
-        #[arg(long, default_value = "ai-assisted")]
-        created_by: String,
+        /// Who created it: "human", "ai", or "ai-assisted". When omitted, an
+        /// existing value is kept; an artifact without one gets "ai-assisted".
+        #[arg(long)]
+        created_by: Option<String>,
         /// AI model used (e.g., "claude-opus-4-6")
         #[arg(long)]
         model: Option<String>,
@@ -3547,7 +3548,7 @@ fn run(cli: Cli) -> Result<bool> {
         } => cmd::mutate::cmd_stamp(
             &cli,
             id,
-            created_by,
+            created_by.as_deref(),
             model.as_deref(),
             session_id.as_deref(),
             reviewed_by.as_deref(),
