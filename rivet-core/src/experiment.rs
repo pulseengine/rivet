@@ -594,6 +594,9 @@ impl Drop for BlobReader {
 struct TagScan<'r> {
     root: &'r Path,
     scope: ExperimentScope,
+    /// The reading of each of today's card sources, by path. A source
+    /// missing here is read both ways.
+    readings: BTreeMap<String, Readings>,
     /// (repository top, project path within it), `None` outside a
     /// repository, or why git could not say.
     repo: Option<Result<Option<(PathBuf, String)>, String>>,
@@ -601,17 +604,18 @@ struct TagScan<'r> {
     tags: Option<Result<Vec<(String, String)>, String>>,
     /// Frozen artifacts per blob, or why the blob does not parse.
     blobs: BTreeMap<String, Result<Vec<(String, Frozen)>, String>>,
-    /// (project name, card sources) of a `rivet.yaml` blob.
-    configs: BTreeMap<String, (String, Vec<String>)>,
+    /// (project name, card sources with their readings) of a `rivet.yaml`
+    /// blob.
+    configs: BTreeMap<String, (String, Vec<(String, Readings)>)>,
     /// Target path of a symbolic-link blob.
     links: BTreeMap<String, String>,
     /// The blob reader, started on first use.
     reader: Option<Result<BlobReader, String>>,
     /// Tree listing per tagged or parent object.
     listings: BTreeMap<String, Result<Vec<Entry>, String>>,
-    /// (blob, path) of every file the last `freezes_in` read as the
-    /// loader would load it.
-    loaded: Vec<(String, String)>,
+    /// (blob, path, readings) of every file the last `freezes_in` read as
+    /// the loader would load it.
+    loaded: Vec<(String, String, Readings)>,
     /// One written copy per commit, shared by every card frozen there and
     /// removed when the scan drops.
     trees: BTreeMap<String, TempTree>,
@@ -619,8 +623,8 @@ struct TagScan<'r> {
     schemas_dir: Option<PathBuf>,
 }
 
-/// The files a tag's project loaded: (tag, object, [(blob, path)]).
-type HeldFiles = (String, String, Vec<(String, String)>);
+/// The files a tag's project loaded: (tag, object, [(blob, path, readings)]).
+type HeldFiles = (String, String, Vec<(String, String, Readings)>);
 
 /// A freeze a tag records: the card `id` as committed at tag `tag` carries
 /// a `frozen` block naming that same tag.
@@ -643,6 +647,7 @@ impl<'r> TagScan<'r> {
         TagScan {
             root,
             scope: scope.clone(),
+            readings: BTreeMap::new(),
             repo: None,
             tags: None,
             blobs: BTreeMap::new(),
@@ -760,7 +765,7 @@ impl<'r> TagScan<'r> {
 
     /// (project name, card sources) of the `rivet.yaml` in blob
     /// `oid`, read as plain YAML so an older config shape still yields them.
-    fn config(&mut self, oid: &str) -> (String, Vec<String>) {
+    fn config(&mut self, oid: &str) -> (String, Vec<(String, Readings)>) {
         if let Some(c) = self.configs.get(oid) {
             return c.clone();
         }
@@ -772,9 +777,11 @@ impl<'r> TagScan<'r> {
             };
             // As the loader reads it, then as plain YAML for an older shape.
             if let Ok(cfg) = rivet_yaml::from_str::<crate::model::ProjectConfig>(&text) {
-                let sources = card_sources(&cfg.sources)
+                let sources = cfg
+                    .sources
                     .iter()
-                    .map(|p| trim_source(p))
+                    .filter(|s| is_card_format(&s.format))
+                    .map(|s| (trim_source(&s.path), Readings::of_format(&s.format)))
                     .collect();
                 return (cfg.project.name, sources);
             }
@@ -790,15 +797,16 @@ impl<'r> TagScan<'r> {
             let sources = match v.get("sources") {
                 Some(rivet_yaml::Value::Sequence(list)) => list
                     .iter()
-                    .filter(|s| {
-                        s.get("format")
-                            .and_then(|f| f.as_str())
-                            .is_some_and(is_card_format)
+                    .filter_map(|s| {
+                        let format = s.get("format").and_then(|f| f.as_str())?;
+                        if !is_card_format(format) {
+                            return None;
+                        }
+                        // Any scalar's text, as the loader reads `path: 2026`.
+                        let path = s.get("path").map(scalar_text)?;
+                        (!path.is_empty())
+                            .then(|| (trim_source(&path), Readings::of_format(format)))
                     })
-                    // Any scalar's text, as the loader reads `path: 2026`.
-                    .filter_map(|s| s.get("path").map(scalar_text))
-                    .filter(|p| !p.is_empty())
-                    .map(|p| trim_source(&p))
                     .collect(),
                 _ => Vec::new(),
             };
@@ -862,7 +870,7 @@ impl<'r> TagScan<'r> {
         for (tag, object) in tags {
             let (found, errs) = self.freezes_in(&top, &prefix, &object, &tag, true);
             held.push((tag.clone(), object.clone(), self.loaded.clone()));
-            for (oid, path) in self.loaded.clone() {
+            for (oid, path, with) in self.loaded.clone() {
                 let Ok(bytes) = self.blob(&oid) else {
                     continue;
                 };
@@ -872,7 +880,7 @@ impl<'r> TagScan<'r> {
                 if !text.contains(FROZEN_FIELD) && !text.contains('\\') {
                     continue;
                 }
-                for (id, block, digests) in freeze_copies(&text) {
+                for (id, block, digests) in freeze_copies(&text, with) {
                     if block.tag != tag {
                         copies.push((tag.clone(), oid.clone(), path.clone(), id, block, digests));
                     }
@@ -940,13 +948,14 @@ impl<'r> TagScan<'r> {
                 if *t != r.frozen.tag {
                     continue;
                 }
-                for (oid, path) in files {
+                // Only the block is compared here, so any reading will do.
+                for (oid, path, _) in files {
                     let holds = self
                         .blob(oid)
                         .ok()
                         .and_then(|b| String::from_utf8(b).ok())
                         .is_some_and(|text| {
-                            freeze_copies(&text)
+                            freeze_copies(&text, Readings::BOTH)
                                 .iter()
                                 .any(|(id, block, _)| (id, block) == (&r.id, &r.frozen))
                         });
@@ -995,7 +1004,7 @@ impl<'r> TagScan<'r> {
                         .ok()
                         .and_then(|b| String::from_utf8(b).ok())
                         .is_some_and(|t| {
-                            freeze_copies(&t)
+                            freeze_copies(&t, Readings::BOTH)
                                 .iter()
                                 .any(|(id, block, _)| (id, block) == (&r.id, &r.frozen))
                         })
@@ -1040,7 +1049,7 @@ impl<'r> TagScan<'r> {
             // Each frozen card's entries at this tag, file by file:
             // (blob, path, entries, intact).
             let mut copies_at: Vec<Vec<(&str, &str, usize, bool)>> = vec![Vec::new(); after.len()];
-            for (oid, path) in loaded {
+            for (oid, path, with) in loaded {
                 let Ok(bytes) = self.blob(oid) else {
                     continue;
                 };
@@ -1054,16 +1063,17 @@ impl<'r> TagScan<'r> {
                 {
                     continue;
                 }
-                let readings = card_readings(&text);
+                let readings = card_readings(&text, *with);
                 for (k, (_, r, _)) in after.iter().enumerate() {
                     let mine: Vec<&Artifact> = readings.iter().filter(|a| a.id == r.id).collect();
                     if mine.is_empty() {
                         continue;
                     }
                     // A card is one entry: a second one beside the freeze is
-                    // an edited copy the loader may keep. Several readings
-                    // of the one entry (the two loaders) may differ, so any
-                    // reading that is the freeze will do.
+                    // an edited copy the loader may keep. The entry is read
+                    // as the tag's project loads it; a file two sources
+                    // load in different formats is read both ways, and
+                    // either reading that is the freeze will do.
                     let entries = entries_for(&text, &r.id);
                     let intact = entries <= 1
                         && mine.iter().any(|a| {
@@ -1266,6 +1276,21 @@ impl TagScan<'_> {
         } else {
             Vec::new()
         };
+        // Each source's reading: (path, readings, named by a config at this
+        // tag). A config at the tag decides how the files it names are read.
+        let mut formats: Vec<(String, Readings, bool)> = if with_today {
+            self.scope
+                .sources
+                .iter()
+                .map(|s| {
+                    let r = self.readings.get(s).copied();
+                    let path = join_path(prefix, &source_in_repo(self.root, s));
+                    (path, r.unwrap_or(Readings::BOTH), false)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let top_canon = top.canonicalize().unwrap_or_else(|_| top.to_path_buf());
         let listing = self
             .listings
@@ -1352,7 +1377,7 @@ impl TagScan<'_> {
                 || (!self.scope.project_name.is_empty() && name == self.scope.project_name);
             if ours {
                 configured = true;
-                for s in srcs {
+                for (s, reading) in srcs {
                     // An absolute path names a place on the machine
                     // that committed it: under the repository it is
                     // read from there; elsewhere it cannot be read.
@@ -1371,6 +1396,7 @@ impl TagScan<'_> {
                     } else {
                         join_path(dir, &s)
                     };
+                    formats.push((full.clone(), reading, true));
                     if !sources.contains(&full) {
                         sources.push(full);
                     }
@@ -1384,6 +1410,9 @@ impl TagScan<'_> {
         let configured = configured || any_config;
         if !configured && !sources.iter().any(|s| s == ".") {
             sources.push(".".to_string());
+            // Read whole for want of a config, which names no format: a
+            // file a known source also loads keeps that source's reading.
+            formats.push((".".to_string(), Readings::NONE, false));
         }
         // A non-ASCII source matching nothing in the tree may differ
         // from git's path only in Unicode normalization (é as one code
@@ -1411,6 +1440,8 @@ impl TagScan<'_> {
                     && ascii_skeleton(&prefix) == want
                     && !sources.contains(&prefix)
                 {
+                    let (r, by_config) = readings_under(&formats, &source);
+                    formats.push((prefix.clone(), r, by_config));
                     sources.push(prefix);
                 }
             }
@@ -1446,6 +1477,8 @@ impl TagScan<'_> {
                     continue;
                 };
                 if !sources.contains(&full) {
+                    let (r, by_config) = readings_under(&formats, path);
+                    formats.push((full.clone(), r, by_config));
                     sources.push(full);
                     grew = true;
                 }
@@ -1459,7 +1492,7 @@ impl TagScan<'_> {
             if *link || !loaded_from(&sources, path) {
                 continue;
             }
-            loaded.push((oid.clone(), path.clone()));
+            loaded.push((oid.clone(), path.clone(), readings_loading(&formats, path)));
             if !self.blobs.contains_key(oid) {
                 let parsed = self.blob(oid).and_then(|b| frozen_in_bytes(&b));
                 self.blobs.insert(oid.clone(), parsed);
@@ -1736,6 +1769,35 @@ fn under(sources: &[String], path: &str) -> bool {
     })
 }
 
+/// The readings of the sources `path` lies under, and whether a config at
+/// the tag named any of them: what a link target or a respelled source
+/// reached from there is read with.
+fn readings_under(formats: &[(String, Readings, bool)], path: &str) -> (Readings, bool) {
+    formats
+        .iter()
+        .filter(|(s, _, _)| under(std::slice::from_ref(s), path))
+        .fold((Readings::NONE, false), |(r, c), (_, fr, fc)| {
+            (r.or(*fr), c || *fc)
+        })
+}
+
+/// How the project at a tag reads a loaded file: through the sources a
+/// config at the tag names for it, else through the others that load it,
+/// else both ways.
+fn readings_loading(formats: &[(String, Readings, bool)], path: &str) -> Readings {
+    let by = |configured: bool| {
+        formats
+            .iter()
+            .filter(|(s, _, c)| *c == configured && loaded_from(std::slice::from_ref(s), path))
+            .fold(Readings::NONE, |r, (_, fr, _)| r.or(*fr))
+    };
+    let named = by(true);
+    if named != Readings::NONE {
+        return named;
+    }
+    by(false).or_both()
+}
+
 /// A path's ASCII letters, case-folded, with every non-ASCII character and
 /// any letter a combining mark follows left out: the same for a name in
 /// either Unicode normalization (NFC `é`, NFD `e` + U+0301).
@@ -1823,12 +1885,15 @@ fn frozen_in_bytes(bytes: &[u8]) -> Result<Vec<(String, Frozen)>, String> {
     Ok(found)
 }
 
-/// The artifacts of a file as the generic loader reads them, and as the
-/// schema-driven (stpa-yaml) reading sees them.
-fn card_readings(text: &str) -> Vec<Artifact> {
-    let mut readings: Vec<Artifact> =
-        crate::formats::generic::parse_generic_yaml(text, None).unwrap_or_default();
-    if let Some(schema) = card_schema() {
+/// The artifacts of a file as the loaders in `with` read it: the generic
+/// loader, and the schema-driven (stpa-yaml) reading.
+fn card_readings(text: &str, with: Readings) -> Vec<Artifact> {
+    let mut readings: Vec<Artifact> = Vec::new();
+    if with.generic {
+        readings
+            .extend(crate::formats::generic::parse_generic_yaml(text, None).unwrap_or_default());
+    }
+    if let Some(schema) = card_schema().filter(|_| with.stpa) {
         readings.extend(
             crate::yaml_hir::extract_schema_driven(text, schema, None)
                 .artifacts
@@ -1840,10 +1905,10 @@ fn card_readings(text: &str) -> Vec<Artifact> {
 }
 
 /// Every card in a file that carries a `frozen` block naming a tag (a
-/// malformed block included), with the digests its readings give: (id,
-/// block, digests).
-fn freeze_copies(text: &str) -> Vec<(String, Frozen, Vec<String>)> {
-    let readings = card_readings(text);
+/// malformed block included), with the digests the readings in `with` give:
+/// (id, block, digests).
+fn freeze_copies(text: &str, with: Readings) -> Vec<(String, Frozen, Vec<String>)> {
+    let readings = card_readings(text, with);
     let mut out: Vec<(String, Frozen, Vec<String>)> = Vec::new();
     for a in readings.iter().filter(|a| a.artifact_type == CARD_TYPE) {
         let Some(f) = a.fields.get(FROZEN_FIELD).and_then(recorded_freeze) else {
@@ -1920,6 +1985,51 @@ fn trim_source(source: &str) -> String {
     }
 }
 
+/// Which card loaders read a file: the generic one, the stpa-yaml one
+/// (which keeps a scalar such as `-1` as its text), or both when the format
+/// is not known. A card is compared through the loader its source uses, not
+/// whichever reading happens to match (REQ-430 round-34 finding 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Readings {
+    pub generic: bool,
+    pub stpa: bool,
+}
+
+impl Readings {
+    pub const BOTH: Readings = Readings {
+        generic: true,
+        stpa: true,
+    };
+    const NONE: Readings = Readings {
+        generic: false,
+        stpa: false,
+    };
+
+    /// The reading of a card source declared with `format`.
+    fn of_format(format: &str) -> Readings {
+        Readings {
+            generic: format != "stpa-yaml",
+            stpa: format == "stpa-yaml",
+        }
+    }
+
+    fn or(self, other: Readings) -> Readings {
+        Readings {
+            generic: self.generic || other.generic,
+            stpa: self.stpa || other.stpa,
+        }
+    }
+
+    /// `self`, or both readings when nothing named the file's format.
+    fn or_both(self) -> Readings {
+        if self == Readings::NONE {
+            Readings::BOTH
+        } else {
+            self
+        }
+    }
+}
+
 /// The source formats whose loaders read an `artifacts:` list, so an
 /// experiment card can live there.
 fn is_card_format(format: &str) -> bool {
@@ -1935,6 +2045,18 @@ pub fn card_sources(sources: &[crate::model::SourceConfig]) -> Vec<String> {
         .filter(|s| is_card_format(&s.format))
         .map(|s| s.path.clone())
         .collect()
+}
+
+/// The reading of each card source path, merged when a path is declared
+/// with more than one format.
+fn card_source_readings(sources: &[crate::model::SourceConfig]) -> BTreeMap<String, Readings> {
+    let mut out: BTreeMap<String, Readings> = BTreeMap::new();
+    for s in sources.iter().filter(|s| is_card_format(&s.format)) {
+        let r = Readings::of_format(&s.format);
+        let e = out.entry(s.path.clone()).or_insert(Readings::NONE);
+        *e = e.or(r);
+    }
+    out
 }
 
 /// `path` relative to `root` (for `git show <rev>:./<rel>`).
@@ -2014,6 +2136,37 @@ pub fn validate_experiments_with_schemas<'a>(
     scope: Option<&ExperimentScope>,
     schemas_dir: Option<&Path>,
 ) -> Vec<Diagnostic> {
+    check_experiments(artifacts, project_root, scope, schemas_dir, BTreeMap::new())
+}
+
+/// [`validate_experiments_with_schemas`], reading a card at another tag the
+/// way the loader of its source's declared format reads it. `sources` are
+/// the project's sources as loaded today; a tag's own `rivet.yaml` decides
+/// for the files it names. Without them (the functions above), a card is
+/// accepted under either card loader's reading.
+pub fn validate_experiments_by_source_format<'a>(
+    artifacts: impl IntoIterator<Item = &'a Artifact>,
+    project_root: &Path,
+    scope: Option<&ExperimentScope>,
+    schemas_dir: Option<&Path>,
+    sources: &[crate::model::SourceConfig],
+) -> Vec<Diagnostic> {
+    check_experiments(
+        artifacts,
+        project_root,
+        scope,
+        schemas_dir,
+        card_source_readings(sources),
+    )
+}
+
+fn check_experiments<'a>(
+    artifacts: impl IntoIterator<Item = &'a Artifact>,
+    project_root: &Path,
+    scope: Option<&ExperimentScope>,
+    schemas_dir: Option<&Path>,
+    readings: BTreeMap<String, Readings>,
+) -> Vec<Diagnostic> {
     let all: Vec<&Artifact> = artifacts.into_iter().collect();
     let cards: BTreeMap<&str, &Artifact> = all
         .iter()
@@ -2025,6 +2178,7 @@ pub fn validate_experiments_with_schemas<'a>(
     let mut tag_commits: BTreeMap<&str, Result<String, String>> = BTreeMap::new();
     let mut scan = TagScan::new(project_root, scope.unwrap_or(&ExperimentScope::default()));
     scan.schemas_dir = schemas_dir.map(Path::to_path_buf);
+    scan.readings = readings;
     if scope.is_some_and(|s| s.project_name.trim().is_empty()) {
         out.push(Diagnostic::new(
             Severity::Error,
@@ -2247,7 +2401,7 @@ fn check_frozen(
             // prints comes first, then the tag.
             let committed = card.source_file.as_deref().is_some_and(|src| {
                 file_at(root, "HEAD", &relative_to(root, src)).is_ok_and(|b| {
-                    readings_of(&String::from_utf8_lossy(&b), id)
+                    readings_of(&String::from_utf8_lossy(&b), id, Readings::BOTH)
                         .iter()
                         .any(|a| frozen_of(a).ok().flatten().as_ref() == Some(frozen))
                 })
@@ -2287,7 +2441,9 @@ fn check_frozen(
                 })
                 .and_then(|b| {
                     let text = String::from_utf8_lossy(&b).to_string();
-                    let readings = readings_of(&text, &card.id);
+                    // Only whether the card is there: the comparison below
+                    // loads the project at the tag through its own loaders.
+                    let readings = readings_of(&text, &card.id, Readings::BOTH);
                     if !readings.is_empty() {
                         return Ok(readings);
                     }
@@ -2551,7 +2707,7 @@ fn files_of(v: &Artifact) -> Vec<(&'static str, FileEntry)> {
 /// Whether `written` holds card `id` with exactly the digest and frozen block
 /// a freeze meant to write.
 fn round_trips(written: &str, id: &str, frozen: &Frozen) -> bool {
-    readings_of(written, id).iter().any(|a| {
+    readings_of(written, id, Readings::BOTH).iter().any(|a| {
         card_digest(a) == frozen.card_sha256 && frozen_of(a).ok().flatten().as_ref() == Some(frozen)
     })
 }
@@ -2584,13 +2740,17 @@ fn entries_for(text: &str, id: &str) -> usize {
     generic.max(cst)
 }
 
-/// Card `id` in a file's text as each card loader reads it: the generic
-/// loader, and the stpa-yaml loader, which keeps a scalar such as `-1` or
-/// `0x1F` as its text. A card is the frozen one when either reading
-/// matches its digest, since the card in the working tree is checked
-/// through the loader that loaded it.
-fn readings_of(text: &str, id: &str) -> Vec<Artifact> {
-    readings_by_loader(text, id).into_iter().flatten().collect()
+/// Card `id` in a file's text as the card loaders in `with` read it: the
+/// generic loader, and the stpa-yaml loader, which keeps a scalar such as
+/// `-1` or `0x1F` as its text. Where the card is compared with its freeze,
+/// `with` is the reading of the source that loads the file, so an edit
+/// only the other loader would read as the freeze is still an edit.
+fn readings_of(text: &str, id: &str, with: Readings) -> Vec<Artifact> {
+    let [generic, stpa] = readings_by_loader(text, id);
+    [generic.filter(|_| with.generic), stpa.filter(|_| with.stpa)]
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 /// Card `id` as [the generic loader, the stpa-yaml loader] read it.
@@ -2787,7 +2947,7 @@ pub fn freeze_card_in_file(
 
     let original = std::fs::read_to_string(file)
         .map_err(|e| fail(format!("cannot read {}: {e}", file.display())))?;
-    if readings_of(&original, id).is_empty() {
+    if readings_of(&original, id, Readings::BOTH).is_empty() {
         return Err(fail(format!(
             "`{id}` cannot be frozen: the experiment checks read cards from an `artifacts:` list, \
              and {} holds it elsewhere (a custom section)",
@@ -7380,6 +7540,219 @@ mod tests {
             Some(&ExperimentScope::of(&["cards.yaml"])),
         );
         assert!(errors(&d, RULE_FROZEN).is_empty(), "{d:?}");
+    }
+
+    /// Round-34 finding 5: a later tag is read the way its source's format
+    /// loads it. In a generic-yaml source, `seeds: [-1, 2]` at `v2` is a
+    /// changed copy of a card frozen with `["-1", 2]` (the generic loader
+    /// reads the integer -1), even though the stpa-yaml reading keeps `-1`
+    /// as the text `"-1"`. With an stpa-yaml source the same history is
+    /// clean, since that loader reads both forms as `"-1"`.
+    // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
+    #[test]
+    fn a_later_tag_is_read_the_way_its_source_format_loads_it() {
+        let history = |format: &str| -> Vec<Diagnostic> {
+            let r = Repo::new();
+            r.write(
+                "rivet.yaml",
+                &format!(
+                    "project:\n  name: p\n  schemas: [common, experiment]\nsources:\n  - path: cards.yaml\n    format: {format}\n"
+                ),
+            );
+            r.write(
+                "cards.yaml",
+                &CARD.replace("seeds: [1, 2]", "seeds: [\"-1\", 2]"),
+            );
+            r.commit("init");
+            freeze_loaded(&r, "cards.yaml");
+            r.commit("freeze");
+            r.git(&["tag", "exp-1"]);
+            let frozen = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
+            assert!(frozen.contains("seeds: [\"-1\", 2]"), "{frozen}");
+            r.write(
+                "cards.yaml",
+                &frozen.replace("seeds: [\"-1\", 2]", "seeds: [-1, 2]"),
+            );
+            r.commit("edit");
+            r.git(&["tag", "v2"]);
+            r.write("cards.yaml", &frozen);
+            r.commit("restore");
+            let arts = loaded(&r);
+            validate_experiments(
+                arts.iter(),
+                r.root(),
+                Some(&ExperimentScope::of(&["cards.yaml"])),
+            )
+        };
+        let generic = history("generic-yaml");
+        assert!(
+            errors(&generic, RULE_FROZEN)
+                .iter()
+                .any(|m| m.contains("at tag `v2` holds EXP-1")),
+            "{generic:?}"
+        );
+        let stpa = history("stpa-yaml");
+        assert!(errors(&stpa, RULE_FROZEN).is_empty(), "{stpa:?}");
+    }
+
+    /// Round-35 finding 1: a later tag with no rivet.yaml is read whole,
+    /// and a file today's generic-yaml source loads is still read as that
+    /// loader reads it, not both ways.
+    // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
+    #[test]
+    fn a_later_tag_without_a_config_keeps_todays_reading() {
+        let config = "project:\n  name: p\n  schemas: [common, experiment]\nsources:\n  - path: cards.yaml\n    format: generic-yaml\n";
+        let r = Repo::new();
+        r.write("rivet.yaml", config);
+        r.write(
+            "cards.yaml",
+            &CARD.replace("seeds: [1, 2]", "seeds: [\"-1\", 2]"),
+        );
+        r.commit("init");
+        freeze_loaded(&r, "cards.yaml");
+        r.commit("freeze");
+        r.git(&["tag", "exp-1"]);
+        let frozen = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
+        r.write(
+            "cards.yaml",
+            &frozen.replace("seeds: [\"-1\", 2]", "seeds: [-1, 2]"),
+        );
+        r.git(&["rm", "-q", "rivet.yaml"]);
+        r.commit("edit without a config");
+        r.git(&["tag", "v2"]);
+        r.write("rivet.yaml", config);
+        r.write("cards.yaml", &frozen);
+        r.commit("restore");
+        let cfg: crate::model::ProjectConfig = rivet_yaml::from_str(config).unwrap();
+        let arts = loaded(&r);
+        let d = validate_experiments_by_source_format(
+            arts.iter(),
+            r.root(),
+            Some(&ExperimentScope::of_config(&cfg)),
+            None,
+            &cfg.sources,
+        );
+        assert!(
+            errors(&d, RULE_FROZEN)
+                .iter()
+                .any(|m| m.contains("at tag `v2` holds EXP-1")),
+            "{d:?}"
+        );
+    }
+
+    /// The freeze tag is compared through the project's own loaders: in a
+    /// generic-yaml source, a freeze commit whose card says `[-1, 2]` is not
+    /// the card frozen with `["-1", 2]`; with stpa-yaml it is.
+    // rivet: verifies REQ-430
+    #[cfg_attr(miri, ignore)] // spawns git, which Miri cannot run
+    #[test]
+    fn the_freeze_tag_is_read_the_way_its_source_format_loads_it() {
+        let tagged = |format: &str| -> Vec<Diagnostic> {
+            let r = Repo::new();
+            r.write(
+                "rivet.yaml",
+                &format!(
+                    "project:\n  name: p\n  schemas: [common, experiment]\nsources:\n  - path: cards.yaml\n    format: {format}\n"
+                ),
+            );
+            r.write(
+                "cards.yaml",
+                &CARD.replace("seeds: [1, 2]", "seeds: [\"-1\", 2]"),
+            );
+            r.commit("init");
+            freeze_loaded(&r, "cards.yaml");
+            // The freeze commit itself holds the edited text.
+            let frozen = std::fs::read_to_string(r.root().join("cards.yaml")).unwrap();
+            r.write(
+                "cards.yaml",
+                &frozen.replace("seeds: [\"-1\", 2]", "seeds: [-1, 2]"),
+            );
+            r.commit("freeze");
+            r.git(&["tag", "exp-1"]);
+            r.write("cards.yaml", &frozen);
+            r.commit("restore");
+            let arts = loaded(&r);
+            let config: crate::model::ProjectConfig = rivet_yaml::from_str(
+                &std::fs::read_to_string(r.root().join("rivet.yaml")).unwrap(),
+            )
+            .unwrap();
+            validate_experiments_by_source_format(
+                arts.iter(),
+                r.root(),
+                Some(&ExperimentScope::of_config(&config)),
+                None,
+                &config.sources,
+            )
+        };
+        let generic = tagged("generic-yaml");
+        assert!(
+            errors(&generic, RULE_FROZEN)
+                .iter()
+                .any(|m| m.contains("the card at tag `exp-1` does not match the frozen digest")),
+            "{generic:?}"
+        );
+        let stpa = tagged("stpa-yaml");
+        assert!(errors(&stpa, RULE_FROZEN).is_empty(), "{stpa:?}");
+    }
+
+    /// The reading helpers: a format names one loader, `or` merges, an
+    /// empty set means both, and a config at the tag decides over today's
+    /// sources.
+    // rivet: verifies REQ-430
+    #[test]
+    fn readings_follow_the_declared_format() {
+        const G: Readings = Readings {
+            generic: true,
+            stpa: false,
+        };
+        const S: Readings = Readings {
+            generic: false,
+            stpa: true,
+        };
+        assert_eq!(Readings::of_format("stpa-yaml"), S);
+        assert_eq!(Readings::of_format("generic-yaml"), G);
+        assert_eq!(Readings::of_format("generic"), G);
+        assert_eq!(G.or(S), Readings::BOTH);
+        assert_eq!(G.or(G), G);
+        assert_eq!(S.or(Readings::NONE), S);
+        assert_eq!(Readings::NONE.or_both(), Readings::BOTH);
+        assert_eq!(S.or_both(), S);
+
+        let config: crate::model::ProjectConfig = rivet_yaml::from_str(
+            "project:\n  name: p\nsources:\n  - path: a\n    format: generic-yaml\n  - path: a\n    format: stpa-yaml\n  - path: b\n    format: stpa-yaml\n  - path: c\n    format: reqif\n",
+        )
+        .unwrap();
+        assert_eq!(
+            card_source_readings(&config.sources),
+            BTreeMap::from([("a".to_string(), Readings::BOTH), ("b".to_string(), S)])
+        );
+
+        let formats = vec![
+            ("today".to_string(), G, false),
+            ("cards".to_string(), S, true),
+            ("cards/old".to_string(), G, false),
+        ];
+        // A config at the tag decides; today's source is the fallback.
+        assert_eq!(readings_loading(&formats, "cards/old/x.yaml"), S);
+        assert_eq!(readings_loading(&formats, "today/x.yaml"), G);
+        assert_eq!(
+            readings_loading(&formats, "elsewhere/x.yaml"),
+            Readings::BOTH
+        );
+        // A tree read whole for want of a config adds no reading of its own.
+        let mut whole = formats.clone();
+        whole.push((".".to_string(), Readings::NONE, false));
+        assert_eq!(readings_loading(&whole, "today/x.yaml"), G);
+        assert_eq!(readings_loading(&whole, "elsewhere/x.yaml"), Readings::BOTH);
+        // A link or respelled path takes the readings of what holds it.
+        assert_eq!(
+            readings_under(&formats, "cards/old/link"),
+            (Readings::BOTH, true)
+        );
+        assert_eq!(readings_under(&formats, "today/link"), (G, false));
+        assert_eq!(readings_under(&formats, "nowhere"), (Readings::NONE, false));
     }
 
     /// In a partial view a superseded card may be outside the view; that is

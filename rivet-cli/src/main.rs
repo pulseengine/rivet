@@ -4421,24 +4421,28 @@ fn run_validation(cli: &Cli, opts: &ValidateOptions<'_>) -> Result<ValidationRun
             .iter()
             .filter(|a| !is_external(a))
             .any(|a| experiment_types.contains(&a.artifact_type.as_str()));
-    diagnostics.extend(rivet_core::experiment::validate_experiments_with_schemas(
-        whole_store
-            .as_ref()
-            .unwrap_or(&store)
-            .iter()
-            .filter(|a| !is_external(a)),
-        &cli.project,
-        // A baseline or variant view holds part of the project, so a
-        // recorded freeze outside it would read as a removed card. A
-        // baseline that holds every artifact (an unknown name, or none
-        // defined) is the whole project, and is checked as one. Either
-        // experiment type, or the experiment schema named in rivet.yaml,
-        // opts in: a schema on disk that drops the types must not leave
-        // cards and verdicts unchecked.
-        (experiments_in_use && variant_scope_name.is_none() && store.len() == unscoped_len)
-            .then_some(&experiment_scope),
-        Some(&schemas_dir),
-    ));
+    diagnostics.extend(
+        rivet_core::experiment::validate_experiments_by_source_format(
+            whole_store
+                .as_ref()
+                .unwrap_or(&store)
+                .iter()
+                .filter(|a| !is_external(a)),
+            &cli.project,
+            // A baseline or variant view holds part of the project, so a
+            // recorded freeze outside it would read as a removed card. A
+            // baseline that holds every artifact (an unknown name, or none
+            // defined) is the whole project, and is checked as one. Either
+            // experiment type, or the experiment schema named in rivet.yaml,
+            // opts in: a schema on disk that drops the types must not leave
+            // cards and verdicts unchecked.
+            (experiments_in_use && variant_scope_name.is_none() && store.len() == unscoped_len)
+                .then_some(&experiment_scope),
+            Some(&schemas_dir),
+            // A card at another tag is read the way its source's format loads it.
+            &config.sources,
+        ),
+    );
 
     // REQ-062 / F2a: surface malformed artifact files as Error diagnostics.
     // These would otherwise be invisible (swallowed to a stderr log line by
