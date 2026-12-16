@@ -1582,6 +1582,18 @@ artifacts:
             "{}",
             editor.to_string()
         );
+
+        // An empty `links:` key: the first entry goes directly under it.
+        let empty = before.replace("      - type: depends-on\n        target: REQ-010\n", "");
+        let mut editor = YamlEditor::parse(&empty);
+        editor.add_link("REQ-040", "satisfies", "CC-005").unwrap();
+        assert!(
+            editor.to_string().contains(
+                "    title: Migrate\n    links:\n      - type: satisfies\n        target: CC-005\n\n  - id: REQ-050"
+            ),
+            "{}",
+            editor.to_string()
+        );
     }
 
     // rivet: verifies REQ-034
