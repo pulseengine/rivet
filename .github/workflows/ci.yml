@@ -201,8 +201,8 @@ jobs:
         run: cargo build --release -p rivet-cli --no-default-features --target wasm32-wasip2
       - name: Install wasmtime (pinned, sha256-checked)
         env:
-          WASMTIME_VERSION: "51.0.1"
-          WASMTIME_SHA256: 8c811009ab8a6eb455848db88de26b4f907fda6369327eb8f836e2c1c05f48f8
+          WASMTIME_VERSION: "51.0.2"
+          WASMTIME_SHA256: e612cc8230a5c48671944e35d5f49ebe485c4280ab5caed201ec52b6e5f6ebfe
         run: |
           set -euo pipefail
           name="wasmtime-v${WASMTIME_VERSION}-x86_64-linux"
