@@ -1027,6 +1027,7 @@ mod tests {
 
     /// `Local Axiom`, an attributed axiom and an axiom after another
     /// sentence on its line are axioms; the scan anchors on line start.
+    // rivet: verifies REQ-434
     #[test]
     fn fable044_rocq_axiom_not_at_line_start_is_found() {
         let src = "Local Axiom local_axiom : False.\n\

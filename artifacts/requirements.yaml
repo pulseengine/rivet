@@ -10874,3 +10874,25 @@ artifacts:
       model: claude-opus-5-5
       timestamp: 2026-12-11T00:00:00Z
     release: v0.44.1
+  - id: REQ-434
+    type: requirement
+    title: "rivet check trust-ledger finds trust escapes behind strings, attributes, renamed imports and control prefixes (v0.44.0 review)"
+    status: verified
+    description: |-
+      Found by the v0.44.0 independent review (finding 2, MEDIUM), deferred to 0.44.1 in the v0.44.0 notes. The source scan missed a Rocq axiom not at line start, anything after a comment opener inside a string (Rocq and Rust), a Kani assume called through `use`, and Verus `cfg_attr(..., verifier::external_body)` and path-qualified `assume`. An automated review of the fix found four more: raw C strings, renamed Kani imports, `external_body` beside other attributes, and Rocq control prefixes.
+
+      ACCEPTANCE: each shape above is reported as its escape kind; a lookalike (`my_assume`, `a::assume`, `assume_any`, a mid-sentence `Axiom`, `Fail Axiom`) is not; rivet's own `rivet check trust-ledger` still passes. Unit tests per shape in rivet-core (the mutation gate runs --lib). Negative control: main's scanner fails the five review tests.
+    tags: [trust-ledger, proofs, scan]
+    fields:
+      category: functional
+      priority: should
+      effect: behaviour
+      verification-criteria: "cargo test -p rivet-core --lib trust_ledger passes, including the five fable044 tests that fail on the v0.44.0 scanner; rivet check trust-ledger on rivet passes."
+    links:
+      - type: traces-to
+        target: REQ-421
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-18T00:00:00Z
+    release: v0.44.1
