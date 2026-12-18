@@ -195,7 +195,10 @@ pub fn strip_rust_comments(text: &str) -> String {
             blank(&mut out, i, j);
             i = j;
         } else if b[i] == b'r'
-            && (i == 0 || !ident(b[i - 1]) || (b[i - 1] == b'b' && (i < 2 || !ident(b[i - 2]))))
+            // `r"`, and the one-byte prefixes `br"` and `cr"` (C strings).
+            && (i == 0
+                || !ident(b[i - 1])
+                || (matches!(b[i - 1], b'b' | b'c') && (i < 2 || !ident(b[i - 2]))))
             && matches!(b.get(i + 1), Some(b'"' | b'#'))
         {
             let hashes = b[i + 1..].iter().take_while(|&&c| c == b'#').count();
@@ -259,23 +262,32 @@ static ROCQ_AXIOM: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b(Axioms?|Parameters?|Conjecture)\s+([A-Za-z_][\w']*)").unwrap()
 });
 /// What may stand between the start of a Rocq sentence and its command:
-/// attributes and locality or polymorphism flags (`#[local] Axiom`,
-/// `Local Axiom`).
+/// attributes, locality or polymorphism flags (`#[local] Axiom`,
+/// `Local Axiom`) and the control prefixes that still run the command
+/// (`Time`, `Instructions`, `Succeed`, `Timeout 5`, `Redirect "f"`; the
+/// string's contents are already blanked). `Fail` is left out: a command
+/// under it must fail, so it declares nothing.
 static ROCQ_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:\s*(?:#\[[^\]]*\]|Local|Global|Polymorphic|Monomorphic|Cumulative|NonCumulative|Private))*\s*$").unwrap()
+    Regex::new(
+        r#"^(?:\s*(?:#\[[^\]]*\]|Local|Global|Polymorphic|Monomorphic|Cumulative|NonCumulative|Private|Time|Instructions|Succeed|Timeout\s+\d+|Redirect\s+"[^"]*"))*\s*$"#,
+    )
+    .unwrap()
 });
 
-/// True when `pos` starts a Rocq command: only attributes and flags lie
-/// between it and the end of the previous sentence (a `.` followed by
-/// whitespace) or the start of the file.
+/// True when `pos` starts a Rocq command: only prefixes lie between it and
+/// the end of the previous sentence (a `.` followed by whitespace), the
+/// start of its line, or the start of the file. The line-start case keeps
+/// what the scan found before it looked at sentences, so an unusual
+/// sentence boundary fails closed: the axiom is still reported.
 fn rocq_command_at(text: &str, pos: usize) -> bool {
     let before = &text[..pos];
     let b = before.as_bytes();
-    let start = (0..b.len())
+    let sentence = (0..b.len())
         .rev()
         .find(|&k| b[k] == b'.' && b.get(k + 1).is_some_and(|c| c.is_ascii_whitespace()))
         .map_or(0, |k| k + 1);
-    ROCQ_PREFIX.is_match(&before[start..])
+    let line = before.rfind('\n').map_or(0, |k| k + 1);
+    ROCQ_PREFIX.is_match(&before[sentence..]) || ROCQ_PREFIX.is_match(&before[line..])
 }
 static ROCQ_ADMITTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bAdmitted\s*\.").unwrap());
 static ROCQ_ADMIT_OBL: LazyLock<Regex> =
@@ -366,8 +378,11 @@ pub fn scan_verus(rel: &str, raw: &str) -> Vec<Row> {
         return Vec::new();
     }
     static EXTERNAL_BODY: LazyLock<Regex> = LazyLock::new(|| {
+        // Anywhere inside one attribute: plain, under `cfg_attr`, or next
+        // to other attributes in the same `cfg_attr`. Strings and comments
+        // are already blanked, so a `]` here closes the attribute.
         Regex::new(
-            r"#\[\s*(?:cfg_attr\s*\([^\]]*?,\s*)?verifier\s*(?:::\s*external_body|\(\s*external_body\s*\))\s*\)?\s*\]",
+            r"#\[[^\]]*?\bverifier\s*(?:::\s*external_body\b|\(\s*external_body\s*\))[^\]]*\]",
         )
         .unwrap()
     });
@@ -408,6 +423,40 @@ pub fn scan_verus(rel: &str, raw: &str) -> Vec<Row> {
     rows
 }
 
+/// The local names a file's `use` statements rooted in `kani` give to
+/// `kani::assume` (functions: `assume`, `a` from `assume as a`, `assume`
+/// again from a glob) and to `kani` itself (modules: `k` from `kani as k`
+/// or `self as k`). Each whole statement up to its `;` is read, so nested
+/// braces (`use kani::{a::{b}, assume}`) are covered.
+fn kani_import_names(text: &str) -> (Vec<String>, Vec<String>) {
+    static USE_KANI: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\buse\s+(?:::\s*)?kani\b([^;]*);").unwrap());
+    static ASSUME: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\bassume\b(?:\s+as\s+([A-Za-z_]\w*))?").unwrap());
+    static MODULE_AS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?:^\s*|\bself\s+)as\s+([A-Za-z_]\w*)").unwrap());
+    let (mut fns, mut modules) = (Vec::new(), Vec::new());
+    for stmt in USE_KANI.captures_iter(text) {
+        let body = &stmt[1];
+        if body.contains('*') {
+            fns.push("assume".to_string());
+        }
+        for c in ASSUME.captures_iter(body) {
+            fns.push(c.get(1).map_or("assume", |m| m.as_str()).to_string());
+        }
+        for c in MODULE_AS.captures_iter(body) {
+            modules.push(c[1].to_string());
+        }
+    }
+    fns.retain(|n| n != "_");
+    modules.retain(|n| n != "_");
+    fns.sort();
+    fns.dedup();
+    modules.sort();
+    modules.dedup();
+    (fns, modules)
+}
+
 /// Scan one Rust source for `kani::assume(...)` calls, kind `kani-assume`,
 /// named after the enclosing function (`?` when none). Every file is
 /// scanned, so an assumption in a helper outside the harness file counts.
@@ -415,24 +464,28 @@ pub fn scan_kani(rel: &str, raw: &str) -> Vec<Row> {
     let text = strip_rust_comments(raw);
     static KANI_ASSUME: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\bkani\s*::\s*assume\s*\(").unwrap());
-    static USE_ASSUME: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r"\buse\s+(?:::\s*)?kani\s*::\s*(?:assume\s*;|\*|\{[^}]*(?:\bassume\b|\*)[^}]*\})",
-        )
-        .unwrap()
-    });
-    static BARE_ASSUME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bassume\s*\(").unwrap());
     let mut starts: Vec<usize> = KANI_ASSUME.find_iter(&text).map(|m| m.start()).collect();
-    // An imported `assume` narrows a harness exactly like the qualified call.
-    if USE_ASSUME.is_match(&text) {
+    // An imported `assume` narrows a harness exactly like the qualified
+    // call, under whatever local name the `use` gives it.
+    let (fns, modules) = kani_import_names(&text);
+    for name in &fns {
+        let call = Regex::new(&format!(r"\b{}\s*\(", regex::escape(name))).unwrap();
         starts.extend(
-            BARE_ASSUME
-                .find_iter(&text)
+            call.find_iter(&text)
                 .map(|m| m.start())
                 .filter(|&p| standalone_at(&text, p)),
         );
-        starts.sort_unstable();
     }
+    for module in &modules {
+        let call = Regex::new(&format!(r"\b{}\s*::\s*assume\s*\(", regex::escape(module))).unwrap();
+        starts.extend(
+            call.find_iter(&text)
+                .map(|m| m.start())
+                .filter(|&p| standalone_at(&text, p)),
+        );
+    }
+    starts.sort_unstable();
+    starts.dedup();
     starts
         .into_iter()
         .map(|p| Row::new("source", rel, "kani-assume", &rust_fn_before(&text, p)))
@@ -884,6 +937,74 @@ mod tests {
         }
         let other = concat!("use kani", "::{any};\n");
         assert!(scan_kani("k.rs", &format!("{other}{call}")).is_empty());
+    }
+
+    #[test]
+    fn kani_assume_through_a_renamed_import_is_found() {
+        let found = |src: &str| kinds(&scan_kani("k.rs", src));
+        let h = vec![("kani-assume".to_string(), "h".to_string())];
+        // `assume as a`: the call goes through the new name.
+        let src = concat!("use kani", "::assume as a;\nfn h() { a(true); }\n");
+        assert_eq!(found(src), h);
+        // `kani as k` and `self as k`: the module is renamed.
+        let src = concat!("use kani as k;\nfn h() { k::", "assume(true); }\n");
+        assert_eq!(found(src), h);
+        let src = concat!(
+            "use kani",
+            "::{self as k};\nfn h() { k::",
+            "assume(true); }\n"
+        );
+        assert_eq!(found(src), h);
+        // Nested braces before the import.
+        let src = concat!(
+            "use kani",
+            "::{x::{y}, assume};\nfn h() { assume",
+            "(true); }\n"
+        );
+        assert_eq!(found(src), h);
+        // A different item whose name starts with `assume` binds nothing.
+        let src = concat!(
+            "use kani",
+            "::{any as assume_any};\nfn h() { assume",
+            "(true); }\n"
+        );
+        assert!(found(src).is_empty());
+        assert_eq!(
+            kani_import_names(concat!("use kani", "::{assume as _, any};")),
+            (vec![], vec![])
+        );
+    }
+
+    #[test]
+    fn strip_rust_comments_knows_raw_c_strings() {
+        // `cr"\"` is a whole raw C string: the backslash escapes nothing,
+        // so the comment after it is still a comment.
+        assert_eq!(strip_rust_comments(r#"cr"\" // x"#), r#"cr" "     "#);
+    }
+
+    #[test]
+    fn verus_external_body_among_other_cfg_attr_attributes_is_found() {
+        let src = concat!(
+            "verus",
+            "! {\n#[cfg_attr(verus_keep_ghost, verifier::external",
+            "_body, verifier::other)]\nfn e3() {}\n#[verifier::external",
+            "_bodyx]\nfn not_it() {}\n}\n"
+        );
+        assert_eq!(
+            kinds(&scan_verus("v.rs", src)),
+            vec![("external_body".to_string(), "e3".to_string())]
+        );
+    }
+
+    #[test]
+    fn rocq_axiom_under_a_control_prefix_is_found() {
+        let src = "Time Axiom t : False.\nTimeout 5 Axiom u : False.\n\
+                   Redirect \"f\" Axiom v : False.\nFail Axiom w : False.\n";
+        let names: Vec<String> = scan_rocq("a.v", src).into_iter().map(|r| r.name).collect();
+        assert_eq!(names, vec!["t", "u", "v"]);
+        // A sentence left open on the line before still has its axiom
+        // found at line start, as before sentences were tracked.
+        assert!(rocq_command_at("Lemma x : True\nAxiom", 15));
     }
 
     #[test]
