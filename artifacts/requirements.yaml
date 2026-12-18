@@ -10874,3 +10874,25 @@ artifacts:
       model: claude-opus-5-5
       timestamp: 2026-12-11T00:00:00Z
     release: v0.44.1
+  - id: REQ-433
+    type: requirement
+    title: "An anchor before an implicit pair in a flow sequence names the pair's key, not the one-pair mapping (v0.44.0 review)"
+    status: verified
+    description: |-
+      Found by the v0.44.0 independent review (finding 3, LOW), deferred to 0.44.1 in the v0.44.0 notes. In `[&x a: 1, *x]` the anchor belongs to the implicit key `a` (YAML 1.2 §7.4.2, ns-flow-pair), so `*x` is `a`; libyaml reads `[{a: 1}, a]`. rivet-yaml 0.44.0 anchored the one-pair mapping and read `*x` as `{a: 1}`, silently wrong.
+
+      ACCEPTANCE: `[&x a: 1, *x]` reads as `[{"a":1},"a"]`; an anchor before a plain item or a nested collection still names that item; the pinned yaml-test-suite oracle reports 0 wrong and its ratchet counts do not regress. Regression test from the reported input in rivet-yaml (the mutation gate runs --lib). Negative control: main's parser fails it.
+    tags: [yaml, parser, anchors]
+    fields:
+      category: functional
+      priority: should
+      effect: behaviour
+      verification-criteria: "cargo test -p rivet-yaml --lib fable044_an_anchor_before_a_flow_pair_names_its_key passes, and fails on the v0.44.0 parser; the yaml-test-suite oracle reports 0 wrong."
+    links:
+      - type: traces-to
+        target: REQ-346
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-18T00:00:00Z
+    release: v0.44.1
