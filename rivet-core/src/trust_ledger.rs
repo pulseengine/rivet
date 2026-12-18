@@ -98,14 +98,38 @@ pub fn parse_ledger(text: &str) -> Result<Vec<Row>, String> {
     Ok(rows)
 }
 
-/// Blank out Rocq `(* ... *)` comments, nested, keeping byte offsets and
-/// newlines.
+/// Blank out Rocq `(* ... *)` comments, nested, and the contents of
+/// string literals, keeping byte offsets and newlines. A string is lexed
+/// inside a comment too, as Rocq does, so `"(*"` opens nothing and
+/// `(* "*)" *)` is one comment; `""` inside a string is an escaped quote.
 pub fn strip_rocq_comments(text: &str) -> String {
     let b = text.as_bytes();
     let mut out = b.to_vec();
     let mut depth = 0usize;
     let mut i = 0;
     while i < b.len() {
+        if b[i] == b'"' {
+            let mut j = i + 1;
+            while j < b.len() {
+                if b[j] == b'"' {
+                    if b.get(j + 1) == Some(&b'"') {
+                        j += 2;
+                        continue;
+                    }
+                    break;
+                }
+                j += 1;
+            }
+            // Blank the contents (and the quotes too inside a comment).
+            let (from, to) = if depth > 0 { (i, j + 1) } else { (i + 1, j) };
+            for k in from..to.min(b.len()) {
+                if b[k] != b'\n' {
+                    out[k] = b' ';
+                }
+            }
+            i = j + 1;
+            continue;
+        }
         if b[i..].starts_with(b"(*") {
             depth += 1;
             out[i] = b' ';
@@ -130,16 +154,99 @@ pub fn strip_rocq_comments(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Remove Rust `/* ... */` (newlines kept) and `// ...` comments.
+/// Blank out Rust comments (`//`, and `/* */` nested) and the contents of
+/// string and character literals, keeping byte offsets and newlines. A
+/// string is not a comment opener (`"http://x"`), and a comment marker in
+/// a string hides nothing after it. Raw strings (`r#"..."#`) and lifetimes
+/// (`'a`) are told apart from the literals they resemble.
 pub fn strip_rust_comments(text: &str) -> String {
-    static BLOCK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)/\*.*?\*/").unwrap());
-    static LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"//[^\n]*").unwrap());
-    let blanked = BLOCK.replace_all(text, |c: &regex::Captures| {
-        c[0].chars()
-            .map(|ch| if ch == '\n' { '\n' } else { ' ' })
-            .collect::<String>()
-    });
-    LINE.replace_all(&blanked, "").into_owned()
+    let b = text.as_bytes();
+    let mut out = b.to_vec();
+    let blank = |out: &mut Vec<u8>, from: usize, to: usize| {
+        for k in from..to.min(b.len()) {
+            if b[k] != b'\n' {
+                out[k] = b' ';
+            }
+        }
+    };
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut i = 0;
+    while i < b.len() {
+        if b[i..].starts_with(b"//") {
+            let end = b[i..]
+                .iter()
+                .position(|&c| c == b'\n')
+                .map_or(b.len(), |n| i + n);
+            blank(&mut out, i, end);
+            i = end;
+        } else if b[i..].starts_with(b"/*") {
+            let (mut j, mut depth) = (i + 2, 1usize);
+            while j < b.len() && depth > 0 {
+                if b[j..].starts_with(b"/*") {
+                    depth += 1;
+                    j += 2;
+                } else if b[j..].starts_with(b"*/") {
+                    depth -= 1;
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            blank(&mut out, i, j);
+            i = j;
+        } else if b[i] == b'r'
+            && (i == 0 || !ident(b[i - 1]) || (b[i - 1] == b'b' && (i < 2 || !ident(b[i - 2]))))
+            && matches!(b.get(i + 1), Some(b'"' | b'#'))
+        {
+            let hashes = b[i + 1..].iter().take_while(|&&c| c == b'#').count();
+            let open = i + 1 + hashes;
+            if b.get(open) != Some(&b'"') {
+                i += 1;
+                continue;
+            }
+            let mut close = b"\"".to_vec();
+            close.extend(std::iter::repeat_n(b'#', hashes));
+            let end = b[open + 1..]
+                .windows(close.len())
+                .position(|w| w == close.as_slice())
+                .map_or(b.len(), |n| open + 1 + n);
+            blank(&mut out, open + 1, end);
+            i = end + close.len();
+        } else if b[i] == b'"' {
+            let mut j = i + 1;
+            while j < b.len() && b[j] != b'"' {
+                j += if b[j] == b'\\' { 2 } else { 1 };
+            }
+            blank(&mut out, i + 1, j);
+            i = j + 1;
+        } else if b[i] == b'\'' {
+            // A character literal is `'x'` or `'\..'`; anything else
+            // (`'a` in `&'a str`) is a lifetime or label.
+            if b.get(i + 1) == Some(&b'\\') {
+                let mut j = i + 3;
+                while j < b.len() && b[j] != b'\'' && b[j] != b'\n' {
+                    j += 1;
+                }
+                blank(&mut out, i + 1, j);
+                i = j + 1;
+            } else if let Some(ch) = text.get(i + 1..).and_then(|t| t.chars().next()) {
+                let after = i + 1 + ch.len_utf8();
+                if b.get(after) == Some(&b'\'') {
+                    blank(&mut out, i + 1, after);
+                    i = after + 1;
+                } else {
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    // Only bytes inside literals and comments were replaced by ASCII
+    // spaces; a multi-byte character there is blanked byte by byte.
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 static ROCQ_DECL: LazyLock<Regex> = LazyLock::new(|| {
@@ -149,8 +256,27 @@ static ROCQ_DECL: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 static ROCQ_AXIOM: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^\s*(Axioms?|Parameters?|Conjecture)\s+([A-Za-z_][\w']*)").unwrap()
+    Regex::new(r"\b(Axioms?|Parameters?|Conjecture)\s+([A-Za-z_][\w']*)").unwrap()
 });
+/// What may stand between the start of a Rocq sentence and its command:
+/// attributes and locality or polymorphism flags (`#[local] Axiom`,
+/// `Local Axiom`).
+static ROCQ_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:\s*(?:#\[[^\]]*\]|Local|Global|Polymorphic|Monomorphic|Cumulative|NonCumulative|Private))*\s*$").unwrap()
+});
+
+/// True when `pos` starts a Rocq command: only attributes and flags lie
+/// between it and the end of the previous sentence (a `.` followed by
+/// whitespace) or the start of the file.
+fn rocq_command_at(text: &str, pos: usize) -> bool {
+    let before = &text[..pos];
+    let b = before.as_bytes();
+    let start = (0..b.len())
+        .rev()
+        .find(|&k| b[k] == b'.' && b.get(k + 1).is_some_and(|c| c.is_ascii_whitespace()))
+        .map_or(0, |k| k + 1);
+    ROCQ_PREFIX.is_match(&before[start..])
+}
 static ROCQ_ADMITTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bAdmitted\s*\.").unwrap());
 static ROCQ_ADMIT_OBL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\bAdmit\s+Obligations\b").unwrap());
@@ -169,6 +295,9 @@ pub fn scan_rocq(rel: &str, text: &str) -> Vec<Row> {
     let text = strip_rocq_comments(text);
     let mut rows = Vec::new();
     for c in ROCQ_AXIOM.captures_iter(&text) {
+        if !rocq_command_at(&text, c.get(1).map_or(0, |m| m.start())) {
+            continue;
+        }
         let kind = c[1].trim_end_matches('s').to_lowercase();
         rows.push(Row::new("source", rel, &kind, &c[2]));
     }
@@ -212,6 +341,23 @@ fn standalone_at(text: &str, pos: usize) -> bool {
     }
 }
 
+/// True when the call at `pos` is reached through a path rooted in one of
+/// Verus's own crates (`vstd::prelude::assume(`, `builtin::admit(`), which
+/// is still Verus's escape. Any other path (`a::assume(`, `kani::assume(`)
+/// names some other function and is left out, as is `my_assume(`.
+fn verus_path_at(text: &str, pos: usize) -> bool {
+    const ROOTS: [&str; 3] = ["vstd", "builtin", "verus_builtin"];
+    static PATH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:^|[^\w:])(?:::\s*)?((?:[A-Za-z_]\w*\s*::\s*)+)$").unwrap()
+    });
+    PATH.captures(&text[..pos]).is_some_and(|c| {
+        c[1].split("::")
+            .map(str::trim)
+            .next()
+            .is_some_and(|root| ROOTS.contains(&root))
+    })
+}
+
 /// Scan one Rust source for Verus escapes. Files without the Verus macro
 /// outside comments yield nothing.
 pub fn scan_verus(rel: &str, raw: &str) -> Vec<Row> {
@@ -220,7 +366,10 @@ pub fn scan_verus(rel: &str, raw: &str) -> Vec<Row> {
         return Vec::new();
     }
     static EXTERNAL_BODY: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"#\[\s*verifier(?:::external_body|\s*\(\s*external_body\s*\))\s*\]").unwrap()
+        Regex::new(
+            r"#\[\s*(?:cfg_attr\s*\([^\]]*?,\s*)?verifier\s*(?:::\s*external_body|\(\s*external_body\s*\))\s*\)?\s*\]",
+        )
+        .unwrap()
     });
     static ASSUME_SPEC: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\bassume_specification\b").unwrap());
@@ -246,7 +395,7 @@ pub fn scan_verus(rel: &str, raw: &str) -> Vec<Row> {
     }
     for (rx, kind) in [(&*ASSUME, "assume"), (&*ADMIT, "admit")] {
         for m in rx.find_iter(&text) {
-            if standalone_at(&text, m.start()) {
+            if standalone_at(&text, m.start()) || verus_path_at(&text, m.start()) {
                 rows.push(Row::new(
                     "source",
                     rel,
@@ -266,16 +415,27 @@ pub fn scan_kani(rel: &str, raw: &str) -> Vec<Row> {
     let text = strip_rust_comments(raw);
     static KANI_ASSUME: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\bkani\s*::\s*assume\s*\(").unwrap());
-    KANI_ASSUME
-        .find_iter(&text)
-        .map(|m| {
-            Row::new(
-                "source",
-                rel,
-                "kani-assume",
-                &rust_fn_before(&text, m.start()),
-            )
-        })
+    static USE_ASSUME: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"\buse\s+(?:::\s*)?kani\s*::\s*(?:assume\s*;|\*|\{[^}]*(?:\bassume\b|\*)[^}]*\})",
+        )
+        .unwrap()
+    });
+    static BARE_ASSUME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bassume\s*\(").unwrap());
+    let mut starts: Vec<usize> = KANI_ASSUME.find_iter(&text).map(|m| m.start()).collect();
+    // An imported `assume` narrows a harness exactly like the qualified call.
+    if USE_ASSUME.is_match(&text) {
+        starts.extend(
+            BARE_ASSUME
+                .find_iter(&text)
+                .map(|m| m.start())
+                .filter(|&p| standalone_at(&text, p)),
+        );
+        starts.sort_unstable();
+    }
+    starts
+        .into_iter()
+        .map(|p| Row::new("source", rel, "kani-assume", &rust_fn_before(&text, p)))
         .collect()
 }
 
@@ -644,8 +804,86 @@ mod tests {
     fn strip_rust_comments_keeps_newlines_inside_block_comments() {
         assert_eq!(
             strip_rust_comments("a/*x\ny*/b // tail\nc"),
-            "a   \n   b \nc"
+            "a   \n   b        \nc"
         );
+    }
+
+    #[test]
+    fn strip_rust_comments_lexes_literals_and_nested_comments() {
+        // Nested block comment ends at its own closer.
+        assert_eq!(
+            strip_rust_comments("/* a /* b */ c */d"),
+            "                 d"
+        );
+        // String contents are blanked, an escaped quote does not end it.
+        assert_eq!(strip_rust_comments(r#"x("a\"//b")y"#), r#"x("      ")y"#);
+        // Raw strings with hashes, and a byte raw string.
+        assert_eq!(
+            strip_rust_comments(r###"r#"a"//"#z"###),
+            r###"r#"    "#z"###
+        );
+        assert_eq!(strip_rust_comments(r#"br"//"q"#), r#"br"  "q"#);
+        // A raw identifier is not a raw string.
+        assert_eq!(strip_rust_comments("r#type // c"), "r#type     ");
+        // A quote character literal does not open a string; escapes work.
+        assert_eq!(strip_rust_comments(r#"'"' x '\'' y"#), r#"' ' x '  ' y"#);
+        // A lifetime is left alone and does not swallow what follows.
+        assert_eq!(strip_rust_comments("&'a str // c"), "&'a str     ");
+        // An identifier ending in r before a string is not a raw string.
+        assert_eq!(strip_rust_comments(r#"bar"x""#), r#"bar" ""#);
+    }
+
+    #[test]
+    fn strip_rocq_comments_lexes_strings() {
+        // `""` is an escaped quote; the string's contents are blanked.
+        assert_eq!(strip_rocq_comments(r#"a "x""(*" b"#), r#"a "     " b"#);
+        // A string inside a comment can hold the closer.
+        assert_eq!(strip_rocq_comments(r#"(* "*)" *)z"#), "          z");
+    }
+
+    #[test]
+    fn rocq_axiom_mid_sentence_is_not_a_command() {
+        let src = "Definition no := Axiom x.\nGlobal Parameter yes : nat.\n";
+        let names: Vec<String> = scan_rocq("a.v", src).into_iter().map(|r| r.name).collect();
+        assert_eq!(names, vec!["yes"]);
+        assert!(!rocq_command_at("Foo.Axiom", 4));
+        assert!(rocq_command_at("x. Axiom", 3));
+        assert!(rocq_command_at("Axiom", 0));
+    }
+
+    #[test]
+    fn verus_qualified_assume_excludes_kani_and_lookalikes() {
+        let src = concat!(
+            "verus",
+            "! {\nproof fn p() { kani::assume(true); my_assume(true); a::admit(); \
+             builtin::admit(); ::vstd::assume(true); }\n}\n"
+        );
+        assert_eq!(
+            kinds(&scan_verus("v.rs", src)),
+            vec![
+                ("assume".to_string(), "p".to_string()),
+                ("admit".to_string(), "p".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn kani_bare_assume_needs_an_import() {
+        let call = concat!("fn h() { assume", "(true); }\n");
+        assert!(scan_kani("k.rs", call).is_empty());
+        for import in [
+            concat!("use kani", "::*;\n"),
+            concat!("use kani", "::{any, assume};\n"),
+            concat!("use ::kani", "::assume;\n"),
+        ] {
+            assert_eq!(
+                kinds(&scan_kani("k.rs", &format!("{import}{call}"))),
+                vec![("kani-assume".to_string(), "h".to_string())],
+                "{import}"
+            );
+        }
+        let other = concat!("use kani", "::{any};\n");
+        assert!(scan_kani("k.rs", &format!("{other}{call}")).is_empty());
     }
 
     #[test]
