@@ -38,7 +38,7 @@ results:
 
 ## How a result counts
 
-For a requirement, rivet reads the **latest** result (newest `timestamp`) of
+For a requirement, rivet reads the **latest** result (the newest `timestamp` as an instant: `14:00:00+05:00` is older than `11:00:00Z`, and a bare date is midnight UTC) of
 the requirement itself and of every artifact that traces to it (the same walk
 as `rivet trace-results`, up to 4 hops), one per `environment`: a newer pass on
 one environment does not replace a failure on another, and a run with no
