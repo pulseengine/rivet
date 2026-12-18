@@ -169,14 +169,23 @@ impl ResultSummary {
 
 /// The instant an RFC 3339 run timestamp names, as epoch seconds and
 /// nanoseconds: `YYYY-MM-DDTHH:MM:SS`, optional fractional seconds, then
-/// `Z` or a `+HH:MM` / `-HH:MM` offset. A bare date (`YYYY-MM-DD`) is
-/// midnight UTC. `None` when it does not parse.
+/// `Z` or a `+HH:MM` / `-HH:MM` offset. No zone at all (JUnit's form)
+/// and a bare date (`YYYY-MM-DD`, midnight) read as UTC; a space may stand
+/// for the `T`. `None` when it does not parse.
 ///
 /// Runs are ordered by this, not by their text: `14:00:00+05:00` is
 /// 09:00Z, earlier than `11:00:00Z` though it sorts after it as text, so
 /// a text order let an older pass hide a newer failure.
 pub(crate) fn run_instant(ts: &str) -> Option<(i64, u32)> {
     let ts = ts.trim();
+    // RFC 3339 allows a space between date and time.
+    let spaced;
+    let ts = if ts.as_bytes().get(10) == Some(&b' ') {
+        spaced = format!("{}T{}", &ts[..10], &ts[11..]);
+        spaced.as_str()
+    } else {
+        ts
+    };
     if !ts.contains('T') {
         let secs = crate::cited_source::parse_iso8601_utc(&format!("{ts}T00:00:00Z"))?;
         return Some((secs, 0));
@@ -184,25 +193,32 @@ pub(crate) fn run_instant(ts: &str) -> Option<(i64, u32)> {
     let (body, offset) = match ts.strip_suffix(['Z', 'z']) {
         Some(body) => (body, 0),
         None => {
-            let split = ts.len().checked_sub(6)?;
-            let (body, off) = (ts.get(..split)?, ts.get(split..)?);
-            let sign = match off.as_bytes().first() {
-                Some(b'+') => 1,
-                Some(b'-') => -1,
-                _ => return None,
-            };
-            let (h, m) = off[1..].split_once(':')?;
-            if h.len() != 2
-                || m.len() != 2
-                || !h.bytes().chain(m.bytes()).all(|c| c.is_ascii_digit())
-            {
-                return None;
+            let zone = ts
+                .len()
+                .checked_sub(6)
+                .and_then(|k| Some((ts.get(..k)?, ts.get(k..)?)))
+                .filter(|(_, off)| off.starts_with(['+', '-']));
+            match zone {
+                // No zone designator: JUnit's `timestamp` attribute has
+                // none, and the importer passes it through. Read as UTC,
+                // so a zone-less run is never ranked below every dated one.
+                None => (ts, 0),
+                Some((body, off)) => {
+                    let sign = if off.starts_with('+') { 1 } else { -1 };
+                    let (h, m) = off[1..].split_once(':')?;
+                    if h.len() != 2
+                        || m.len() != 2
+                        || !h.bytes().chain(m.bytes()).all(|c| c.is_ascii_digit())
+                    {
+                        return None;
+                    }
+                    let (h, m): (i64, i64) = (h.parse().ok()?, m.parse().ok()?);
+                    if h > 23 || m > 59 {
+                        return None;
+                    }
+                    (body, sign * (h * 3600 + m * 60))
+                }
             }
-            let (h, m): (i64, i64) = (h.parse().ok()?, m.parse().ok()?);
-            if h > 23 || m > 59 {
-                return None;
-            }
-            (body, sign * (h * 3600 + m * 60))
         }
     };
     let (whole, frac) = match body.split_once('.') {
@@ -453,6 +469,28 @@ mod tests {
         );
     }
 
+    /// A JUnit run carries a zone-less timestamp. A newer zone-less
+    /// failure must not rank below an older pass that names its zone.
+    // rivet: verifies REQ-009
+    #[test]
+    fn a_newer_zone_less_failure_is_latest() {
+        let mut store = ResultStore::new();
+        store.insert(make_run(
+            "old",
+            "2026-12-01T09:00:00Z",
+            vec![make_result("REQ-1", TestStatus::Pass)],
+        ));
+        store.insert(make_run(
+            "new",
+            "2026-12-01T10:00:00",
+            vec![make_result("REQ-1", TestStatus::Fail)],
+        ));
+        assert_eq!(
+            store.latest_for("REQ-1").unwrap().1.status,
+            TestStatus::Fail
+        );
+    }
+
     // rivet: verifies REQ-009
     #[test]
     fn run_instant_reads_offsets_fractions_and_dates() {
@@ -470,8 +508,14 @@ mod tests {
             Some((z.0, 123_456_789))
         );
         assert_eq!(run_instant("2026-12-01"), Some((z.0 - 9 * 3600, 0)));
+        // No zone (JUnit's `timestamp`) reads as UTC; a space may stand for T.
+        assert_eq!(run_instant("2026-12-01T09:00:00"), Some(z));
+        assert_eq!(run_instant("2026-12-01 09:00:00Z"), Some(z));
+        assert_eq!(
+            run_instant("2026-12-01T09:00:00.25"),
+            Some((z.0, 250_000_000))
+        );
         for bad in [
-            "2026-12-01T09:00:00",
             "2026-12-01T09:00:00+5:00",
             "2026-12-01T09:00:00+05:0x",
             "2026-12-01T09:00:00+05:60",
