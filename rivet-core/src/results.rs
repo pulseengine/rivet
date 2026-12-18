@@ -424,6 +424,7 @@ mod tests {
     /// at 11:00Z. Ordered as text the pass sorted newest and hid the
     /// failure, so the release gate read cuttable.
     // rivet: verifies REQ-009
+    // rivet: verifies REQ-435
     #[test]
     fn latest_result_is_the_newest_instant_not_the_largest_text() {
         let pass = || {
