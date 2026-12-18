@@ -1679,12 +1679,16 @@ impl<'src> Parser<'src> {
         // node: a plain scalar folds across lines, so `[a\n b: 1]` would make
         // the multi-line `a b` an implicit key, which YAML forbids.
         let mut item_started = false;
+        // Taken before an anchor, so that a pair started at it puts the
+        // anchor inside its key: in `[&x a: 1]` the anchor names the key `a`
+        // (YAML 1.2 §7.4.2, ns-flow-pair), not the one-pair mapping.
+        let mut anchored: Option<rowan::Checkpoint> = None;
         loop {
             self.eat_flow_trivia();
             if self.at_eof() || self.at(SyntaxKind::RBracket) {
                 break;
             }
-            let checkpoint = self.builder.checkpoint();
+            let checkpoint = anchored.take().unwrap_or_else(|| self.builder.checkpoint());
             let (key_offset, earlier) = (self.byte_offset, item_started);
             // A bare plain scalar folds onto the next line (`[a\n  b]` is
             // `["a b"]`); anything else must be followed by `,` or `]`.
@@ -1704,6 +1708,7 @@ impl<'src> Parser<'src> {
                 // `[&a x, *a]`: the anchor names the item that follows it.
                 Some(SyntaxKind::Anchor) => {
                     self.bump();
+                    anchored = Some(checkpoint);
                     continue;
                 }
                 Some(SyntaxKind::LBracket) => {
