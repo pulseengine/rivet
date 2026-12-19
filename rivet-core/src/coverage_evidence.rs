@@ -172,7 +172,7 @@ impl CoverageStore {
     pub fn insert(&mut self, run: CoverageRun) {
         self.runs.push(run);
         self.runs
-            .sort_by(|a, b| b.run.timestamp.cmp(&a.run.timestamp));
+            .sort_by(|a, b| crate::results::newest_first(&a.run.timestamp, &b.run.timestamp));
     }
 
     pub fn is_empty(&self) -> bool {
@@ -368,6 +368,25 @@ mod tests {
         assert_eq!(history[0].0.id, "r2");
         assert_eq!(history[1].0.id, "r1");
         assert!(store.latest_for("nonexistent").is_none());
+    }
+
+    /// Runs are ordered by the instant their timestamp names: 14:00+05:00
+    /// is 09:00Z, older than 11:00Z though it is larger as text.
+    // rivet: verifies REQ-009
+    #[test]
+    fn latest_is_the_newest_instant_across_utc_offsets() {
+        let mut store = CoverageStore::new();
+        store.insert(make_run(
+            "new",
+            "2026-12-01T11:00:00Z",
+            vec![ev("A", 10, 2)],
+        ));
+        store.insert(make_run(
+            "old",
+            "2026-12-01T14:00:00+05:00",
+            vec![ev("A", 10, 9)],
+        ));
+        assert_eq!(store.latest_for("A").unwrap().0.id, "new");
     }
 
     // rivet: verifies REQ-009

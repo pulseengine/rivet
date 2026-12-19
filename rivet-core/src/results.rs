@@ -167,6 +167,85 @@ impl ResultSummary {
     }
 }
 
+/// The instant an RFC 3339 run timestamp names, as epoch seconds and
+/// nanoseconds: `YYYY-MM-DDTHH:MM:SS`, optional fractional seconds, then
+/// `Z` or a `+HH:MM` / `-HH:MM` offset. No zone at all (JUnit's form)
+/// and a bare date (`YYYY-MM-DD`, midnight) read as UTC; a space may stand
+/// for the `T`. `None` when it does not parse.
+///
+/// Runs are ordered by this, not by their text: `14:00:00+05:00` is
+/// 09:00Z, earlier than `11:00:00Z` though it sorts after it as text, so
+/// a text order let an older pass hide a newer failure.
+pub(crate) fn run_instant(ts: &str) -> Option<(i64, u32)> {
+    let ts = ts.trim();
+    // RFC 3339 allows a space between date and time.
+    let spaced;
+    let ts = if ts.as_bytes().get(10) == Some(&b' ') {
+        spaced = format!("{}T{}", &ts[..10], &ts[11..]);
+        spaced.as_str()
+    } else {
+        ts
+    };
+    if !ts.contains('T') {
+        let secs = crate::cited_source::parse_iso8601_utc(&format!("{ts}T00:00:00Z"))?;
+        return Some((secs, 0));
+    }
+    let (body, offset) = match ts.strip_suffix(['Z', 'z']) {
+        Some(body) => (body, 0),
+        None => {
+            let zone = ts
+                .len()
+                .checked_sub(6)
+                .and_then(|k| Some((ts.get(..k)?, ts.get(k..)?)))
+                .filter(|(_, off)| off.starts_with(['+', '-']));
+            match zone {
+                // No zone designator: JUnit's `timestamp` attribute has
+                // none, and the importer passes it through. Read as UTC,
+                // so a zone-less run is never ranked below every dated one.
+                None => (ts, 0),
+                Some((body, off)) => {
+                    let sign = if off.starts_with('+') { 1 } else { -1 };
+                    let (h, m) = off[1..].split_once(':')?;
+                    if h.len() != 2
+                        || m.len() != 2
+                        || !h.bytes().chain(m.bytes()).all(|c| c.is_ascii_digit())
+                    {
+                        return None;
+                    }
+                    let (h, m): (i64, i64) = (h.parse().ok()?, m.parse().ok()?);
+                    if h > 23 || m > 59 {
+                        return None;
+                    }
+                    (body, sign * (h * 3600 + m * 60))
+                }
+            }
+        }
+    };
+    let (whole, frac) = match body.split_once('.') {
+        Some((whole, frac)) => {
+            if frac.is_empty() || !frac.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            (whole, frac)
+        }
+        None => (body, ""),
+    };
+    let nanos = frac
+        .bytes()
+        .chain(std::iter::repeat(b'0'))
+        .take(9)
+        .fold(0u32, |n, c| n * 10 + u32::from(c - b'0'));
+    let secs = crate::cited_source::parse_iso8601_utc(&format!("{whole}Z"))?;
+    Some((secs - offset, nanos))
+}
+
+/// Order two run timestamps newest first: by the instant each names, a
+/// timestamp that does not parse counting as older than any that does,
+/// and the text breaking ties.
+pub(crate) fn newest_first(a: &str, b: &str) -> std::cmp::Ordering {
+    (run_instant(b), b).cmp(&(run_instant(a), a))
+}
+
 /// In-memory collection of test runs.
 #[derive(Debug, Default)]
 pub struct ResultStore {
@@ -180,9 +259,9 @@ impl ResultStore {
 
     pub fn insert(&mut self, run: TestRun) {
         self.runs.push(run);
-        // Keep sorted by timestamp descending (newest first)
+        // Keep sorted newest first, by the instant each timestamp names.
         self.runs
-            .sort_by(|a, b| b.run.timestamp.cmp(&a.run.timestamp));
+            .sort_by(|a, b| newest_first(&a.run.timestamp, &b.run.timestamp));
     }
 
     pub fn is_empty(&self) -> bool {
@@ -339,6 +418,140 @@ mod tests {
             message: None,
             links: Vec::new(),
         }
+    }
+
+    /// v0.44.0 review: a pass at 14:00+05:00 (09:00Z) and a later failure
+    /// at 11:00Z. Ordered as text the pass sorted newest and hid the
+    /// failure, so the release gate read cuttable.
+    // rivet: verifies REQ-009
+    // rivet: verifies REQ-435
+    #[test]
+    fn latest_result_is_the_newest_instant_not_the_largest_text() {
+        let pass = || {
+            make_run(
+                "p",
+                "2026-12-01T14:00:00+05:00",
+                vec![make_result("REQ-1", TestStatus::Pass)],
+            )
+        };
+        let fail = || {
+            make_run(
+                "f",
+                "2026-12-01T11:00:00Z",
+                vec![make_result("REQ-1", TestStatus::Fail)],
+            )
+        };
+        for runs in [[pass(), fail()], [fail(), pass()]] {
+            let mut store = ResultStore::new();
+            for r in runs {
+                store.insert(r);
+            }
+            assert_eq!(
+                store.latest_for("REQ-1").unwrap().1.status,
+                TestStatus::Fail
+            );
+            assert_eq!(store.runs()[0].run.id, "f");
+        }
+        // The reverse arrangement: an old failure with an offset, a newer pass.
+        let mut store = ResultStore::new();
+        store.insert(make_run(
+            "f",
+            "2026-12-01T14:00:00+05:00",
+            vec![make_result("REQ-1", TestStatus::Fail)],
+        ));
+        store.insert(make_run(
+            "p",
+            "2026-12-01T11:00:00Z",
+            vec![make_result("REQ-1", TestStatus::Pass)],
+        ));
+        assert_eq!(
+            store.latest_for("REQ-1").unwrap().1.status,
+            TestStatus::Pass
+        );
+    }
+
+    /// A JUnit run carries a zone-less timestamp. A newer zone-less
+    /// failure must not rank below an older pass that names its zone.
+    // rivet: verifies REQ-009
+    #[test]
+    fn a_newer_zone_less_failure_is_latest() {
+        let mut store = ResultStore::new();
+        store.insert(make_run(
+            "old",
+            "2026-12-01T09:00:00Z",
+            vec![make_result("REQ-1", TestStatus::Pass)],
+        ));
+        store.insert(make_run(
+            "new",
+            "2026-12-01T10:00:00",
+            vec![make_result("REQ-1", TestStatus::Fail)],
+        ));
+        assert_eq!(
+            store.latest_for("REQ-1").unwrap().1.status,
+            TestStatus::Fail
+        );
+    }
+
+    // rivet: verifies REQ-009
+    #[test]
+    fn run_instant_reads_offsets_fractions_and_dates() {
+        let z = run_instant("2026-12-01T09:00:00Z").unwrap();
+        assert_eq!(run_instant("2026-12-01T14:00:00+05:00"), Some(z));
+        assert_eq!(run_instant("2026-12-01T04:00:00-05:00"), Some(z));
+        assert_eq!(run_instant(" 2026-12-01T09:00:00z "), Some(z));
+        assert_eq!(run_instant("2026-12-02T08:59:00+23:59"), Some(z));
+        assert_eq!(
+            run_instant("2026-12-01T09:00:00.5Z"),
+            Some((z.0, 500_000_000))
+        );
+        assert_eq!(
+            run_instant("2026-12-01T09:00:00.123456789123Z"),
+            Some((z.0, 123_456_789))
+        );
+        assert_eq!(run_instant("2026-12-01"), Some((z.0 - 9 * 3600, 0)));
+        // No zone (JUnit's `timestamp`) reads as UTC; a space may stand for T.
+        assert_eq!(run_instant("2026-12-01T09:00:00"), Some(z));
+        assert_eq!(run_instant("2026-12-01 09:00:00Z"), Some(z));
+        assert_eq!(
+            run_instant("2026-12-01T09:00:00.25"),
+            Some((z.0, 250_000_000))
+        );
+        for bad in [
+            "2026-12-01T09:00:00+5:00",
+            "2026-12-01T09:00:00+05:0x",
+            "2026-12-01T09:00:00+05:60",
+            "2026-12-01T09:00:00+24:00",
+            "2026-12-01T09:00:00*05:00",
+            "2026-12-01T09:00:00.Z",
+            "2026-12-01T09:00:00.5aZ",
+            "2026-13-01T09:00:00Z",
+            "yesterday",
+        ] {
+            assert_eq!(run_instant(bad), None, "{bad}");
+        }
+    }
+
+    // rivet: verifies REQ-009
+    #[test]
+    fn newest_first_puts_unparseable_last_and_breaks_ties_by_text() {
+        use std::cmp::Ordering::{Greater, Less};
+        // Newest first: a newer instant sorts before an older one.
+        assert_eq!(
+            newest_first("2026-12-01T11:00:00Z", "2026-12-01T14:00:00+05:00"),
+            Less
+        );
+        assert_eq!(
+            newest_first("2026-12-01T00:00:00Z", "2026-12-01T00:00:00.5Z"),
+            Greater
+        );
+        // Anything that parses is newer than anything that does not.
+        assert_eq!(newest_first("1970-01-01T00:00:00Z", "zzz"), Less);
+        // Equal instants (or none) fall back to the text, newest first.
+        assert_eq!(newest_first("b", "a"), Less);
+        assert_eq!(
+            newest_first("2026-12-01T09:00:00Z", "2026-12-01T14:00:00+05:00"),
+            Greater
+        );
     }
 
     // REQ-248 (#548): a test result carries links to external tracking (PR
