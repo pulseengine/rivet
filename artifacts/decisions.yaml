@@ -2047,3 +2047,21 @@ artifacts:
       created-by: ai-assisted
       model: claude-opus-5-5
       timestamp: 2026-12-12T00:00:00Z
+  - id: DD-089
+    type: design-decision
+    title: "rivet check trust-ledger lexes strings and comments before it matches escapes, and fails closed on boundaries"
+    status: accepted
+    release: v0.44.1
+    description: "How the trust-ledger source scan stops missing escapes (REQ-434, v0.44.0 review finding 2)."
+    tags: [trust-ledger, proofs, scan]
+    fields:
+      alternatives: "A full Rust parser (syn) and a Rocq parser (rejected: a new dependency for Rust and no maintained Rocq parser; the scan only needs to know what is code); keep regexes and add cases (rejected: string-blind regexes are the defect class, every new case reopens it)."
+      decision: "Before any match, a small lexer blanks comments and literal contents, keeping offsets: Rust strings, raw and C strings, byte strings, character literals (told from lifetimes), and nested block comments; Rocq strings (with `\"\"` escapes, also inside comments) and nested comments. A Rocq axiom counts where a command starts after attributes, locality flags or control prefixes, and also at line start as before, so an unusual sentence boundary still reports it. Kani `use` statements are read to their `;` and every local name bound to `kani::assume` counts. A Verus qualified call counts only through vstd, builtin or verus_builtin."
+      rationale: "A trust ledger is only as good as its scan: a missed escape is an unrecorded assumption. Lexing first removes the whole class of matches hidden or invented by literal text. Kill criterion: a Rocq, Kani or Verus escape in code that the scan does not report, or an escape it reports from inside a string or comment."
+    links:
+      - type: satisfies
+        target: REQ-434
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-18T00:00:00Z
