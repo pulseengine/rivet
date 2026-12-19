@@ -2047,3 +2047,21 @@ artifacts:
       created-by: ai-assisted
       model: claude-opus-5-5
       timestamp: 2026-12-12T00:00:00Z
+  - id: DD-088
+    type: design-decision
+    title: "rivet-yaml puts an anchor before a flow pair inside the pair's Key node"
+    status: accepted
+    release: v0.44.1
+    description: "How rivet-yaml makes `[&x a: 1, *x]` anchor the key `a` (REQ-433, v0.44.0 review finding 3)."
+    tags: [yaml, parser, anchors]
+    fields:
+      alternatives: "Re-attach the anchor in the deserializer when the next sibling is a one-pair mapping (rejected: the CST would still say the anchor is outside the pair, so every other tree walker would read it wrong); refuse an anchor before a flow pair (rejected: valid YAML 1.2, which libyaml reads)."
+      decision: "The flow-sequence loop holds the checkpoint taken before an anchor instead of taking a new one after it. A pair started at that checkpoint encloses the anchor in its Key node, which the deserializer's `content()` already reads as an anchored key. An anchored plain item or nested collection starts no node at the checkpoint, so it is anchored as before."
+      rationale: "The fix is in the tree, where the anchor's owner is decided, so every consumer of the CST agrees. Kill criterion: an input where rivet-yaml's reading of an anchored flow-pair key differs from libyaml's, or a yaml-test-suite case it matched before that it now reads differently."
+    links:
+      - type: satisfies
+        target: REQ-433
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-5
+      timestamp: 2026-12-18T00:00:00Z
