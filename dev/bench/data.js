@@ -1,200 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797637094722,
+  "lastUpdate": 1797683956174,
   "repoUrl": "https://github.com/pulseengine/rivet",
   "entries": {
     "Rivet Criterion Benchmarks": [
-      {
-        "commit": {
-          "author": {
-            "email": "ralf_beier@me.com",
-            "name": "Ralf Anton Beier",
-            "username": "avrabe"
-          },
-          "committer": {
-            "email": "noreply@github.com",
-            "name": "GitHub",
-            "username": "web-flow"
-          },
-          "distinct": false,
-          "id": "f97316829420077c887a54100ba47006e3f788a4",
-          "message": "docs(requirements): REQ-428 on main, as shipped in v0.43.4 (#1360) (#1370)\n\nREQ-428 was minted on release/v0.43.x for the v0.43.4 patch (the\ndoc-linkage sublabel cut on a character boundary, #1360, and the\nrelease's url 2.5.9 update). This copies the artifact to main\nunchanged (release v0.43.4, status verified, refines REQ-400) so no\nother branch gives the id to something else, and adds `REQ-428` to the\ntwo sublabel tests' markers, as on the release branch.\n\nConfirmed at this tree: validate PASS, docs check PASS, `rivet coverage\n--tests` lists REQ-428 with 2 test markers, traceability ratchet 0 new\nfindings against origin/main, fmt clean.\n\nVerifies: REQ-428\nRefs: #1360, #1362, #1363\n\nClaude-Session: https://claude.ai/code/session_015HMQUV3u86jN2hmCtXNTc9\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
-          "timestamp": "2026-12-02T02:25:40Z",
-          "tree_id": "d8f54732ed9cac3487b83a09c39db87e651506f6",
-          "url": "https://github.com/pulseengine/rivet/commit/f97316829420077c887a54100ba47006e3f788a4"
-        },
-        "date": 1796185902703,
-        "tool": "cargo",
-        "benches": [
-          {
-            "name": "store_insert/100",
-            "value": 61597,
-            "range": "± 583",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_insert/1000",
-            "value": 730966,
-            "range": "± 6505",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_insert/10000",
-            "value": 9668712,
-            "range": "± 322052",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_lookup/100",
-            "value": 1212,
-            "range": "± 9",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_lookup/1000",
-            "value": 14493,
-            "range": "± 133",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_lookup/10000",
-            "value": 299229,
-            "range": "± 20726",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_by_type/100",
-            "value": 58,
-            "range": "± 0",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_by_type/1000",
-            "value": 58,
-            "range": "± 0",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "store_by_type/10000",
-            "value": 58,
-            "range": "± 0",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "schema_load_and_merge",
-            "value": 1972054,
-            "range": "± 16128",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "link_graph_build/100",
-            "value": 128144,
-            "range": "± 888",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "link_graph_build/1000",
-            "value": 1526716,
-            "range": "± 16076",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "link_graph_build/10000",
-            "value": 25408238,
-            "range": "± 1199666",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "validate/100",
-            "value": 548095,
-            "range": "± 2469",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "validate/1000",
-            "value": 12773230,
-            "range": "± 70638",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "validate/10000",
-            "value": 768093139,
-            "range": "± 4885590",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "traceability_matrix/100",
-            "value": 2951,
-            "range": "± 24",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "traceability_matrix/1000",
-            "value": 31477,
-            "range": "± 246",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "traceability_matrix/10000",
-            "value": 775411,
-            "range": "± 3457",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "diff/100",
-            "value": 41680,
-            "range": "± 88",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "diff/1000",
-            "value": 468320,
-            "range": "± 2519",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "diff/10000",
-            "value": 5914666,
-            "range": "± 85575",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "query/100",
-            "value": 636,
-            "range": "± 6",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "query/1000",
-            "value": 9224,
-            "range": "± 60",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "query/10000",
-            "value": 262833,
-            "range": "± 2022",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "document_parse/10",
-            "value": 21009,
-            "range": "± 92",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "document_parse/100",
-            "value": 123359,
-            "range": "± 452",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "document_parse/1000",
-            "value": 1110940,
-            "range": "± 14020",
-            "unit": "ns/iter"
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -5759,6 +5567,198 @@ window.BENCHMARK_DATA = {
             "name": "document_parse/1000",
             "value": 1113237,
             "range": "± 19102",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "359794617+pulseengine-agents[bot]@users.noreply.github.com",
+            "name": "pulseengine-agents[bot]",
+            "username": "pulseengine-agents[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e00db9097a9c2c8d2683752ba16a3d9d553af6f0",
+          "message": "ci: install wasmtime 51.0.2 (RUSTSEC-2026-0691, -0692, -0693) (#1437)\n\nThe wasm-component job runs the rivet CLI under the wasmtime CLI pinned\nat 51.0.1, which the three advisories of 2026-12-17 cover: a nested\nentry on an async fiber can abort the host, Winch table ops can corrupt\nhost memory, and GC on another thread can make the host panic. 51.0.2\nfixes all three.\n\nThe sha256 is the x86_64-linux tarball of v51.0.2, checked against a\nlocal download and the release asset digest. The step comment says the\nCLI tracks the version rivet-core embeds; the Cargo.lock bump is a\nseparate PR.\n\n\nClaude-Session: https://claude.ai/code/session_01KEjmjc2eE5UAjixxptFkdZ\n\nCo-authored-by: pulseengine-agent (rivet) <363721516+pulseengine-agent@users.noreply.github.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-19T11:56:40Z",
+          "tree_id": "de72168f076fbd0f42c418a4cb2509f3904ca05e",
+          "url": "https://github.com/pulseengine/rivet/commit/e00db9097a9c2c8d2683752ba16a3d9d553af6f0"
+        },
+        "date": 1797683955454,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "store_insert/100",
+            "value": 61227,
+            "range": "± 769",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_insert/1000",
+            "value": 736717,
+            "range": "± 3181",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_insert/10000",
+            "value": 9783990,
+            "range": "± 186960",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_lookup/100",
+            "value": 1210,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_lookup/1000",
+            "value": 14285,
+            "range": "± 130",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_lookup/10000",
+            "value": 389728,
+            "range": "± 2100",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_by_type/100",
+            "value": 59,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_by_type/1000",
+            "value": 58,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "store_by_type/10000",
+            "value": 59,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "schema_load_and_merge",
+            "value": 1953273,
+            "range": "± 7953",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "link_graph_build/100",
+            "value": 127391,
+            "range": "± 730",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "link_graph_build/1000",
+            "value": 1567286,
+            "range": "± 48347",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "link_graph_build/10000",
+            "value": 21440464,
+            "range": "± 132084",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "validate/100",
+            "value": 556549,
+            "range": "± 2866",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "validate/1000",
+            "value": 13010144,
+            "range": "± 101720",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "validate/10000",
+            "value": 795997565,
+            "range": "± 8500990",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traceability_matrix/100",
+            "value": 2950,
+            "range": "± 11",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traceability_matrix/1000",
+            "value": 31687,
+            "range": "± 80",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traceability_matrix/10000",
+            "value": 829371,
+            "range": "± 7973",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "diff/100",
+            "value": 40836,
+            "range": "± 116",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "diff/1000",
+            "value": 443247,
+            "range": "± 3140",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "diff/10000",
+            "value": 5740086,
+            "range": "± 23180",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "query/100",
+            "value": 635,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "query/1000",
+            "value": 8611,
+            "range": "± 57",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "query/10000",
+            "value": 290379,
+            "range": "± 2165",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "document_parse/10",
+            "value": 21393,
+            "range": "± 82",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "document_parse/100",
+            "value": 123256,
+            "range": "± 670",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "document_parse/1000",
+            "value": 1102047,
+            "range": "± 11153",
             "unit": "ns/iter"
           }
         ]
