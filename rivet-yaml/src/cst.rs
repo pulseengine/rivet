@@ -829,7 +829,7 @@ pub fn parse(source: &str) -> (rowan::GreenNode, Vec<ParseError>) {
     let line_end = |at: usize| {
         source.as_bytes()[at..]
             .iter()
-            .position(|&c| c == b'\n')
+            .position(|c| matches!(c, b'\n' | b'\r'))
             .map_or(source.len(), |i| at + i)
     };
     // Looked up by position. The parser only moves forward, so `skipped` is
@@ -852,11 +852,25 @@ pub fn parse(source: &str) -> (rowan::GreenNode, Vec<ParseError>) {
         // error there, and the parser's own order is kept among its errors.
         errors.sort_by_key(|e| e.offset);
     }
+    if let Some(offset) = lone_carriage_return(source) {
+        errors.push(ParseError {
+            offset,
+            message: "a carriage return without a line feed: end lines with LF or CRLF".into(),
+        });
+        errors.sort_by_key(|e| e.offset);
+    }
     for e in &mut errors {
         e.offset += bom.len();
     }
     check_double_quoted_escapes(&green, &mut errors);
     (green, errors)
+}
+
+/// YAML breaks a line at a carriage return alone (§5.4). The text of block
+/// scalars and line numbers here do not, so such a document is an error.
+fn lone_carriage_return(source: &str) -> Option<usize> {
+    let bytes = source.as_bytes();
+    (0..bytes.len()).find(|&i| bytes[i] == b'\r' && bytes.get(i + 1) != Some(&b'\n'))
 }
 
 /// Report each double-quoted scalar escape that YAML 1.2 does not define
@@ -994,6 +1008,8 @@ struct Parser<'src> {
     byte_offset: usize,
     /// Source bytes for indent computation.
     source_bytes: &'src [u8],
+    /// Where each line after the first starts, in order.
+    line_starts: Vec<usize>,
     /// A byte order mark that preceded `source_bytes`, put back into the tree
     /// as the root's first token.
     bom: &'src str,
@@ -1017,6 +1033,11 @@ impl<'src> Parser<'src> {
             depth: 0,
             depth_error: None,
             source_bytes: source.as_bytes(),
+            line_starts: source
+                .match_indices(['\n', '\r'])
+                .filter(|(i, c)| *c == "\n" || !source[i + 1..].starts_with('\n'))
+                .map(|(i, _)| i + 1)
+                .collect(),
             bom: "",
         }
     }
@@ -1130,9 +1151,7 @@ impl<'src> Parser<'src> {
                 token.kind,
                 SyntaxKind::Comment | SyntaxKind::Newline | SyntaxKind::Whitespace
             ) {
-                let line = &self.source_bytes[..offset];
-                let column = line.iter().rev().take_while(|&&b| b != b'\n').count();
-                return Some((column, i));
+                return Some((self.column(offset), i));
             }
             offset += token.text.len();
         }
@@ -1141,27 +1160,18 @@ impl<'src> Parser<'src> {
 
     /// Get the column (indent level) of the current token in the source text.
     ///
-    /// Computes from `byte_offset` by walking back to find the last newline.
+    /// 0 at the end of input.
     fn current_indent(&self) -> usize {
         if self.pos >= self.tokens.len() {
             return 0;
         }
-        // byte_offset points to the start of the current token.
-        // Walk back in the source to find the start of the current line.
-        let src = self.source_bytes;
-        let mut col = 0;
-        let mut offset = self.byte_offset;
-        while offset > 0 {
-            offset -= 1;
-            if src[offset] == b'\n' {
-                break;
-            }
-            col += 1;
-        }
-        if offset == 0 && src[0] != b'\n' {
-            col = self.byte_offset; // at start of file
-        }
-        col
+        self.column(self.byte_offset)
+    }
+
+    /// The bytes between the start of `offset`'s line and `offset`.
+    fn column(&self, offset: usize) -> usize {
+        let line = self.line_starts.partition_point(|start| *start <= offset);
+        offset - line.checked_sub(1).map_or(0, |i| self.line_starts[i])
     }
 
     // ── Parsing ─────────────────────────────────────────────────────
@@ -2209,7 +2219,7 @@ impl<'src> Parser<'src> {
             let line_start = self.byte_offset;
             let line_end = self.source_bytes[line_start..]
                 .iter()
-                .position(|b| *b == b'\n')
+                .position(|b| matches!(b, b'\n' | b'\r'))
                 .map_or(self.source_bytes.len(), |i| line_start + i);
             let line = &self.source_bytes[line_start..line_end];
             let spaces = line.iter().take_while(|b| **b == b' ').count();
@@ -4069,6 +4079,64 @@ artifacts:
         }
         let v: crate::Value = crate::from_str(&format!("k: a\n{blank}  b\n")).unwrap();
         assert_eq!(v["k"].as_str().map(str::len), Some(n + 2));
+    }
+
+    // rivet: verifies REQ-346
+    #[test]
+    #[cfg_attr(miri, ignore)] // size-bound, safe code only
+    fn long_lines_and_float_keys_parse_in_linear_time() {
+        // Each item looked its column up from the line's start, and every
+        // float had the same hash as a mapping key.
+        let floats: String = (0..20_000).map(|i| format!("{i}.5: a\n")).collect();
+        let items = |s: &crate::Value| match s {
+            crate::Value::Sequence(s) => s.len(),
+            crate::Value::Mapping(m) => m.len(),
+            other => panic!("{other:?}"),
+        };
+        for (src, len) in [
+            ("- [] ".repeat(40_000), None),
+            ("- {a: b} ".repeat(8_000), None),
+            (floats, Some(20_000)),
+            ("- a\r".repeat(60_000), None),
+            (format!("k: |\r{}", "  a\r".repeat(60_000)), None),
+            (format!("k: |\r{}", "\r".repeat(100_000)), None),
+            (format!("{}b: 1\n] x\n", "\"a\r".repeat(60_000)), None),
+        ] {
+            let started = std::time::Instant::now();
+            let value = crate::from_str::<crate::Value>(&src);
+            let took = started.elapsed();
+            if let Some(len) = len {
+                assert_eq!(items(&value.unwrap()), len);
+            }
+            assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+        }
+    }
+
+    /// A carriage return with no line feed is a line break in YAML (§5.4).
+    /// Block scalars did not see it and lost their text, so it is refused.
+    // rivet: verifies REQ-346
+    #[test]
+    fn a_lone_carriage_return_is_refused() {
+        for (src, at) in [
+            ("a: |\r  x\r", 4),
+            ("a: |\r\n  t\r  u\n", 9),
+            ("- a\r- b\r", 3),
+            ("# c\ra: 1\n", 3),
+            ("a: \"x\ry\"\n", 5),
+            ("a: 1\r", 4),
+            ("\u{feff}a: 1\r", 7),
+        ] {
+            let (green, errors) = parse(src);
+            assert_eq!(green.to_string(), src);
+            let found = errors.iter().find(|e| e.offset == at).unwrap();
+            assert!(found.message.starts_with("a carriage return"), "{src:?}");
+            // What stands before it is still in the tree.
+            assert_ne!(SyntaxNode::new_root(green).children().count(), 0);
+            assert!(crate::from_str::<crate::Value>(src).is_err());
+        }
+        let v: crate::Value = crate::from_str("a: |\r\n  x\r\nb: \"p\r\n  q\"\r\n").unwrap();
+        assert_eq!(v["a"], crate::Value::from("x\n"));
+        assert_eq!(v["b"], crate::Value::from("p q"));
     }
 
     // rivet: verifies REQ-346

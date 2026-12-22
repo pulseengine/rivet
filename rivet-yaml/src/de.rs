@@ -1639,9 +1639,11 @@ mod tests {
         use std::rc::Rc;
         let src = "- &a [&b [x]]\n- *a\n- *b\n";
         let node = build(src, &Lines::new(src)).unwrap().unwrap();
-        let items = |n: &Node| match &*n.kind {
-            super::Kind::Seq(items) => items.clone(),
-            other => panic!("{other:?}"),
+        let items = |n: &Node| {
+            let super::Kind::Seq(items) = &*n.kind else {
+                return Vec::new();
+            };
+            items.clone()
         };
         let top = items(&node);
         assert!(Rc::ptr_eq(&top[0].kind, &top[1].kind));
