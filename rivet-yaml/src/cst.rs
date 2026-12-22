@@ -220,6 +220,7 @@ fn lex_with_hints(source: &str) -> (Vec<Token<'_>>, Vec<ParseError>) {
     // can only lower it, never raise it.
     let mut flow_depth = 0usize;
     let bytes = source.as_bytes();
+    let mut line = QuoteLine::default();
     let mut pos = 0;
 
     while pos < bytes.len() {
@@ -443,7 +444,8 @@ fn lex_with_hints(source: &str) -> (Vec<Token<'_>>, Vec<ParseError>) {
                 } else {
                     SyntaxKind::DoubleQuotedScalar
                 };
-                match scan_quoted_scalar(bytes, start) {
+                line.advance(bytes, start);
+                match scan_quoted_scalar(bytes, start, line.indent) {
                     Ok(end) => {
                         pos = end;
                         tokens.push(Token {
@@ -461,7 +463,7 @@ fn lex_with_hints(source: &str) -> (Vec<Token<'_>>, Vec<ParseError>) {
                             },
                         ) = (b, fail)
                         {
-                            hints.push(under_indented_hint(bytes, start, at, indent, open_indent));
+                            hints.push(under_indented_hint(line.number, at, indent, open_indent));
                         }
                         pos = lex_plain_scalar(source, bytes, start, in_flow);
                         tokens.push(Token {
@@ -549,7 +551,49 @@ fn is_anchor_char(c: u8) -> bool {
     )
 }
 
-/// Scan a quoted scalar whose opening quote is at `start`, returning the
+/// The line of the last opening quote the lexer met, carried forward from
+/// quote to quote.
+struct QuoteLine {
+    /// Bytes before this one are accounted for.
+    seen: usize,
+    /// 1-based, counting `\n`.
+    number: usize,
+    /// Leading spaces.
+    indent: usize,
+    /// Only spaces between the line's start and `seen`.
+    in_indent: bool,
+}
+
+impl Default for QuoteLine {
+    fn default() -> Self {
+        Self {
+            seen: 0,
+            number: 1,
+            indent: 0,
+            in_indent: true,
+        }
+    }
+}
+
+impl QuoteLine {
+    fn advance(&mut self, bytes: &[u8], start: usize) {
+        for &c in &bytes[self.seen..start] {
+            match c {
+                b'\n' | b'\r' => {
+                    self.number += usize::from(c == b'\n');
+                    self.indent = 0;
+                    self.in_indent = true;
+                }
+                b' ' if self.in_indent => self.indent += 1,
+                _ => self.in_indent = false,
+            }
+        }
+        self.seen = start;
+    }
+}
+
+/// Scan a quoted scalar whose opening quote is at `start`, on a line indented
+/// by `open_indent` spaces, returning the
 /// position just past its closing quote, or `None` if it does not close.
 ///
 /// A quoted scalar may continue onto later lines (YAML 1.2 §7.3.1, §7.3.2;
@@ -561,16 +605,8 @@ fn is_anchor_char(c: u8) -> bool {
 /// than the line the quote opened on. Anything at or left of that indentation
 /// — a sibling key, the end of a block body, a document marker — ends the
 /// attempt and the scalar is reported as unclosed, with the reason.
-fn scan_quoted_scalar(bytes: &[u8], start: usize) -> Result<usize, QuoteFail> {
+fn scan_quoted_scalar(bytes: &[u8], start: usize, open_indent: usize) -> Result<usize, QuoteFail> {
     let quote = *bytes.get(start).ok_or(QuoteFail::Eof)?;
-    let line_start = bytes[..start]
-        .iter()
-        .rposition(|&c| c == b'\n' || c == b'\r')
-        .map_or(0, |i| i + 1);
-    let open_indent = bytes[line_start..start]
-        .iter()
-        .take_while(|&&c| c == b' ')
-        .count();
     let mut pos = start + 1;
     while let Some(&c) = bytes.get(pos) {
         match c {
@@ -616,13 +652,11 @@ enum QuoteFail {
 /// The diagnosis for a double-quoted scalar that `QuoteFail::UnderIndented`
 /// stopped, located at the offending line (#1209).
 fn under_indented_hint(
-    bytes: &[u8],
-    start: usize,
+    opened_line: usize,
     at: usize,
     indent: usize,
     open_indent: usize,
 ) -> ParseError {
-    let opened_line = 1 + bytes[..start].iter().filter(|&&c| c == b'\n').count();
     ParseError {
         offset: at,
         message: format!(
@@ -798,14 +832,17 @@ pub fn parse(source: &str) -> (rowan::GreenNode, Vec<ParseError>) {
             .position(|&c| c == b'\n')
             .map_or(source.len(), |i| at + i)
     };
+    // Looked up by position. The parser only moves forward, so `skipped` is
+    // in order.
+    let mut offsets: Vec<usize> = errors.iter().map(|e| e.offset).collect();
+    offsets.sort_unstable();
     let mut explained: Vec<ParseError> = hints
         .into_iter()
         .filter(|h| {
-            let end = line_end(h.offset);
-            errors
-                .iter()
-                .any(|e| e.offset >= h.offset && e.offset <= end)
-                || skipped.iter().any(|&(a, b)| a <= h.offset && h.offset < b)
+            let next = offsets.partition_point(|o| *o < h.offset);
+            let last = skipped.partition_point(|&(a, _)| a <= h.offset);
+            offsets.get(next).is_some_and(|o| *o <= line_end(h.offset))
+                || (last > 0 && h.offset < skipped[last - 1].1)
         })
         .collect();
     if !explained.is_empty() {
@@ -1448,7 +1485,7 @@ impl<'src> Parser<'src> {
                     if quoted {
                         self.check_line_after_quoted();
                     }
-                    self.bump(); // newline
+                    self.bump_blank_run();
                     while !self.at_eof()
                         && !self.at(SyntaxKind::Newline)
                         && !self.at(SyntaxKind::Comment)
@@ -1624,7 +1661,7 @@ impl<'src> Parser<'src> {
                             if quoted {
                                 self.check_line_after_quoted();
                             }
-                            self.bump(); // newline
+                            self.bump_blank_run();
                             while !self.at_eof()
                                 && !self.at(SyntaxKind::Newline)
                                 && !self.at(SyntaxKind::Comment)
@@ -2046,7 +2083,7 @@ impl<'src> Parser<'src> {
             if quoted {
                 self.check_line_after_quoted();
             }
-            self.bump(); // newline
+            self.bump_blank_run();
         }
     }
 
@@ -2075,6 +2112,20 @@ impl<'src> Parser<'src> {
                       continue it: put the text inside the quotes"
                 .into(),
         });
+    }
+
+    /// At a Newline inside a plain scalar: past it and every blank line after
+    /// it, so that the look-ahead for a continuation line runs once.
+    fn bump_blank_run(&mut self) {
+        self.bump();
+        loop {
+            let next = self.tokens.get(self.pos + 1).map(|t| t.kind);
+            match self.current_kind() {
+                Some(SyntaxKind::Newline) => self.bump(),
+                Some(SyntaxKind::Whitespace) if next == Some(SyntaxKind::Newline) => self.bump(),
+                _ => return,
+            }
+        }
     }
 
     /// At the Newline before a plain-scalar continuation line: a comment
@@ -3991,6 +4042,33 @@ artifacts:
         assert!(took < std::time::Duration::from_secs(10), "{took:?}");
         let v: crate::Value = crate::from_str(&src).unwrap();
         assert_eq!(v["a"][0]["p"], crate::Value::from(2u64));
+    }
+
+    // rivet: verifies REQ-346
+    #[test]
+    #[cfg_attr(miri, ignore)] // size-bound, safe code only
+    fn long_blank_runs_and_many_open_quotes_parse_in_linear_time() {
+        // The bound is wide: each input takes well under a second.
+        let n = 200_000;
+        let blank = "\n".repeat(n);
+        for (src, error) in [
+            (format!("k: a\n{blank}  b\n"), false),
+            (format!("- a\n{blank}  b\n"), false),
+            (format!("k:\n  a\n{blank}  b\n"), false),
+            (format!("k: \"a\"\n{blank}  b\n"), true),
+            ("\"a\": ".repeat(n), true),
+            (format!("k: |\n  t\n{}", "  \"\n".repeat(n)), false),
+            (format!("[{}", "- a: |\n  b\n\"\\\n".repeat(n / 4)), true),
+        ] {
+            let started = std::time::Instant::now();
+            let (green, errors) = parse(&src);
+            let took = started.elapsed();
+            assert_eq!(!errors.is_empty(), error, "{:?}", errors.first());
+            assert_eq!(green.to_string(), src);
+            assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+        }
+        let v: crate::Value = crate::from_str(&format!("k: a\n{blank}  b\n")).unwrap();
+        assert_eq!(v["k"].as_str().map(str::len), Some(n + 2));
     }
 
     // rivet: verifies REQ-346
