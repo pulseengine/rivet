@@ -1777,4 +1777,125 @@ mod tests {
         assert_eq!(seq[0]["a"], Value::from(1u64));
         assert_eq!(seq[1], Value::from("a"), "alias resolved to {:?}", seq[1]);
     }
+
+    /// A comment needs white space or a line start before its `#` (YAML 1.2
+    /// §6.6). On a wrapped line of plain text, a `#` right after one of these
+    /// was read as a comment, so `[#12](url)` cut the value at the `[` without
+    /// an error. The values are what libyaml reads.
+    // rivet: verifies REQ-346
+    #[test]
+    fn a_hash_with_no_space_before_it_is_text_on_a_wrapped_line() {
+        for before in ["[", "]", "{", "}", "|", ">", ",", "[1]", "\"q\"", "'q'"] {
+            for tail in ["12 for more", "12:] more", "12](u) for more"] {
+                let want = Value::from(format!("see {before}#{tail}"));
+                let src = format!("a: see\n  {before}#{tail}\nb: c\n");
+                let v: Value = from_str(&src).unwrap();
+                assert_eq!((&v["a"], &v["b"]), (&want, &Value::from("c")), "{src:?}");
+                let src = format!("a:\n  - see\n    {before}#{tail}\nb: c\n");
+                let v: Value = from_str(&src).unwrap();
+                assert_eq!((&v["a"][0], &v["b"]), (&want, &Value::from("c")), "{src:?}");
+            }
+            // After a space it stays a comment.
+            let src = format!("a: see\n  {before} #12 for more\nb: c\n");
+            let v: Value = from_str(&src).unwrap();
+            let want = Value::from(format!("see {before}"));
+            assert_eq!((&v["a"], &v["b"]), (&want, &Value::from("c")), "{src:?}");
+        }
+        // Not at the start of the line, in a value of one line or more. 0.44.0
+        // cut these at the `#` as well.
+        for text in [
+            "x,#4 z",
+            "x[b,#4] z",
+            "x]#4 z",
+            "x}#4 z",
+            "ldr [ip],[ip,#4]",
+        ] {
+            let v: Value = from_str(&format!("a: {text}\nb: c\n")).unwrap();
+            assert_eq!((&v["a"], &v["b"]), (&Value::from(text), &Value::from("c")));
+            let v: Value = from_str(&format!("a: {text}\n  more\nb: c\n")).unwrap();
+            let want = Value::from(format!("{text} more"));
+            assert_eq!((&v["a"], &v["b"]), (&want, &Value::from("c")));
+        }
+        for src in [
+            "a: b #c\n",
+            "a: b\t#c\n",
+            "#c\na: b\n",
+            "a: b\n  #c\n",
+            "a: 'b' #c\n",
+        ] {
+            let v: Value = from_str(src).unwrap();
+            assert_eq!(v["a"], Value::from("b"), "{src:?}");
+        }
+    }
+
+    /// A bracket in the text of one value does not reach the next value.
+    // rivet: verifies REQ-346
+    #[test]
+    fn a_bracket_in_text_opens_no_collection() {
+        for (src, a, b) in [
+            ("a: |\n  ]#a: [b\nb: a:,b\n", "]#a: [b\n", "a:,b"),
+            ("a: |\n  y: [b\nb: a:,b\n", "y: [b\n", "a:,b"),
+            ("a: >\n  [#1\nb: see a:] x\n", "[#1\n", "see a:] x"),
+            ("a: see\n  [#1\nb: a:,b\n", "see [#1", "a:,b"),
+        ] {
+            let v: Value = from_str(src).unwrap();
+            assert_eq!(
+                (&v["a"], &v["b"]),
+                (&Value::from(a), &Value::from(b)),
+                "{src:?}"
+            );
+        }
+    }
+
+    /// A comment after `|+` belongs to the header. In a nested mapping the text
+    /// was lost without an error, or the next line was refused.
+    // rivet: verifies REQ-346
+    #[test]
+    fn a_comment_after_a_block_scalar_indicator_ends_the_header() {
+        for (head, text) in [("|+", "# x\n# y\n"), ("|-", "# x\n# y"), (">2-", "# x # y")] {
+            let src = format!("k:\n  a: {head} # c\n    # x\n    # y\n  b: 1\n");
+            let v: Value = from_str(&src).unwrap();
+            assert_eq!(
+                (&v["k"]["a"], &v["k"]["b"]),
+                (&Value::from(text), &Value::from(1u64))
+            );
+        }
+        // Trailing white space alone did the same.
+        for (head, text) in [
+            ("|-      ", "# x\n# y"),
+            (">+\t", "# x # y\n"),
+            ("|2-   ", "# x\n# y"),
+        ] {
+            for eol in ["\n", "\r\n"] {
+                let src = format!("k:\n  a: {head}\n    # x\n    # y\n  b: 1\n").replace('\n', eol);
+                let v: Value = from_str(&src).unwrap();
+                assert_eq!(v["k"]["a"].as_str(), Some(text), "{src:?}");
+            }
+        }
+        let v: Value = from_str("a: |-   \n  x\n").unwrap();
+        assert_eq!(v["a"], Value::from("x"));
+        let v: Value = from_str("a: |-  ").unwrap();
+        assert_eq!(v["a"], Value::from(""));
+        let v: Value = from_str("a: |- #c\n    #no\n  # {\nb: 1\n").unwrap();
+        assert_eq!(
+            (&v["a"], &v["b"]),
+            (&Value::from("#no"), &Value::from(1u64))
+        );
+    }
+
+    /// Where the text of a value ends: `---x` is no document marker, and a tab
+    /// may follow the `-` of an entry.
+    // rivet: verifies REQ-346
+    #[test]
+    fn the_end_of_a_wrapped_value_is_found() {
+        for line in ["---x", "...x"] {
+            let v: Value = from_str(&format!("see\n{line}\n[#12] y\n")).unwrap();
+            assert_eq!(v, Value::from(format!("see {line} [#12] y")));
+        }
+        let v: Value = from_str("-\ta: x\n  b: [c, d]\n").unwrap();
+        assert_eq!(
+            (&v[0]["a"], &v[0]["b"][1]),
+            (&Value::from("x"), &Value::from("d"))
+        );
+    }
 }

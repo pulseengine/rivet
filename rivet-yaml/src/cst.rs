@@ -219,6 +219,9 @@ fn lex_with_hints(source: &str) -> (Vec<Token<'_>>, Vec<ParseError>) {
     // or as the bytes that end a plain scalar, so a `}` in `{{ x }}:y` text
     // can only lower it, never raise it.
     let mut flow_depth = 0usize;
+    // End of the block scalar body or wrapped plain scalar the lexer is in: a
+    // bracket there is text and opens no flow collection.
+    let mut body_end = 0usize;
     let bytes = source.as_bytes();
     let mut line = QuoteLine::default();
     let mut pos = 0;
@@ -259,8 +262,9 @@ fn lex_with_hints(source: &str) -> (Vec<Token<'_>>, Vec<ParseError>) {
                     text: &source[start..pos],
                 });
             }
-            // Comment
-            b'#' => {
+            // Comment. In text one needs white space or a line start before it
+            // (YAML 1.2 §6.6): in `[#12](url)` on a wrapped line, `#` is text.
+            b'#' if start >= body_end || matches!(bytes[pos - 1], b' ' | b'\t' | b'\n' | b'\r') => {
                 while pos < bytes.len() && bytes[pos] != b'\n' && bytes[pos] != b'\r' {
                     pos += 1;
                 }
@@ -369,7 +373,7 @@ fn lex_with_hints(source: &str) -> (Vec<Token<'_>>, Vec<ParseError>) {
                     kind: SyntaxKind::LBracket,
                     text: &source[start..pos],
                 });
-                flow_depth += 1;
+                flow_depth += usize::from(start >= body_end);
             }
             b']' => {
                 pos += 1;
@@ -391,7 +395,7 @@ fn lex_with_hints(source: &str) -> (Vec<Token<'_>>, Vec<ParseError>) {
                     kind: SyntaxKind::LBrace,
                     text: &source[start..pos],
                 });
-                flow_depth += 1;
+                flow_depth += usize::from(start >= body_end);
             }
             b'}' => {
                 pos += 1;
@@ -403,6 +407,9 @@ fn lex_with_hints(source: &str) -> (Vec<Token<'_>>, Vec<ParseError>) {
             }
             b'|' => {
                 pos += 1;
+                if !in_flow && start >= body_end {
+                    body_end = block_scalar_body_end(bytes, start);
+                }
                 tokens.push(Token {
                     kind: SyntaxKind::Pipe,
                     text: &source[start..pos],
@@ -410,6 +417,9 @@ fn lex_with_hints(source: &str) -> (Vec<Token<'_>>, Vec<ParseError>) {
             }
             b'>' => {
                 pos += 1;
+                if !in_flow && start >= body_end {
+                    body_end = block_scalar_body_end(bytes, start);
+                }
                 tokens.push(Token {
                     kind: SyntaxKind::Gt,
                     text: &source[start..pos],
@@ -499,6 +509,12 @@ fn lex_with_hints(source: &str) -> (Vec<Token<'_>>, Vec<ParseError>) {
                 });
             }
         }
+        if !in_flow
+            && start >= body_end
+            && tokens.last().map(|t| t.kind) == Some(SyntaxKind::PlainScalar)
+        {
+            body_end = plain_text_end(bytes, start, pos);
+        }
     }
 
     (tokens, hints)
@@ -534,6 +550,139 @@ pub fn block_scalar_indent(src: &[u8], header: usize, body: usize, parent_indent
         }
     }
     indent
+}
+
+/// Where the body of a block scalar whose `|` or `>` is at `at` ends, for the
+/// lexer, which knows no enclosing collection: the body is every line that is
+/// blank or indented deeper than the column of the header line's last key or
+/// `- `. `at` itself when the rest of the line is not a header, so the `|` of
+/// a wrapped line (`| a | b |`) starts none.
+fn block_scalar_body_end(bytes: &[u8], at: usize) -> usize {
+    let line_end = |from: usize| {
+        bytes[from..]
+            .iter()
+            .position(|b| *b == b'\n')
+            .map_or(bytes.len(), |i| from + i)
+    };
+    // Only as far as needed: many `|` on one line each looked at all of it.
+    let header = &bytes[at + 1..];
+    let indicators = header
+        .iter()
+        .take_while(|b| matches!(b, b'1'..=b'9' | b'+' | b'-'))
+        .count();
+    let rest = &header[indicators..];
+    let blanks = rest
+        .iter()
+        .take_while(|b| matches!(b, b' ' | b'\t' | b'\r'))
+        .count();
+    if !(matches!(rest.get(blanks), None | Some(b'\n')) || blanks > 0 && rest[blanks] == b'#') {
+        return at;
+    }
+    let mut end = line_end(at);
+    let parent = value_parent(bytes, at).unwrap_or(0);
+    while end < bytes.len() {
+        let next = end + 1;
+        let next_end = line_end(next);
+        let line = &bytes[next..next_end];
+        let spaces = line.iter().take_while(|b| **b == b' ').count();
+        let blank = line[spaces..].iter().all(|b| *b == b'\r');
+        if !blank && spaces <= parent {
+            break;
+        }
+        end = next_end;
+    }
+    end
+}
+
+/// Where a plain scalar at `start..end` in block context ends, if it is a
+/// value and not a key: the rest of its line and every line below that wraps
+/// it, blank or indented deeper than the key or `-` it belongs to. A bracket
+/// there is text.
+fn plain_text_end(bytes: &[u8], start: usize, end: usize) -> usize {
+    let after = bytes[end..]
+        .iter()
+        .position(|b| !matches!(b, b' ' | b'\t'))
+        .map_or(bytes.len(), |i| end + i);
+    if bytes.get(after) == Some(&b':')
+        && matches!(
+            bytes.get(after + 1),
+            None | Some(b' ' | b'\t' | b'\n' | b'\r')
+        )
+    {
+        return end;
+    }
+    let parent = value_parent(bytes, start);
+    let line_end = |from: usize| {
+        bytes[from..]
+            .iter()
+            .position(|b| *b == b'\n')
+            .map_or(bytes.len(), |i| from + i)
+    };
+    let mut text_end = line_end(end);
+    while text_end < bytes.len() {
+        let next = text_end + 1;
+        let next_end = line_end(next);
+        let line = &bytes[next..next_end];
+        let spaces = line.iter().take_while(|b| **b == b' ').count();
+        let rest = line[spaces..].trim_ascii();
+        let marker = (rest.starts_with(b"---") || rest.starts_with(b"..."))
+            && matches!(rest.get(3), None | Some(b' ' | b'\t'));
+        if rest.first() == Some(&b'#')
+            || (!rest.is_empty() && parent.map_or(marker && spaces == 0, |column| spaces <= column))
+        {
+            break;
+        }
+        text_end = next_end;
+    }
+    text_end
+}
+
+/// The column of the key or `-` whose value the scalar at `at` is, as far as
+/// the text above shows it; `None` for the root. A scalar alone on its line
+/// belongs to the last line with content above it, past comments and lines of
+/// one anchor.
+fn value_parent(bytes: &[u8], at: usize) -> Option<usize> {
+    let mut end = at;
+    loop {
+        let start = bytes[..end]
+            .iter()
+            .rposition(|b| matches!(b, b'\n' | b'\r'))
+            .map_or(0, |i| i + 1);
+        let line = bytes[start..end].trim_ascii_end();
+        let marker = line.starts_with(b"---") && matches!(line.get(3), None | Some(b' ' | b'\t'));
+        // Past the indentation, `---`, and each `- ` that something follows.
+        let mut column = if marker { 3 } else { 0 };
+        column += line[column..].iter().take_while(|b| **b == b' ').count();
+        let mut dash = None;
+        while let Some([b'-', b' ' | b'\t', rest @ ..]) = line.get(column..) {
+            dash = Some(column);
+            column += 2 + rest
+                .iter()
+                .take_while(|b| matches!(b, b' ' | b'\t'))
+                .count();
+        }
+        let above = match line.get(column) {
+            None | Some(b'#') => true,
+            // Only the anchor, perhaps with a comment. A line such as `&a |`
+            // ends the walk; past it, many of them made the lexer quadratic.
+            Some(b'&') => {
+                let name = line[column + 1..]
+                    .iter()
+                    .take_while(|b| is_anchor_char(**b))
+                    .count();
+                let rest = line[column + 1 + name..].trim_ascii_start();
+                rest.is_empty() || rest[0] == b'#'
+            }
+            Some(_) => false,
+        };
+        if !above {
+            return Some(column);
+        }
+        if dash.is_some() || start == 0 || marker {
+            return dash;
+        }
+        end = start - 1;
+    }
 }
 
 /// Whether `pos` is the first byte of a line: where `---` and `...` are
@@ -2124,17 +2273,12 @@ impl<'src> Parser<'src> {
         });
     }
 
-    /// At a Newline inside a plain scalar: past it and every blank line after
-    /// it, so that the look-ahead for a continuation line runs once.
+    /// At the Newline before a continuation line: past every blank line, to
+    /// the line's first character, so that the look-ahead for the line runs
+    /// once.
     fn bump_blank_run(&mut self) {
-        self.bump();
-        loop {
-            let next = self.tokens.get(self.pos + 1).map(|t| t.kind);
-            match self.current_kind() {
-                Some(SyntaxKind::Newline) => self.bump(),
-                Some(SyntaxKind::Whitespace) if next == Some(SyntaxKind::Newline) => self.bump(),
-                _ => return,
-            }
+        while self.at(SyntaxKind::Newline) || self.at(SyntaxKind::Whitespace) {
+            self.bump();
         }
     }
 
@@ -2186,6 +2330,15 @@ impl<'src> Parser<'src> {
                 });
             }
             self.bump_as(SyntaxKind::PlainScalar); // chomp indicator like `|+`, `|-`, `|2`
+            // Up to a comment or the line's end: with the space left there,
+            // it counted as the text's first line, and `a: |+ # c` or `a: |-`
+            // with trailing spaces lost text.
+            if matches!(
+                self.tokens.get(self.pos + 1).map(|t| t.kind),
+                None | Some(SyntaxKind::Comment | SyntaxKind::Newline)
+            ) {
+                self.eat_spaces();
+            }
         }
         if self.at(SyntaxKind::Comment) {
             // `|#c` is not a comment: one needs white space before it (#1258).
@@ -4188,5 +4341,194 @@ artifacts:
             .find(|n| n.kind() == SyntaxKind::Mapping)
             .unwrap();
         assert!(holder.text().to_string().starts_with("k: 1"), "{holder:?}");
+    }
+
+    /// Recovery skips the lines below a broken key. A line right after them is
+    /// not part of that error, so the hint about the `"` above it is dropped.
+    // rivet: verifies REQ-346
+    #[test]
+    fn a_hint_right_after_skipped_lines_is_dropped() {
+        let src = "a: ,x\n  \"open\n\nb: 2\n";
+        let (_, errors) = parse(src);
+        assert!(!errors.is_empty());
+        let next_line = src.find("b:").unwrap();
+        assert!(errors.iter().all(|e| e.offset < next_line), "{errors:?}");
+    }
+
+    /// Blank lines, with or without spaces, before the line a quoted value
+    /// cannot have: one error, at that line's text.
+    // rivet: verifies REQ-346
+    #[test]
+    fn blank_lines_do_not_repeat_an_error() {
+        for blank in ["", "\n", "   \n", "\n   \n\n", "   \n     \n"] {
+            for head in ["k: ", "- ", "k:\n  "] {
+                let src = format!("{head}\"q\"\n{blank}  more\n");
+                let (_, errors) = parse(&src);
+                let at: Vec<usize> = errors.iter().map(|e| e.offset).collect();
+                assert_eq!(at, [src.find("more").unwrap()], "{src:?}: {errors:?}");
+            }
+        }
+    }
+
+    /// The column of the key or `-` that the scalar at `X` belongs to.
+    // rivet: verifies REQ-346
+    #[test]
+    fn the_parent_of_a_value_is_found_in_the_text_above() {
+        for (src, want) in [
+            ("X", None),
+            ("X\n", None),
+            ("a: X", Some(0)),
+            ("  a: X", Some(2)),
+            ("a:\n  X", Some(0)),
+            ("k:\n   a:\n\n     # c\n      X", Some(3)),
+            ("k:\r\n  a:\r\n    X", Some(2)),
+            ("- X", Some(0)),
+            ("k:\n  - X", Some(2)),
+            ("- - X", Some(2)),
+            ("-   - X", Some(4)),
+            ("-\t- X", Some(2)),
+            ("- a: X", Some(2)),
+            ("-  a: X", Some(3)),
+            ("- # c\n    X", Some(0)),
+            ("k:\n  &ab\n  X", Some(0)),
+            ("k:\n  &ab # c\n  X", Some(0)),
+            ("k:\n  &ab c: X", Some(2)),
+            ("--- X", None),
+            ("---\nX", None),
+            ("--- a: X", Some(4)),
+            ("a: b\n---\nX", None),
+            ("a: b\n---x\nX", Some(0)),
+            ("see\nX", Some(0)),
+        ] {
+            let at = src.find('X').unwrap();
+            assert_eq!(value_parent(src.as_bytes(), at), want, "{src:?}");
+        }
+    }
+
+    /// `^` marks where the text ends; it is not part of the source.
+    fn marked(src: &str) -> (String, usize) {
+        (src.replace('^', ""), src.find('^').unwrap())
+    }
+
+    // rivet: verifies REQ-346
+    #[test]
+    fn a_plain_value_ends_before_the_next_entry() {
+        for marked_src in [
+            "a: X^",
+            "a: X y^\nb: c\n",
+            "a: X\n  y\n   z^\nb: c\n",
+            "a: X\n\n  y\n^",
+            "a: X\n  y^\n  # c\n  z\n",
+            "  a: X\n   y^\n  b: c\n",
+            "- X\n y^\n- z\n",
+            // A key, not a value.
+            "X^: b\n  c\n",
+            "X^ \t: b\n  c\n",
+            "X^:\n  c\n",
+            "X^:",
+            // No key: no space after the colon.
+            "a: X:b\n  c^\nd: e\n",
+            // At the root only a document marker ends it.
+            "X\ny^\n---\nz\n",
+            "X\ny^\n... # c\nz\n",
+            "X\ny^\n---\tz\n",
+            "X\n---y\n...z\n --- a\nz\n^",
+            "a: X\n  --- y^\nb: c\n",
+        ] {
+            let (src, want) = marked(marked_src);
+            let start = src.find('X').unwrap();
+            let end = plain_text_end(src.as_bytes(), start, start + 1);
+            assert_eq!(end, want, "{src:?}");
+        }
+    }
+
+    // rivet: verifies REQ-346
+    #[test]
+    fn a_block_scalar_ends_before_the_next_entry() {
+        for marked_src in [
+            "a: |^",
+            "a: |\n  x\n   y^\nb: c\n",
+            "a: |\n\n  x\n\r\n^",
+            "a: |2-\n  x^\nb: c\n",
+            "a: >+ \t# c\n  x^\nb: c\n",
+            "a: |\r\n  x\r\n  y\r^\nb: c\n",
+            "  a: |\n   x^\n  b: c\n",
+            "- |\n x^\n- y\n",
+            "|\n x^\ny\n",
+            // Not a header.
+            "a: ^| x\n  y\n",
+            "a: ^|#c\n  y\n",
+            "a: ^|-x\n  y\n",
+        ] {
+            let (src, want) = marked(marked_src);
+            let at = src.find(['|', '>']).unwrap();
+            assert_eq!(block_scalar_body_end(src.as_bytes(), at), want, "{src:?}");
+        }
+    }
+
+    /// In the text of a value `#` starts a comment only after white space, and
+    /// a bracket opens no collection; everywhere else both keep their meaning.
+    // rivet: verifies REQ-346
+    #[test]
+    fn a_hash_and_a_bracket_are_text_only_inside_a_value() {
+        let last = |src: &str| -> Vec<(SyntaxKind, String)> {
+            let (tokens, _) = lex_with_hints(src);
+            let line = src.trim_end().rfind('\n').map_or(0, |i| i + 1);
+            let mut at = 0;
+            tokens
+                .iter()
+                .filter(|t| {
+                    at += t.text.len();
+                    at > line && !matches!(t.kind, SyntaxKind::Whitespace | SyntaxKind::Newline)
+                })
+                .map(|t| (t.kind, t.text.to_string()))
+                .collect()
+        };
+        let comments = |src: &str| {
+            let tokens = last(src);
+            tokens
+                .iter()
+                .filter(|(kind, _)| *kind == SyntaxKind::Comment)
+                .count()
+        };
+        // Text: a wrapped value and a block scalar, also after a `|`, a `>`
+        // or a `- ` inside the text.
+        for above in [
+            "a: x",
+            "a: |",
+            "a: >",
+            "a: x\n  b |",
+            "a: x\n  b >",
+            "a: x\n  - y",
+        ] {
+            assert_eq!(comments(&format!("{above}\n  [#c\n")), 0, "{above:?}");
+            assert_eq!(comments(&format!("{above}\n  [ #c\n")), 1, "{above:?}");
+            assert_eq!(comments(&format!("{above}\n  #c\n")), 1, "{above:?}");
+        }
+        // Not text.
+        assert_eq!(comments("a: x #c\n"), 1);
+        assert_eq!(comments("a: 'x'#c\n"), 1);
+        // `b,c` is one scalar outside a collection and three tokens inside.
+        let plain = |src: &str, text: &str| {
+            let tokens = last(src);
+            assert!(
+                tokens.contains(&(SyntaxKind::PlainScalar, text.into())),
+                "{src:?}: {tokens:?}"
+            );
+        };
+        for open in ["[", "{"] {
+            for text in ["x\n  ", "|\n  ", ">\n  "] {
+                plain(&format!("a: {text}{open}\nd: b,c\n"), "b,c");
+            }
+        }
+        for flow in [
+            "[x, {y}, [z], b,c]",
+            "{x, {y}, [z], b,c}",
+            "[|\n  {y}, b,c]",
+            "[>\n  {y}, b,c]",
+        ] {
+            plain(&format!("a: {flow}\n"), "b");
+            plain(&format!("a: {flow}\n"), "c");
+        }
     }
 }
