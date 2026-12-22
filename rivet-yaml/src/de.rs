@@ -1687,4 +1687,15 @@ mod tests {
         assert_eq!(v("k: ?x\n")["k"], Value::from("?x"));
         assert_eq!(v("k: '? a'\n")["k"], Value::from("? a"));
     }
+
+    /// fable044 review reproducer: in `[&x a: 1, *x]` the anchor is on the
+    /// key `a` (YAML 1.2 7.4.2, ns-flow-pair), so `*x` is `a`, not the
+    /// one-pair mapping (libyaml reads `[{a: 1}, a]`).
+    // rivet: verifies REQ-433
+    #[test]
+    fn fable044_an_anchor_before_a_flow_pair_names_its_key() {
+        let seq: Value = from_str("[&x a: 1, *x]\n").unwrap();
+        assert_eq!(seq[0]["a"], Value::from(1u64));
+        assert_eq!(seq[1], Value::from("a"), "alias resolved to {:?}", seq[1]);
+    }
 }
