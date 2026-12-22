@@ -34,7 +34,7 @@ YAML 1.2:
 | Block and flow mappings and sequences | read |
 | Plain, single-quoted and double-quoted scalars | read |
 | Block scalars (`\|` and `>`, with chomping and indent indicators) | read |
-| Anchors and aliases (`&a`, `*a`) | expanded in place, under a copy cap of 1,000,000 nodes; a document that would expand past it is an error |
+| Anchors and aliases (`&a`, `*a`) | expanded in place, under a copy cap of 1,000,000 nodes and 16,000,000 bytes of text; a document that would expand past either is an error |
 | Tags (`!t`, `!!str`) | refused with a line and column |
 | Explicit and complex keys (`? a`, `? [a]`), in block and flow collections | refused |
 | Multi-document streams (`---` after content) | refused, not silently truncated |
