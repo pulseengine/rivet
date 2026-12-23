@@ -547,15 +547,14 @@ impl From<f64> for Number {
     }
 }
 
-// This is fine, because we don't _really_ implement hash for floats
-// all other hash functions should work as expected
+// Agrees with `eq`: 0.0 equals -0.0, and every NaN here is one bit pattern.
 #[allow(clippy::derived_hash_with_manual_eq)]
 impl Hash for Number {
     fn hash<H: Hasher>(&self, state: &mut H) {
         match self.n {
-            N::Float(_) => {
-                // you should feel bad for using f64 as a map key
-                3.hash(state);
+            N::Float(f) => {
+                let bits = if f == 0.0 { 0 } else { f.to_bits() };
+                bits.hash(state);
             }
             N::PosInt(u) => u.hash(state),
             N::NegInt(i) => i.hash(state),
@@ -568,5 +567,27 @@ pub(crate) fn unexpected(number: &Number) -> Unexpected<'_> {
         N::PosInt(u) => Unexpected::Unsigned(u),
         N::NegInt(i) => Unexpected::Signed(i),
         N::Float(f) => Unexpected::Float(f),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hash(n: &Number) -> u64 {
+        let mut h = std::hash::DefaultHasher::new();
+        n.hash(&mut h);
+        h.finish()
+    }
+
+    // rivet: verifies REQ-346
+    #[test]
+    fn equal_floats_hash_equal_and_different_ones_apart() {
+        let n = |f: f64| Number::from(f);
+        for (a, b) in [(0.0, -0.0), (f64::NAN, -f64::NAN), (1.5, 1.5)] {
+            assert_eq!(n(a), n(b));
+            assert_eq!(hash(&n(a)), hash(&n(b)), "{a} {b}");
+        }
+        assert_ne!(hash(&n(0.5)), hash(&n(1.5)));
     }
 }

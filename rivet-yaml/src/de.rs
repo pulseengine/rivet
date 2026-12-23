@@ -8,12 +8,13 @@
 //! `title: 2024` still deserializes into a `String`. Errors carry
 //! serde_yaml's path and position (`links[0]: … at line 7 column 9`).
 //!
-//! Anchors and aliases are expanded: an alias becomes a copy of the node its
-//! anchor named, with a cap on the total copied (a "billion laughs" document
+//! Anchors and aliases are expanded: an alias stands for the node its
+//! anchor named, with a cap on the expanded total (a "billion laughs" document
 //! fails instead of exhausting memory). Tags are refused, and a second
 //! document is an error, as the CST reports it.
 
 use std::fmt;
+use std::rc::Rc;
 
 use serde::de::{self, DeserializeSeed, Expected, IntoDeserializer, Unexpected, Visitor};
 
@@ -32,11 +33,16 @@ const RECURSION_LIMIT: usize = 128;
 /// Most nodes alias expansion may copy, in total, for one document.
 const ALIAS_EXPANSION_LIMIT: usize = 1_000_000;
 
+/// Most bytes of text alias expansion may copy, in total, for one document.
+const ALIAS_TEXT_LIMIT: usize = 16_000_000;
+
 // ── Node tree ────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
 pub(crate) struct Node {
-    kind: Kind,
+    /// Shared: an anchor and its aliases hold one node, however deep anchors
+    /// nest, so a document costs no more memory than its own text.
+    kind: Rc<Kind>,
     /// Byte offset of the node's start in the input.
     offset: usize,
 }
@@ -100,6 +106,7 @@ fn build(src: &str, lines: &Lines) -> Result<Option<Node>> {
         lines,
         anchors: std::cell::RefCell::new(std::collections::HashMap::new()),
         expanded: std::cell::Cell::new(0),
+        expanded_text: std::cell::Cell::new(0),
     };
     let node = builder.content(&root, 0)?;
     // An empty document (nothing but trivia and markers) is not a null value.
@@ -125,11 +132,13 @@ struct Builder<'a> {
     anchors: std::cell::RefCell<std::collections::HashMap<String, (Node, usize)>>,
     /// Nodes copied by alias expansion so far.
     expanded: std::cell::Cell<usize>,
+    /// Bytes of scalar text copied by alias expansion so far.
+    expanded_text: std::cell::Cell<usize>,
 }
 
 impl Node {
     fn size(&self) -> usize {
-        match &self.kind {
+        match &*self.kind {
             Kind::Scalar { .. } => 1,
             Kind::Seq(items) => items.iter().map(Node::size).fold(1, usize::saturating_add),
             Kind::Map(entries) => entries
@@ -139,10 +148,25 @@ impl Node {
         }
     }
 
+    /// Bytes of scalar text in this node.
+    fn text_len(&self) -> usize {
+        match &*self.kind {
+            Kind::Scalar { text, .. } => text.len(),
+            Kind::Seq(items) => items
+                .iter()
+                .map(Node::text_len)
+                .fold(0, usize::saturating_add),
+            Kind::Map(entries) => entries
+                .iter()
+                .map(|(k, v)| k.text_len().saturating_add(v.text_len()))
+                .fold(0, usize::saturating_add),
+        }
+    }
+
     /// Collections on the deepest path: 0 for a scalar. Every node the
     /// builder makes is bounded by `RECURSION_LIMIT`, so this recursion is.
     fn height(&self) -> usize {
-        let below = match &self.kind {
+        let below = match &*self.kind {
             Kind::Scalar { .. } => return 0,
             Kind::Seq(items) => items.iter().map(Node::height).max(),
             Kind::Map(entries) => entries
@@ -208,6 +232,19 @@ impl Builder<'_> {
         let node = node.clone();
         drop(anchors);
         let total = self.expanded.get().saturating_add(node.size());
+        let text = self.expanded_text.get().saturating_add(node.text_len());
+        if text > ALIAS_TEXT_LIMIT {
+            return Err(syntax_error(
+                self.lines,
+                format!(
+                    "repetition limit exceeded: the aliases up to `*{name}` repeat more than \
+                     {ALIAS_TEXT_LIMIT} bytes of text in this document (rivet-yaml README, \
+                     anchors and aliases): use fewer aliases, shorten the text they repeat, \
+                     or split the file"
+                ),
+                offset,
+            ));
+        }
         if total > ALIAS_EXPANSION_LIMIT {
             return Err(syntax_error(
                 self.lines,
@@ -216,6 +253,7 @@ impl Builder<'_> {
             ));
         }
         self.expanded.set(total);
+        self.expanded_text.set(text);
         Ok(Node { offset, ..node })
     }
 
@@ -235,7 +273,7 @@ impl Builder<'_> {
                 SyntaxKind::BlockScalar => {
                     let text = cst_text::block_scalar_text(container).unwrap_or_default();
                     return Ok(Node {
-                        kind: Kind::Scalar { text, plain: false },
+                        kind: Rc::new(Kind::Scalar { text, plain: false }),
                         offset: offset_of(&child),
                     });
                 }
@@ -253,10 +291,10 @@ impl Builder<'_> {
             match token.kind() {
                 SyntaxKind::SingleQuotedScalar | SyntaxKind::DoubleQuotedScalar => {
                     return Ok(Node {
-                        kind: Kind::Scalar {
+                        kind: Rc::new(Kind::Scalar {
                             text: cst_text::unquote_scalar(token.kind(), token.text()),
                             plain: false,
-                        },
+                        }),
                         offset,
                     });
                 }
@@ -267,7 +305,7 @@ impl Builder<'_> {
                     self.refuse_unsupported(&text, offset)?;
                     self.refuse_mapping_value(container, offset)?;
                     return Ok(Node {
-                        kind: Kind::Scalar { text, plain: true },
+                        kind: Rc::new(Kind::Scalar { text, plain: true }),
                         offset,
                     });
                 }
@@ -276,10 +314,10 @@ impl Builder<'_> {
         }
         // Nothing here: an empty value, which YAML reads as null.
         Ok(Node {
-            kind: Kind::Scalar {
+            kind: Rc::new(Kind::Scalar {
                 text: String::new(),
                 plain: true,
-            },
+            }),
             offset: usize::from(container.text_range().end()),
         })
     }
@@ -390,17 +428,17 @@ impl Builder<'_> {
             let value = match entry.children().find(|c| c.kind() == SyntaxKind::Value) {
                 Some(v) => self.content(&v, depth)?,
                 None => Node {
-                    kind: Kind::Scalar {
+                    kind: Rc::new(Kind::Scalar {
                         text: String::new(),
                         plain: true,
-                    },
+                    }),
                     offset: usize::from(entry.text_range().end()),
                 },
             };
             entries.push((key, value));
         }
         Ok(Node {
-            kind: Kind::Map(entries),
+            kind: Rc::new(Kind::Map(entries)),
             offset: offset_of(map),
         })
     }
@@ -414,7 +452,7 @@ impl Builder<'_> {
             items.push(self.content(&item, depth)?);
         }
         Ok(Node {
-            kind: Kind::Seq(items),
+            kind: Rc::new(Kind::Seq(items)),
             offset: offset_of(seq),
         })
     }
@@ -440,7 +478,7 @@ impl Builder<'_> {
                 plain.clear();
                 self.refuse_unsupported(&text, offset)?;
                 items.push(Node {
-                    kind: Kind::Scalar { text, plain: true },
+                    kind: Rc::new(Kind::Scalar { text, plain: true }),
                     offset,
                 });
             }
@@ -472,10 +510,10 @@ impl Builder<'_> {
                     SyntaxKind::SingleQuotedScalar | SyntaxKind::DoubleQuotedScalar => {
                         flush(&mut plain, &mut plain_at, &mut items)?;
                         items.push(Node {
-                            kind: Kind::Scalar {
+                            kind: Rc::new(Kind::Scalar {
                                 text: cst_text::unquote_scalar(t.kind(), t.text()),
                                 plain: false,
-                            },
+                            }),
                             offset: usize::from(t.text_range().start()),
                         });
                     }
@@ -521,7 +559,7 @@ impl Builder<'_> {
             }
         }
         Ok(Node {
-            kind: Kind::Seq(items),
+            kind: Rc::new(Kind::Seq(items)),
             offset: offset_of(seq),
         })
     }
@@ -599,7 +637,7 @@ impl NodeDe<'_, '_> {
     }
 
     fn invalid_type(&self, exp: &dyn Expected) -> Error {
-        let err = match &self.node.kind {
+        let err = match &*self.node.kind {
             Kind::Scalar { text, plain: true } => match visit_scalar(InvalidType { exp }, text) {
                 Ok(void) => match void {},
                 Err(err) => err,
@@ -614,7 +652,7 @@ impl NodeDe<'_, '_> {
     }
 
     fn plain(&self) -> Option<&str> {
-        match &self.node.kind {
+        match &*self.node.kind {
             Kind::Scalar { text, plain: true } => Some(text),
             Kind::Scalar { .. } | Kind::Seq(_) | Kind::Map(_) => None,
         }
@@ -722,7 +760,7 @@ impl<'de> de::Deserializer<'de> for NodeDe<'_, '_> {
     type Error = Error;
 
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        let result = match &self.node.kind {
+        let result = match &*self.node.kind {
             Kind::Scalar { text, plain: true } => visit_scalar(visitor, text),
             Kind::Scalar { text, plain: false } => visitor.visit_str(text),
             Kind::Seq(items) => self.visit_seq(items, visitor),
@@ -790,7 +828,7 @@ impl<'de> de::Deserializer<'de> for NodeDe<'_, '_> {
     /// Any scalar is its own text when a string is asked for, plain or not
     /// (serde_yaml's `deserialize_str`).
     fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        match &self.node.kind {
+        match &*self.node.kind {
             Kind::Scalar { text, .. } => visitor.visit_str(text).map_err(|e| self.fix(e)),
             Kind::Seq(_) | Kind::Map(_) => Err(self.invalid_type(&visitor)),
         }
@@ -821,7 +859,7 @@ impl<'de> de::Deserializer<'de> for NodeDe<'_, '_> {
         if self.is_null() {
             return visitor.visit_unit();
         }
-        match &self.node.kind {
+        match &*self.node.kind {
             Kind::Scalar { text, .. } => {
                 Err(self.fix(de::Error::invalid_value(Unexpected::Str(text), &"null")))
             }
@@ -846,7 +884,7 @@ impl<'de> de::Deserializer<'de> for NodeDe<'_, '_> {
 
     /// An empty plain scalar reads as an empty sequence, as in serde_yaml.
     fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        match &self.node.kind {
+        match &*self.node.kind {
             Kind::Seq(items) => self.visit_seq(items, visitor).map_err(|e| self.fix(e)),
             Kind::Scalar { text, plain: true } if text.is_empty() => {
                 self.visit_seq(&[], visitor).map_err(|e| self.fix(e))
@@ -868,7 +906,7 @@ impl<'de> de::Deserializer<'de> for NodeDe<'_, '_> {
 
     /// An empty plain scalar reads as an empty mapping, as in serde_yaml.
     fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        match &self.node.kind {
+        match &*self.node.kind {
             Kind::Map(entries) => self.visit_map(entries, visitor).map_err(|e| self.fix(e)),
             Kind::Scalar { text, plain: true } if text.is_empty() => {
                 self.visit_map(&[], visitor).map_err(|e| self.fix(e))
@@ -894,7 +932,7 @@ impl<'de> de::Deserializer<'de> for NodeDe<'_, '_> {
         _variants: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value> {
-        let unexpected = match &self.node.kind {
+        let unexpected = match &*self.node.kind {
             Kind::Scalar { text, .. } => {
                 return visitor
                     .visit_enum(text.as_str().into_deserializer())
@@ -1004,7 +1042,7 @@ impl<'de> de::MapAccess<'de> for MapAccess<'_, '_> {
         let Some((key, value)) = self.value.take() else {
             return Err(de::Error::custom("value requested before key"));
         };
-        let key_text = match &key.kind {
+        let key_text = match &*key.kind {
             Kind::Scalar { text, .. } => Some(text.as_str()),
             Kind::Seq(_) | Kind::Map(_) => None,
         };
@@ -1592,6 +1630,47 @@ mod tests {
         assert!(err("{t: a\n  b: 1}\n").starts_with("expected ',' or '}'"));
     }
 
+    /// An anchor and its aliases hold one node. Each of up to 128 nested
+    /// anchors kept a copy of everything below it, outside the caps.
+    // rivet: verifies REQ-346
+    #[test]
+    fn anchors_and_aliases_share_their_node() {
+        use super::{Lines, Node, build};
+        use std::rc::Rc;
+        let src = "- &a [&b [x]]\n- *a\n- *b\n";
+        let node = build(src, &Lines::new(src)).unwrap().unwrap();
+        let items = |n: &Node| {
+            let super::Kind::Seq(items) = &*n.kind else {
+                return Vec::new();
+            };
+            items.clone()
+        };
+        let top = items(&node);
+        assert!(Rc::ptr_eq(&top[0].kind, &top[1].kind));
+        assert!(Rc::ptr_eq(&items(&top[0])[0].kind, &top[2].kind));
+    }
+
+    /// Aliases may copy a bounded amount of text. Only nodes were counted.
+    // rivet: verifies REQ-346
+    #[test]
+    #[cfg_attr(miri, ignore)] // size-bound, safe code only
+    fn alias_expansion_is_bounded_in_bytes_too() {
+        let text = "y".repeat(1_000_000);
+        let copies = |n: usize| format!("a: &x {text}\nb: [{}]\n", vec!["*x"; n].join(", "));
+        assert!(from_str::<Value>(&copies(16)).is_ok());
+        let e = err(&copies(17));
+        assert!(
+            e.contains("`*x` repeat more than 16000000 bytes of text"),
+            "{e}"
+        );
+        assert!(e.contains("split the file at line 2 column"), "{e}");
+        let nested = format!(
+            "a: &x {{k: [{text}]}}\nb: [{}]\n",
+            vec!["*x"; 17].join(", ")
+        );
+        assert!(err(&nested).contains("repetition limit exceeded"));
+    }
+
     /// A single-pair flow sequence entry is a one-entry mapping, and an
     /// integer outside i64/u64 is an error that says so (#1259).
     // rivet: verifies REQ-346
@@ -1697,5 +1776,126 @@ mod tests {
         let seq: Value = from_str("[&x a: 1, *x]\n").unwrap();
         assert_eq!(seq[0]["a"], Value::from(1u64));
         assert_eq!(seq[1], Value::from("a"), "alias resolved to {:?}", seq[1]);
+    }
+
+    /// A comment needs white space or a line start before its `#` (YAML 1.2
+    /// §6.6). On a wrapped line of plain text, a `#` right after one of these
+    /// was read as a comment, so `[#12](url)` cut the value at the `[` without
+    /// an error. The values are what libyaml reads.
+    // rivet: verifies REQ-346
+    #[test]
+    fn a_hash_with_no_space_before_it_is_text_on_a_wrapped_line() {
+        for before in ["[", "]", "{", "}", "|", ">", ",", "[1]", "\"q\"", "'q'"] {
+            for tail in ["12 for more", "12:] more", "12](u) for more"] {
+                let want = Value::from(format!("see {before}#{tail}"));
+                let src = format!("a: see\n  {before}#{tail}\nb: c\n");
+                let v: Value = from_str(&src).unwrap();
+                assert_eq!((&v["a"], &v["b"]), (&want, &Value::from("c")), "{src:?}");
+                let src = format!("a:\n  - see\n    {before}#{tail}\nb: c\n");
+                let v: Value = from_str(&src).unwrap();
+                assert_eq!((&v["a"][0], &v["b"]), (&want, &Value::from("c")), "{src:?}");
+            }
+            // After a space it stays a comment.
+            let src = format!("a: see\n  {before} #12 for more\nb: c\n");
+            let v: Value = from_str(&src).unwrap();
+            let want = Value::from(format!("see {before}"));
+            assert_eq!((&v["a"], &v["b"]), (&want, &Value::from("c")), "{src:?}");
+        }
+        // Not at the start of the line, in a value of one line or more. 0.44.0
+        // cut these at the `#` as well.
+        for text in [
+            "x,#4 z",
+            "x[b,#4] z",
+            "x]#4 z",
+            "x}#4 z",
+            "ldr [ip],[ip,#4]",
+        ] {
+            let v: Value = from_str(&format!("a: {text}\nb: c\n")).unwrap();
+            assert_eq!((&v["a"], &v["b"]), (&Value::from(text), &Value::from("c")));
+            let v: Value = from_str(&format!("a: {text}\n  more\nb: c\n")).unwrap();
+            let want = Value::from(format!("{text} more"));
+            assert_eq!((&v["a"], &v["b"]), (&want, &Value::from("c")));
+        }
+        for src in [
+            "a: b #c\n",
+            "a: b\t#c\n",
+            "#c\na: b\n",
+            "a: b\n  #c\n",
+            "a: 'b' #c\n",
+        ] {
+            let v: Value = from_str(src).unwrap();
+            assert_eq!(v["a"], Value::from("b"), "{src:?}");
+        }
+    }
+
+    /// A bracket in the text of one value does not reach the next value.
+    // rivet: verifies REQ-346
+    #[test]
+    fn a_bracket_in_text_opens_no_collection() {
+        for (src, a, b) in [
+            ("a: |\n  ]#a: [b\nb: a:,b\n", "]#a: [b\n", "a:,b"),
+            ("a: |\n  y: [b\nb: a:,b\n", "y: [b\n", "a:,b"),
+            ("a: >\n  [#1\nb: see a:] x\n", "[#1\n", "see a:] x"),
+            ("a: see\n  [#1\nb: a:,b\n", "see [#1", "a:,b"),
+        ] {
+            let v: Value = from_str(src).unwrap();
+            assert_eq!(
+                (&v["a"], &v["b"]),
+                (&Value::from(a), &Value::from(b)),
+                "{src:?}"
+            );
+        }
+    }
+
+    /// A comment after `|+` belongs to the header. In a nested mapping the text
+    /// was lost without an error, or the next line was refused.
+    // rivet: verifies REQ-346
+    #[test]
+    fn a_comment_after_a_block_scalar_indicator_ends_the_header() {
+        for (head, text) in [("|+", "# x\n# y\n"), ("|-", "# x\n# y"), (">2-", "# x # y")] {
+            let src = format!("k:\n  a: {head} # c\n    # x\n    # y\n  b: 1\n");
+            let v: Value = from_str(&src).unwrap();
+            assert_eq!(
+                (&v["k"]["a"], &v["k"]["b"]),
+                (&Value::from(text), &Value::from(1u64))
+            );
+        }
+        // Trailing white space alone did the same.
+        for (head, text) in [
+            ("|-      ", "# x\n# y"),
+            (">+\t", "# x # y\n"),
+            ("|2-   ", "# x\n# y"),
+        ] {
+            for eol in ["\n", "\r\n"] {
+                let src = format!("k:\n  a: {head}\n    # x\n    # y\n  b: 1\n").replace('\n', eol);
+                let v: Value = from_str(&src).unwrap();
+                assert_eq!(v["k"]["a"].as_str(), Some(text), "{src:?}");
+            }
+        }
+        let v: Value = from_str("a: |-   \n  x\n").unwrap();
+        assert_eq!(v["a"], Value::from("x"));
+        let v: Value = from_str("a: |-  ").unwrap();
+        assert_eq!(v["a"], Value::from(""));
+        let v: Value = from_str("a: |- #c\n    #no\n  # {\nb: 1\n").unwrap();
+        assert_eq!(
+            (&v["a"], &v["b"]),
+            (&Value::from("#no"), &Value::from(1u64))
+        );
+    }
+
+    /// Where the text of a value ends: `---x` is no document marker, and a tab
+    /// may follow the `-` of an entry.
+    // rivet: verifies REQ-346
+    #[test]
+    fn the_end_of_a_wrapped_value_is_found() {
+        for line in ["---x", "...x"] {
+            let v: Value = from_str(&format!("see\n{line}\n[#12] y\n")).unwrap();
+            assert_eq!(v, Value::from(format!("see {line} [#12] y")));
+        }
+        let v: Value = from_str("-\ta: x\n  b: [c, d]\n").unwrap();
+        assert_eq!(
+            (&v[0]["a"], &v[0]["b"][1]),
+            (&Value::from("x"), &Value::from("d"))
+        );
     }
 }

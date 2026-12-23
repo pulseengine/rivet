@@ -464,7 +464,7 @@ fn enclosing_column(block: &SyntaxNode) -> usize {
     while let Some(t) = token {
         // The line break may be a `Newline` or the last `BlockScalarLine` of a
         // block scalar just above, so look for the break in the text itself.
-        if let Some(i) = t.text().rfind('\n') {
+        if let Some(i) = t.text().rfind(['\n', '\r']) {
             column = column.saturating_add(t.text().len().saturating_sub(i + 1));
             break;
         }

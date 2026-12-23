@@ -34,11 +34,12 @@ YAML 1.2:
 | Block and flow mappings and sequences | read |
 | Plain, single-quoted and double-quoted scalars | read |
 | Block scalars (`\|` and `>`, with chomping and indent indicators) | read |
-| Anchors and aliases (`&a`, `*a`) | expanded in place, under a copy cap of 1,000,000 nodes; a document that would expand past it is an error |
+| Anchors and aliases (`&a`, `*a`) | expanded in place, under a copy cap of 1,000,000 nodes and 16,000,000 bytes of text; a document that would expand past either is an error |
 | Tags (`!t`, `!!str`) | refused with a line and column |
 | Explicit and complex keys (`? a`, `? [a]`), in block and flow collections | refused |
 | Multi-document streams (`---` after content) | refused, not silently truncated |
 | Integers | read as i64 or u64 into an untyped `Value`; one outside -2^63 to 2^64-1 is an error naming the limit (a typed `i128`/`u128` field reads up to its own range). Quote it to keep it as text |
+| A carriage return without a line feed (YAML breaks a line there) | refused |
 | Merge keys (`<<: *base`) | not expanded: `<<` is read as an ordinary key. `Value::apply_merge` does the YAML 1.1 merge when a caller wants it |
 
 Refusal is deliberate: an input the parser cannot represent faithfully is an
