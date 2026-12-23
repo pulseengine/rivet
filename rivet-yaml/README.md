@@ -42,8 +42,9 @@ YAML 1.2:
 | A carriage return without a line feed (YAML breaks a line there) | refused |
 | Merge keys (`<<: *base`) | not expanded: `<<` is read as an ordinary key. `Value::apply_merge` does the YAML 1.1 merge when a caller wants it |
 
-Refusal is deliberate: an input the parser cannot represent faithfully is an
-error, never a quietly different value.
+Input the parser cannot represent faithfully is meant to be an error. Some
+invalid YAML is still accepted; the counts below show how much of the official
+test suite that is.
 
 ### Scalars read into a `String` field
 
@@ -64,14 +65,15 @@ migration.
 The parser is checked against the official
 [yaml-test-suite](https://github.com/yaml/yaml-test-suite), pinned at commit
 `6e6c296ae9c9d2d5c4134b4b64d01b29ac19ff6f` (`data-2022-01-17`). CI checks it
-out and `tests/yaml_test_suite.rs` runs it. Of its 402 cases (a case with no expected JSON is in none of the counts
-below):
+out and `tests/yaml_test_suite.rs` runs it. With rivet-yaml 0.44.1 on
+22 December 2026, of the suite's 402 cases (a case with no expected JSON is in
+none of the counts below):
 
-* 167 read exactly as the suite says;
-* 89 valid cases are refused (the table above);
+* 170 read exactly as the suite says;
+* 86 valid cases are refused (the table above);
 * 0 read silently wrong, which is the gate: a case the parser accepts must
   read as the suite says;
-* of the cases that are invalid YAML, 73 are rejected and 21 are still
+* of the cases that are invalid YAML, 75 are rejected and 19 are still
   accepted (a recorded ratchet that may only fall);
 * 23 are multi-document (or empty) streams, none of which is ever read as one
   document.
