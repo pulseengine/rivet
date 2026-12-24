@@ -1,0 +1,8 @@
+{
+  "name": "rivet-tool-jco",
+  "private": true,
+  "description": "Pins @bytecodealliance/jco for the workflows; install with npm ci",
+  "dependencies": {
+    "@bytecodealliance/jco": "1.44.0"
+  }
+}

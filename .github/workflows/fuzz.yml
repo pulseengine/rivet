@@ -50,7 +50,7 @@ jobs:
           toolchain: nightly-2026-07-11
 
       - name: Install cargo-fuzz
-        run: cargo install cargo-fuzz --locked
+        run: cargo install cargo-fuzz --locked --version 0.13.2
 
       - name: Build rivet binary (for cli_argv)
         if: matrix.target == 'cli_argv'

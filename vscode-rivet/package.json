@@ -148,7 +148,7 @@
     "esbuild": "node ./bin/esbuild.js",
     "watch": "tsc -b -w",
     "test": "node ./out/test/runTest.js",
-    "package": "npx @vscode/vsce package"
+    "package": "npx @vscode/vsce@4.1.1 package"
   },
   "overrides": {
     "glob": "$glob",

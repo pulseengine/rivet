@@ -13,26 +13,31 @@ on:
       - "v*"
 
 permissions:
-  contents: write
-  # Required for sigstore keyless signing (cosign): GitHub OIDC token
-  # is the trust anchor — Fulcio mints a short-lived signing cert from
-  # the workflow's identity, the signature is recorded in Rekor, and
-  # consumers verify via the issuer + identity (no long-lived keys to
-  # rotate). See `Sign release assets with cosign` step below.
-  id-token: write
-  # Required for actions/attest-build-provenance@v2: writes the in-toto
-  # SLSA v1 provenance statement to GitHub's attestation store so a
-  # consumer can `gh attestation verify <asset> --repo pulseengine/rivet`.
-  # Mirrors the synth/sigil/spar/witness release pattern.
-  attestations: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # ── The run is for a version tag that is not published yet ────────────
+  # Every other job waits for this one. A published release is never changed.
+  tag:
+    name: Version tag
+    # Kept on hosted: release jobs build, attest or publish on ephemeral GitHub-hosted runners.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: tools/release
+      - name: The tag names this commit and has no published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tools/release/release-form.sh tag
+
   # ── Cross-platform binary builds ──────────────────────────────────────
   build-binaries:
     name: Build ${{ matrix.target }}
+    needs: [tag]
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
@@ -81,15 +86,19 @@ jobs:
 
       - name: Install cross
         if: matrix.cross
-        run: cargo install cross --locked --git https://github.com/cross-rs/cross
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          bash tools/release/cross-pins.sh "$TARGET"
+          cargo install cross --locked --git https://github.com/cross-rs/cross --rev 17db83221de3a263e30ffadd82f8f87ba80fd25b
 
       - name: Build (native)
         if: ${{ !matrix.cross }}
-        run: cargo build --release --target ${{ matrix.target }} -p rivet-cli
+        run: cargo build --locked --release --target ${{ matrix.target }} -p rivet-cli
 
       - name: Build (cross)
         if: matrix.cross
-        run: cross build --release --target ${{ matrix.target }} -p rivet-cli
+        run: cross build --locked --release --target ${{ matrix.target }} -p rivet-cli
 
       - name: Strip binary (Unix)
         if: runner.os != 'Windows'
@@ -147,6 +156,7 @@ jobs:
   # ── Docs-vs-reality gate (release-time rerun of the CI check) ─────────
   docs-check:
     name: Docs Check
+    needs: [tag]
     # Kept on hosted: release jobs build, attest or publish on ephemeral GitHub-hosted runners.
     runs-on: ubuntu-24.04
     steps:
@@ -157,11 +167,12 @@ jobs:
         with:
           toolchain: 1.100.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo run --release -p rivet-cli -- docs check
+      - run: cargo run --locked --release -p rivet-cli -- docs check
 
   # ── Baseline snapshot ─────────────────────────────────────────────────
   capture-snapshot:
     name: Capture baseline snapshot
+    needs: [tag]
     # Kept on hosted: release jobs build, attest or publish on ephemeral GitHub-hosted runners.
     runs-on: ubuntu-24.04
     steps:
@@ -177,23 +188,12 @@ jobs:
       - name: Capture snapshot
         env:
           TAG: ${{ github.ref_name }}
-        run: cargo run --release -- snapshot capture --name "$TAG"
+        run: cargo run --locked --release -- snapshot capture --name "$TAG"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: snapshot
           path: snapshots/
-
-      - name: Commit snapshot to main
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add snapshots/
-          git diff --cached --quiet && exit 0
-          git commit -m "chore: capture baseline snapshot for $TAG"
-          git push origin HEAD:main || true
 
   # ── Compliance report (HTML export) ───────────────────────────────────
   # Uses snapshots already committed from PREVIOUS releases (not the one
@@ -286,6 +286,7 @@ jobs:
   # it; the flag is a convenience, not a verdict that the failure is benign.
   build-test-evidence:
     name: Build test evidence
+    needs: [tag]
     # Kept on hosted: release jobs build, attest or publish on ephemeral GitHub-hosted runners.
     runs-on: ubuntu-24.04
     continue-on-error: true  # NB: doesn't block create-release; see note above.
@@ -326,16 +327,18 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y lld
-          cargo install --locked wasm-component-ld
+          cargo install --locked wasm-component-ld --version 0.5.31
 
       - name: Install WASI SDK
         env:
           WASI_SDK_VERSION: "25.0"
+          WASI_SDK_SHA256: 52640dde13599bf127a95499e61d6d640256119456d1af8897ab6725bcf3d89c
         run: |
           set -euo pipefail
           major="${WASI_SDK_VERSION%%.*}"
           url="https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${major}/wasi-sdk-${WASI_SDK_VERSION}-x86_64-linux.tar.gz"
           curl -fsSL "$url" -o /tmp/wasi-sdk.tar.gz
+          echo "${WASI_SDK_SHA256}  /tmp/wasi-sdk.tar.gz" | sha256sum -c -
           sudo mkdir -p /opt/wasi-sdk
           sudo tar -xzf /tmp/wasi-sdk.tar.gz -C /opt/wasi-sdk --strip-components=1
           sysroot="/opt/wasi-sdk/share/wasi-sysroot"
@@ -359,7 +362,6 @@ jobs:
           git -C ../spar remote add origin https://github.com/pulseengine/spar.git
           git -C ../spar fetch -q --depth 1 origin "$SPAR_REV"
           git -C ../spar checkout -q --detach FETCH_HEAD
-          npm install -g @bytecodealliance/jco
           ./scripts/build-wasm.sh ../spar
 
       # REQ-346: rivet parses YAML itself, and yaml-test-suite is the oracle
@@ -429,6 +431,7 @@ jobs:
   # separately published to the VS Code Marketplace.
   build-vsix:
     name: Build VS Code Extension VSIX
+    needs: [tag]
     # Kept on hosted: release jobs build, attest or publish on ephemeral GitHub-hosted runners.
     runs-on: ubuntu-24.04
     steps:
@@ -444,7 +447,9 @@ jobs:
         run: npm run compile
       - name: Package VSIX
         working-directory: vscode-rivet
-        run: npx @vscode/vsce package --no-dependencies
+        run: |
+          npm ci --ignore-scripts --prefix ../tools/npm/vsce
+          ../tools/npm/vsce/node_modules/.bin/vsce package --no-dependencies
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vsix
@@ -459,6 +464,7 @@ jobs:
   # with the tag it claims to describe.
   build-release-note:
     name: Generate release note (ASPICE 11-03)
+    needs: [tag]
     # Kept on hosted: release jobs build, attest or publish on ephemeral GitHub-hosted runners.
     runs-on: ubuntu-24.04
     steps:
@@ -538,6 +544,19 @@ jobs:
       - build-release-note
     # Kept on hosted: release jobs build, attest or publish on ephemeral GitHub-hosted runners.
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      # Required for sigstore keyless signing (cosign): GitHub OIDC token
+      # is the trust anchor — Fulcio mints a short-lived signing cert from
+      # the workflow's identity, the signature is recorded in Rekor, and
+      # consumers verify via the issuer + identity (no long-lived keys to
+      # rotate). See `Sign release assets with cosign` step below.
+      id-token: write
+      # Required for actions/attest-build-provenance@v2: writes the in-toto
+      # SLSA v1 provenance statement to GitHub's attestation store so a
+      # consumer can `gh attestation verify <asset> --repo pulseengine/rivet`.
+      # Mirrors the synth/sigil/spar/witness release pattern.
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -559,7 +578,7 @@ jobs:
       # captured in the checksum manifest; the cosign signature over
       # SHA256SUMS.txt therefore transitively covers the SBOM.
       - name: Install cargo-cyclonedx
-        run: cargo install --locked cargo-cyclonedx
+        run: cargo install --locked cargo-cyclonedx --version 0.5.10
 
       - name: Generate toolchain SBOM (CycloneDX)
         run: |
@@ -583,6 +602,29 @@ jobs:
           echo "::notice::Toolchain SBOM written to release-assets/rivet-${BARE}.cdx.json"
           ls -la release-assets/
 
+      - name: Install cosign
+        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        with:
+          cosign-release: 'v2.4.1'
+
+      # ── Build-environment record ───────────────────────────────────────
+      # Captures the toolchain versions every release was actually
+      # produced with. Belongs alongside the binaries so a consumer
+      # reproducing a release can pin the same rustc/cargo/cosign — a
+      # cheap reproducibility-aid and a prerequisite for REQ-094
+      # (`rivet release-verify`).
+      - name: Capture build environment
+        run: |
+          set -euo pipefail
+          {
+            echo "rustc: $(rustc --version)"
+            echo "cargo: $(cargo --version)"
+            echo "cosign: $(cosign version 2>&1 | head -1)"
+            echo "runner: $(uname -srm)"
+          } > release-assets/build-env.txt
+          cat release-assets/build-env.txt
+
+      # Of every file that will be on the page. Its own signature files follow.
       - name: Generate checksums
         run: |
           set -euo pipefail
@@ -617,11 +659,6 @@ jobs:
       #       'https://token.actions.githubusercontent.com' \
       #     --bundle SHA256SUMS.txt.cosign.bundle \
       #     SHA256SUMS.txt
-      - name: Install cosign
-        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
-        with:
-          cosign-release: 'v2.4.1'
-
       - name: Sign SHA256SUMS with cosign (keyless OIDC)
         run: |
           set -euo pipefail
@@ -636,37 +673,15 @@ jobs:
           echo "::notice::Bundle: SHA256SUMS.txt.cosign.bundle (verifier-friendly)."
           echo "::notice::Detached: SHA256SUMS.txt.sig + SHA256SUMS.txt.pem."
 
-      # ── Build-environment record ───────────────────────────────────────
-      # Captures the toolchain versions every release was actually
-      # produced with. Belongs alongside the binaries so a consumer
-      # reproducing a release can pin the same rustc/cargo/cosign — a
-      # cheap reproducibility-aid and a prerequisite for REQ-094
-      # (`rivet release-verify`).
-      - name: Capture build environment
-        run: |
-          set -euo pipefail
-          {
-            echo "rustc: $(rustc --version)"
-            echo "cargo: $(cargo --version)"
-            echo "cosign: $(cosign version 2>&1 | head -1)"
-            echo "runner: $(uname -srm)"
-          } > release-assets/build-env.txt
-          cat release-assets/build-env.txt
-
-      - name: Create or update Release
+      # As a draft first. It is published only if the draft holds exactly these
+      # files; a run that breaks off leaves nothing public.
+      - name: Publish the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF#refs/tags/}"
-          # Idempotent: if a release already exists for this tag (e.g.
-          # the maintainer ran `gh release create` manually after pushing
-          # the tag), upload assets to the existing release. Otherwise
-          # create the release with assets. `--clobber` lets re-runs
-          # overwrite assets that a previous failed attempt partially
-          # uploaded.
-          BARE="${VERSION#v}"
-          NOTE="release-assets/rivet-${BARE}-release-note.md"
+          NOTE="release-assets/rivet-${VERSION#v}-release-note.md"
           test -s "$NOTE"
 
           # REQ-369: compose the body OURSELVES rather than combining
@@ -687,39 +702,7 @@ jobs:
           fi
           compose_release_body "$NOTE" "$GEN" > release-body.md
 
-          if gh release view "$VERSION" >/dev/null 2>&1; then
-            echo "::notice::Release $VERSION already exists; uploading assets"
-            gh release upload "$VERSION" --clobber release-assets/*
-            # REQ-369: this is the LIVE path, not a hypothetical one — the
-            # maintainer tags after main is green and may create the release
-            # by hand. Setting the body only on the create path would leave
-            # this requirement doing nothing where it counts. Anything they
-            # wrote is PRESERVED below the generated note rather than lost.
-            EXISTING="$(gh release view "$VERSION" --json body -q .body)"
-            if body_carries_note "$EXISTING"; then
-              echo "::notice::existing body already carries the generated note"
-            else
-              compose_release_body "$NOTE" "$EXISTING" > release-body.md
-              gh release edit "$VERSION" --notes-file release-body.md
-            fi
-          else
-            echo "::notice::Creating Release $VERSION with assets"
-            gh release create "$VERSION" \
-              --title "Rivet $VERSION" \
-              --notes-file release-body.md \
-              release-assets/*
-          fi
-
-          # REQ-369: assert the body actually carries the note. The
-          # composition above is deterministic, so this is a regression
-          # guard rather than a bet — but a release published without its
-          # 11-03 item is exactly the defect being closed, and absence is
-          # not success, so the check is positive and by name.
-          if ! body_carries_note "$(gh release view "$VERSION" --json body -q .body)"; then
-            echo "::error::release body does not carry the generated 11-03 note"
-            exit 1
-          fi
-          echo "::notice::release body carries the generated release note"
+          bash tools/release/release-form.sh publish release-assets release-body.md
 
   # ── Publish VS Code Extension to Marketplace ──────────────────────────
   # Runs after create-release so the VSIX is always on the Release page
@@ -741,6 +724,9 @@ jobs:
     # core release (binaries + GitHub Release via create-release) still gates.
     continue-on-error: true
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: tools/npm/vsce
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: vsix
@@ -748,6 +734,9 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '22'
+      # Before the step that has the token, from the lock file.
+      - name: Install vsce
+        run: npm ci --ignore-scripts --prefix tools/npm/vsce
       - name: Publish to Marketplace
         env:
           VSCE_PAT: ${{ secrets.VSCE_PAT }}
@@ -757,7 +746,7 @@ jobs:
             echo "::warning::See https://code.visualstudio.com/api/working-with-extensions/publishing-extension for PAT setup."
             exit 0
           fi
-          npx @vscode/vsce publish --packagePath vsix/*.vsix
+          tools/npm/vsce/node_modules/.bin/vsce publish --packagePath vsix/*.vsix
 
   # REQ-397: Open VSX is the registry VSCodium, Cursor, Windsurf and other
   # VS Code forks install from. Same VSIX as the Marketplace (the artifact

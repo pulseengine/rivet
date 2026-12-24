@@ -22,6 +22,7 @@ platform-packages/*/rivet
 platform-packages/*/rivet.exe
 npm/bin/
 npm/node_modules/
+tools/npm/*/node_modules/
 platform-packages/*/node_modules/
 
 # Mutation-testing output. cargo-mutants writes per-run reports to
