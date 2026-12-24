@@ -53,14 +53,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # SHA-pinned (REQ-267)
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # SHA-pinned (REQ-267)
         with:
           toolchain: 1.100.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Generate report
         id: report
-        uses: pulseengine/rivet/.github/actions/compliance@3422f42e8461b17ec08dcfb6be215535cc9ede38 # main
+        uses: pulseengine/rivet/.github/actions/compliance@a3fa50e64a7af3a1a2529cfa0cbccef87c3b22f5 # main
         with:
           # The action's label input is `report-label`; passing `version`
           # here was silently ignored (REQ-163 / #420).
