@@ -297,6 +297,8 @@ jobs:
       # release.yml runs only on a tag; these run its pins here.
       - name: Build container pin tests
         run: bash tools/release/cross-pins_test.sh
+      - name: Release publishing tests
+        run: bash tools/release/release-form_test.sh
       - name: Compliance action install tests
         run: bash .github/actions/compliance/install_rivet_test.sh
       - name: Open VSX publish mode tests (REQ-397)

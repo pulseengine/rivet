@@ -161,34 +161,15 @@ Per the v0.10.0 dossier §0 honest scope statement, the following are
 This list reflects v0.10.0+ state. Future workstreams may close some
 of these.
 
-## Manual republish (when CI couldn't complete)
+## When the release run breaks off
 
-If `build-test-evidence` or another non-blocking job fails such that
-the binaries built but the release page wasn't populated, the
-maintainer can republish from the workflow artifacts:
+`release.yml` runs only for a tag `vX.Y.Z`. It uploads everything as a draft,
+compares the draft with the built files by name and checksum, and publishes it
+only if they are equal. Until then nothing is public.
 
-```bash
-# Download the artifacts from the failed workflow run.
-RUN_ID=<the failed workflow run id>
-gh run download "$RUN_ID" --dir /tmp/release-staging
-
-# Collect into a staging dir.
-cd /tmp/release-staging
-mkdir -p out
-find . -type f \( -name "*.tar.gz" -o -name "*.zip" -o -name "*.vsix" \) -exec cp {} out/ \;
-cd out
-sha256sum * > SHA256SUMS.txt
-
-# Sign locally (you need cosign installed and a Sigstore identity).
-# NB: a local cosign signature uses YOUR identity, not the CI identity.
-# Consumers must verify against the maintainer's published identity,
-# not the workflow's. Prefer re-running the workflow when possible.
-cosign sign-blob --bundle SHA256SUMS.txt.cosign.bundle SHA256SUMS.txt
-
-# Create the release.
-gh release create vX.Y.Z --title "Rivet vX.Y.Z" --notes-file CHANGES.md ./*
-```
-
-This path was used for the v0.10.0 cold-republish; see the release
-workflow patch in #294 for the structural fix that prevents future
-hand-publishes.
+- **Run the failed jobs again** (`gh run rerun <run> --failed`). The draft that
+  the first try left is replaced as a whole.
+- **Do not create the release by hand,** also not as a draft. A release that is
+  already published, or a draft that a person wrote, stops the run.
+- **The files of a published release are never changed.** If one is wrong, make
+  a new version.

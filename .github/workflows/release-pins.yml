@@ -8,6 +8,7 @@ on:
     paths:
       - Cross.toml
       - tools/release/cross-pins.sh
+      - tools/release/release-form.sh
       - tools/npm/**
       - .github/actions/compliance/install_rivet.sh
       - .github/actions/compliance/action.yml
@@ -85,6 +86,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The release job asks GitHub the same way. The red cases with a stand-in
+      # for gh are in release-form_test.sh.
+      - name: A published version is refused, and so is a tag that does not exist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/v0.44.1" --jq .sha)"
+          try() { # <tag> <words in the refusal>
+            rc=0
+            out="$(GITHUB_REF="refs/tags/$1" GITHUB_SHA="$sha" bash tools/release/release-form.sh tag 2>&1)" || rc=$?
+            echo "$out"
+            [ "$rc" -eq 1 ] && grep -qF "$2" <<< "$out"
+          }
+          try v0.44.1 "is already published"
+          try v0.0.0 "does not exist"
       - name: Without cosign nothing is installed
         run: |
           set -euo pipefail
