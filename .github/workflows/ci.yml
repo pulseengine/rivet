@@ -253,7 +253,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-      - run: pip install yamllint
+      - run: pip install yamllint==1.38.0
       - run: yamllint -c .yamllint.yaml schemas/ artifacts/ rivet.yaml .github/
       # #671 regression coverage — the compliance-report size guard is a
       # shell script exercised by a shell test; run it here (no compile
@@ -294,6 +294,11 @@ jobs:
       # itself only runs by hand at a cut.
       - name: changelog-drift id extraction tests
         run: bash tools/release/changelog-drift_test.sh
+      # release.yml runs only on a tag; these run its pins here.
+      - name: Build container pin tests
+        run: bash tools/release/cross-pins_test.sh
+      - name: Compliance action install tests
+        run: bash .github/actions/compliance/install_rivet_test.sh
       - name: Open VSX publish mode tests (REQ-397)
         run: bash tools/release/openvsx-publish_test.sh
       - name: Mutation test-process memory cap tests (#1031)
@@ -546,6 +551,7 @@ jobs:
       - name: Install actionlint
         env:
           ACTIONLINT_VERSION: "1.7.7"
+          ACTIONLINT_SHA256: 023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -558,6 +564,7 @@ jobs:
             -H "Authorization: Bearer ${GH_TOKEN}" \
             -o /tmp/actionlint.tgz \
             "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  /tmp/actionlint.tgz" | sha256sum -c -
           tar -xzf /tmp/actionlint.tgz -C /tmp actionlint
           # smithy: install to $HOME/.local/bin (writable) instead of
           # /usr/local/bin (needs sudo, which the runner user doesn't have).
@@ -697,6 +704,7 @@ jobs:
       - name: Install zola
         env:
           ZOLA_VERSION: "0.19.2"
+          ZOLA_SHA256: 0798e69b86c628ddcb264ebd86c8cc8dce7670b9049060bf94faa73f6857cd9c
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -706,6 +714,7 @@ jobs:
             -H "Authorization: Bearer ${GH_TOKEN}" \
             -o /tmp/zola.tar.gz \
             "https://github.com/getzola/zola/releases/download/v${ZOLA_VERSION}/zola-v${ZOLA_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${ZOLA_SHA256}  /tmp/zola.tar.gz" | sha256sum -c -
           tar -xzf /tmp/zola.tar.gz -C "$HOME/.local/bin"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           # Verify by absolute path. `$GITHUB_PATH` only affects LATER steps,
@@ -769,7 +778,9 @@ jobs:
       # the v0.42.0 release, after a dependency bump passed this job.
       - name: Package VSIX (as release.yml does)
         working-directory: vscode-rivet
-        run: npx @vscode/vsce package --no-dependencies -o "$RUNNER_TEMP/rivet-ci.vsix"
+        run: |
+          npm ci --ignore-scripts --prefix ../tools/npm/vsce
+          ../tools/npm/vsce/node_modules/.bin/vsce package --no-dependencies -o "$RUNNER_TEMP/rivet-ci.vsix"
       - name: Run extension tests (headless VS Code)
         working-directory: vscode-rivet
         run: xvfb-run -a npm test
@@ -913,11 +924,11 @@ jobs:
       # bundled an older cargo-semver-checks that didn't recognise the
       # rustdoc JSON v57 format that current stable rustdoc emits, so it
       # failed every run with `unsupported rustdoc format v57`. Going
-      # direct: install the latest cargo-semver-checks at runtime and
-      # invoke it. Slightly slower (compile cost on a cold cache) but
-      # tracks the rustdoc format upstream emits.
+      # direct: install cargo-semver-checks at runtime and invoke it.
+      # Raise its version together with the toolchain above: it has to know
+      # that rustdoc's format.
       - name: Install cargo-semver-checks
-        run: cargo install --locked cargo-semver-checks
+        run: cargo install --locked cargo-semver-checks --version 0.52.0
       - name: Check rivet-core public API
         # rivet: verifies REQ-368
         # Measured 2026-09-24 on this repository, both invocations exiting 0:

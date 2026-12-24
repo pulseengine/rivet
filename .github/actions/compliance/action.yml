@@ -152,6 +152,14 @@ outputs:
 runs:
   using: composite
   steps:
+    # The released binary is checked before it is unpacked, see
+    # install_rivet.sh; it stops if cosign is not there.
+    - name: Install cosign
+      if: inputs.rivet-version != 'source'
+      uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      with:
+        cosign-release: 'v2.4.1'
+
     - name: Install Rivet
       shell: bash
       env:
@@ -159,22 +167,10 @@ runs:
       run: |
         if [ "$RIVET_VERSION" = "source" ]; then
           echo "Building rivet from source..."
-          cargo build --release -p rivet-cli
+          cargo build --locked --release -p rivet-cli
           cp target/release/rivet "$HOME/.cargo/bin/rivet"
         else
-          echo "Downloading rivet ${RIVET_VERSION}..."
-          ARCH="$(uname -m)"
-          OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
-          case "${OS}-${ARCH}" in
-            linux-x86_64)  TARGET="x86_64-unknown-linux-gnu" ;;
-            linux-aarch64) TARGET="aarch64-unknown-linux-gnu" ;;
-            darwin-x86_64) echo "Unsupported platform: darwin-x86_64 (Intel macOS). rivet ships no x86_64-apple-darwin build; use an Apple Silicon or Linux runner, or rivet-version: source."; exit 1 ;;
-            darwin-arm64)  TARGET="aarch64-apple-darwin" ;;
-            *) echo "Unsupported platform: ${OS}-${ARCH}"; exit 1 ;;
-          esac
-          URL="https://github.com/pulseengine/rivet/releases/download/${RIVET_VERSION}/rivet-${RIVET_VERSION}-${TARGET}.tar.gz"
-          curl -sL "$URL" | tar xz -C "$HOME/.cargo/bin/"
-          chmod +x "$HOME/.cargo/bin/rivet"
+          "${GITHUB_ACTION_PATH}/install_rivet.sh" "$RIVET_VERSION" "$HOME/.cargo/bin"
         fi
         rivet --version
 

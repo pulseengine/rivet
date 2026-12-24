@@ -6,6 +6,7 @@ set -euo pipefail
 
 SPAR_DIR="${1:-../spar}"
 OUT_DIR="rivet-cli/assets/wasm"
+JCO_DIR="$(dirname "$0")/../tools/npm/jco"
 
 if [ ! -d "$SPAR_DIR/crates/spar-wasm" ]; then
     echo "Error: spar repo not found at $SPAR_DIR"
@@ -32,6 +33,7 @@ ls -lh "$OUT_DIR/spar_wasm.wasm"
 
 echo ""
 echo "Transpiling for browser with jco (--instantiation async)..."
-npx @bytecodealliance/jco transpile --instantiation async "$OUT_DIR/spar_wasm.wasm" -o "$OUT_DIR/js/" 2>&1
+npm ci --ignore-scripts --prefix "$JCO_DIR"
+"$JCO_DIR/node_modules/.bin/jco" transpile --instantiation async "$OUT_DIR/spar_wasm.wasm" -o "$OUT_DIR/js/" 2>&1
 echo "Browser JS module written to $OUT_DIR/js/"
 ls -lh "$OUT_DIR/js/spar_wasm.js" "$OUT_DIR/js/spar_wasm.core.wasm" 2>/dev/null || true

@@ -1,0 +1,8 @@
+{
+  "name": "rivet-tool-vsce",
+  "private": true,
+  "description": "Pins @vscode/vsce for the workflows; install with npm ci",
+  "dependencies": {
+    "@vscode/vsce": "4.1.1"
+  }
+}

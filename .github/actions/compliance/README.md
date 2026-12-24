@@ -35,7 +35,7 @@ A directory of static HTML files (default: `compliance/`) plus an optional tar.g
 | `other-versions` | no | `[]` | JSON array of `[{"label":"v1.0","path":"../v1.0/"}]` for the version dropdown. Paths are relative. |
 | `theme` | no | `dark` | `"dark"` (PulseEngine style) or `"light"` (print-friendly). |
 | `offline` | no | `false` | Use system fonts only (no Google Fonts). For air-gapped environments. |
-| `rivet-version` | no | `source` | `"source"` builds from the repo, or a release tag like `"v0.1.0"` to download a pre-built binary. |
+| `rivet-version` | no | `source` | `"source"` builds from the repo, or a release tag like `"v0.44.1"` to download a pre-built binary. The binary is installed only if `SHA256SUMS.txt` has a valid cosign signature of rivet's release workflow for that tag and names the archive's checksum; the action installs cosign for that. |
 | `output` | no | `compliance` | Output directory for HTML files. |
 | `archive` | no | `true` | Create a tar.gz archive. |
 | `archive-name` | no | auto | Archive filename (without `.tar.gz`). Defaults to `{project}-{label}-compliance-report`. |

@@ -94,8 +94,11 @@ jobs:
             exit 0
           fi
           ver=2.63.2
-          curl -fsSL "https://github.com/cli/cli/releases/download/v${ver}/gh_${ver}_linux_amd64.tar.gz" \
-            | tar xz -C "$RUNNER_TEMP"
+          sha=912fdb1ca29cb005fb746fc5d2b787a289078923a29d0f9ec19a0b00272ded00
+          curl -fsSL -o "$RUNNER_TEMP/gh.tar.gz" \
+            "https://github.com/cli/cli/releases/download/v${ver}/gh_${ver}_linux_amd64.tar.gz"
+          echo "${sha}  $RUNNER_TEMP/gh.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gh.tar.gz" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/gh_${ver}_linux_amd64/bin" >> "$GITHUB_PATH"
       - name: Assert gh is on PATH
         # Mirrors the zola guard in ci.yml. Without this, a failed install

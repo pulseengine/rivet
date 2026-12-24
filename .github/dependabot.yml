@@ -68,6 +68,8 @@ updates:
       - /vscode-rivet
       - /platform-packages/darwin-arm64
       - /platform-packages/linux-arm64
+      - /tools/npm/jco
+      - /tools/npm/vsce
     schedule:
       interval: monthly
       time: "02:00"

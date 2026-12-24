@@ -1,0 +1,114 @@
+name: Release pins
+
+# release.yml runs only on a tag. This builds its `cross` targets with the
+# pinned tool and containers in the pull request that changes them, and tries
+# the compliance action's install against a real release. It publishes nothing.
+on:
+  pull_request:
+    paths:
+      - Cross.toml
+      - tools/release/cross-pins.sh
+      - tools/npm/**
+      - .github/actions/compliance/install_rivet.sh
+      - .github/actions/compliance/action.yml
+      - .github/workflows/release.yml
+      - .github/workflows/release-pins.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cross:
+    name: cross ${{ matrix.target }}
+    # On hosted, as the release job: the containers need docker.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - aarch64-unknown-linux-gnu
+          - x86_64-unknown-linux-musl
+          - aarch64-unknown-linux-musl
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # SHA-pinned (REQ-267)
+        with:
+          toolchain: 1.100.0
+          targets: ${{ matrix.target }}
+      - name: Install cross as release.yml does
+        run: |
+          set -euo pipefail
+          install="$(grep -oE 'cargo install cross --locked --git https://github.com/cross-rs/cross --rev [0-9a-f]{40}$' .github/workflows/release.yml)"
+          read -ra words <<< "$install"
+          "${words[@]}"
+      - name: A checksum with one other digit stops the build
+        run: |
+          set -euo pipefail
+          image="$(bash tools/release/cross-pins.sh "$TARGET")"
+          last="${image: -1}"
+          other=0; [ "$last" != 0 ] || other=1
+          cp Cross.toml "$RUNNER_TEMP/Cross.toml"
+          sed -i "s|${image}|${image%?}${other}|" Cross.toml
+          if cmp -s Cross.toml "$RUNNER_TEMP/Cross.toml"; then echo "::error::nothing was planted"; exit 1; fi
+          rc=0
+          cross build --locked --release --target "$TARGET" -p rivet-cli > "$RUNNER_TEMP/red.txt" 2>&1 || rc=$?
+          tail -5 "$RUNNER_TEMP/red.txt"
+          cp "$RUNNER_TEMP/Cross.toml" Cross.toml
+          [ "$rc" -ne 0 ] || { echo "::error::cross built with a checksum that does not exist"; exit 1; }
+          # For that reason, and not for another one.
+          grep -qiE 'manifest unknown|not found|unable to find image' "$RUNNER_TEMP/red.txt"
+      - name: Build as release.yml does
+        run: cross build --locked --release --target "$TARGET" -p rivet-cli
+      - name: The container that was used is the pinned one
+        run: |
+          set -euo pipefail
+          image="$(bash tools/release/cross-pins.sh "$TARGET")"
+          docker image ls --digests --format '{{.Repository}}@{{.Digest}}' | tee "$RUNNER_TEMP/images.txt"
+          grep -qxF "$image" "$RUNNER_TEMP/images.txt"
+          [ "$(grep -c '^ghcr.io/cross-rs/' "$RUNNER_TEMP/images.txt")" -eq 1 ]
+          file "target/$TARGET/release/rivet"
+
+  tools:
+    name: compliance install and npm tools
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Without cosign nothing is installed
+        run: |
+          set -euo pipefail
+          if command -v cosign; then echo "::error::cosign is here, so this step shows nothing"; exit 1; fi
+          rc=0
+          .github/actions/compliance/install_rivet.sh v0.44.1 "$RUNNER_TEMP/none" || rc=$?
+          [ "$rc" -eq 2 ] && [ ! -e "$RUNNER_TEMP/none/rivet" ]
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        with:
+          cosign-release: 'v2.4.1'
+      - name: The releases that projects use have a valid signature
+        run: |
+          set -euo pipefail
+          for version in v0.15.0 v0.37.0 v0.40.0 v0.41.1 v0.43.3 v0.44.1; do
+            .github/actions/compliance/install_rivet.sh "$version" "$RUNNER_TEMP/$version"
+            "$RUNNER_TEMP/$version/rivet" --version | grep -F "rivet ${version#v} "
+          done
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+      - name: The npm tools install from their lock files
+        run: |
+          set -euo pipefail
+          for tool in jco vsce; do
+            npm ci --ignore-scripts --prefix "tools/npm/$tool"
+            "tools/npm/$tool/node_modules/.bin/$tool" --version
+          done
