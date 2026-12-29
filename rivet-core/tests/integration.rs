@@ -1371,7 +1371,8 @@ fn test_schema_metadata_loading() {
     // requirement from requirement-coverage (REQ-389).
     // 0.6.0: optional `verification-criteria` plus the wish-detector rule
     // V-requirement-has-verification-criteria (REQ-411, #1127).
-    assert_eq!(dev.schema.version, "0.6.0");
+    // 0.7.0: `verification.method` accepts `formal-verification` (#1352).
+    assert_eq!(dev.schema.version, "0.7.0");
     assert!(
         dev.schema.description.is_some(),
         "dev schema should have a description"

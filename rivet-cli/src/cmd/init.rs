@@ -4,6 +4,7 @@
 
 use anyhow::{Context, Result};
 use rivet_core::links::LinkGraph;
+use rivet_core::own_files;
 use rivet_core::schema::Severity;
 use rivet_core::store::Store;
 use rivet_core::validate;
@@ -1223,8 +1224,7 @@ sources:
     format: generic-yaml
 "
     );
-    std::fs::write(&config_path, &config_content)
-        .with_context(|| format!("writing {}", config_path.display()))?;
+    own_files::write(&dir, &config_path, &config_content)?;
     println!("  created {}", config_path.display());
 
     // Report auto-discovered bridge schemas
@@ -1279,8 +1279,7 @@ sources:
     // are left untouched (never clobber a locally-edited schema).
     if vendor_schemas {
         let schemas_dir = dir.join("schemas");
-        std::fs::create_dir_all(&schemas_dir)
-            .with_context(|| format!("creating {}", schemas_dir.display()))?;
+        own_files::make_folder(&dir, &schemas_dir)?;
         println!("\n  vendoring schemas (pinned against upgrades):");
         let mut wrote = 0usize;
         for name in rivet_core::embedded::schema_names_with_bridges(&schemas) {
@@ -1295,8 +1294,7 @@ sources:
                 println!("    = {} (exists, kept)", path.display());
                 continue;
             }
-            std::fs::write(&path, content)
-                .with_context(|| format!("writing {}", path.display()))?;
+            own_files::write(&dir, &path, content)?;
             println!("    + {}", path.display());
             wrote += 1;
         }
@@ -1308,19 +1306,27 @@ sources:
 
     // Create artifacts/ directory with preset-specific sample files
     let artifacts_dir = dir.join("artifacts");
-    std::fs::create_dir_all(&artifacts_dir)
-        .with_context(|| format!("creating {}", artifacts_dir.display()))?;
+    own_files::make_folder(&dir, &artifacts_dir)?;
 
+    // A file that is there is the user's, and stays as it is.
+    let mut kept = Vec::new();
+    let mut create = |path: std::path::PathBuf, content: &str| -> Result<()> {
+        if path.exists() {
+            println!("  kept {} (it was there already)", path.display());
+            kept.push(path.display().to_string());
+        } else {
+            own_files::write(&dir, &path, content)?;
+            println!("  created {}", path.display());
+        }
+        Ok(())
+    };
     for (filename, content) in &init_preset.sample_files {
-        let path = artifacts_dir.join(filename);
-        std::fs::write(&path, content).with_context(|| format!("writing {}", path.display()))?;
-        println!("  created {}", path.display());
+        create(artifacts_dir.join(filename), content)?;
     }
 
     // Create docs/ directory with a sample document
     let docs_dir = dir.join("docs");
-    std::fs::create_dir_all(&docs_dir)
-        .with_context(|| format!("creating {}", docs_dir.display()))?;
+    own_files::make_folder(&dir, &docs_dir)?;
 
     let sample_doc_path = docs_dir.join("getting-started.md");
     let sample_doc = format!(
@@ -1344,15 +1350,19 @@ rivet stats        # Show summary statistics
 ```
 "
     );
-    std::fs::write(&sample_doc_path, &sample_doc)
-        .with_context(|| format!("writing {}", sample_doc_path.display()))?;
-    println!("  created {}", sample_doc_path.display());
+    create(sample_doc_path, &sample_doc)?;
 
     println!(
         "\nInitialized rivet project '{}' in {} (preset: {preset})",
         project_name,
         dir.display()
     );
+    if !kept.is_empty() {
+        println!(
+            "Not written, because it was there already: {}",
+            kept.join(", ")
+        );
+    }
 
     Ok(true)
 }
@@ -1388,7 +1398,7 @@ pub(crate) fn cmd_init_bootstrap(cli: &Cli) -> Result<bool> {
     ] {
         let p = project_root.join(sub);
         if !p.exists() {
-            std::fs::create_dir_all(&p).with_context(|| format!("creating {}", p.display()))?;
+            own_files::make_folder(&project_root, &p)?;
         }
     }
 
@@ -1460,6 +1470,7 @@ pub(crate) fn cmd_init_bootstrap(cli: &Cli) -> Result<bool> {
         },
     };
     let yaml = pin.to_yaml().map_err(|e| anyhow::anyhow!("{e}"))?;
+    guard_write(&rivet_dir, &version_path, WriteMode::Scaffold, false)?;
     std::fs::write(&version_path, yaml)
         .with_context(|| format!("writing {}", version_path.display()))?;
     eprintln!(
@@ -2145,6 +2156,9 @@ fn write_managed_file(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string());
 
+    if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
+        own_files::check_inside(dir, std::path::Path::new(name))?;
+    }
     if !path.exists() {
         // Fresh file: write preamble + markered block.
         let mut out = String::new();

@@ -86,6 +86,8 @@ docs-check:
     # referenced by the ordeal-certificate schema + docs topic (#693).
     # An ordeal version, not rivet's own.
     - "0.17.0"
+    # dev 0.7.0 (#1352: verification.method accepts formal-verification).
+    - "0.7.0"
 
 results: results
 

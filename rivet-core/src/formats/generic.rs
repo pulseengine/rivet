@@ -373,13 +373,25 @@ pub fn is_artifacts_key_near_miss(key: &str) -> bool {
 ///    that misspells `artifacts` (see [`is_artifacts_key_near_miss`]) or,
 ///    in a single-key file, names an artifact family (`requirements:`)
 ///    -> [`SkipKind::NearMissKey`].
-/// 4. Anything else -> [`SkipKind::NotArtifactFile`] (F2b — skip silently).
+/// 4. A list whose own entries carry `id`, `type` and `title` ->
+///    [`SkipKind::ParseError`] (the `artifacts:` key was lost, #1328).
+/// 5. Anything else -> [`SkipKind::NotArtifactFile`] (F2b — skip silently).
 fn classify_skip(content: &str) -> SkipKind {
     let value: rivet_yaml::Value = match rivet_yaml::from_str(content) {
         Ok(v) => v,
         // Case 1: not valid YAML at all.
         Err(_) => return SkipKind::ParseError,
     };
+    // Artifacts without the `artifacts:` key above them, for example after two
+    // writers raced (#1328): a list whose own entries carry `id`, `type`
+    // and `title`. `id` and `type` alone are common in other data.
+    if let rivet_yaml::Value::Sequence(items) = &value {
+        let is_artifact =
+            |v: &rivet_yaml::Value| ["id", "type", "title"].iter().all(|k| v.get(*k).is_some());
+        if items.iter().any(is_artifact) {
+            return SkipKind::ParseError;
+        }
+    }
     if let rivet_yaml::Value::Mapping(map) = value {
         let has_key = |k: &str| map.contains_key(rivet_yaml::Value::String(k.to_string()));
         // Case 2: a top-level `artifacts:` key means this was intended as
@@ -598,6 +610,16 @@ mod tests {
         // A bare list / scalar with no artifact signal is not an error.
         assert_eq!(
             classify_skip("- just\n- a\n- list\n"),
+            SkipKind::NotArtifactFile
+        );
+        // #1328: artifacts whose `artifacts:` key was lost.
+        assert_eq!(
+            classify_skip("  - id: REQ-1\n    type: requirement\n    title: t\n"),
+            SkipKind::ParseError
+        );
+        // Other data that happens to have an id and a type.
+        assert_eq!(
+            classify_skip("- id: s1\n  type: temperature\n"),
             SkipKind::NotArtifactFile
         );
     }

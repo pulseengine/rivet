@@ -3079,6 +3079,53 @@ mod tests {
 
     // ── REQ-401 / #958 item 1: link-type restrictions ──────────────────
 
+    /// #1009: a later schema that says nothing about a property leaves it.
+    // rivet: verifies REQ-010
+    #[test]
+    fn merging_a_type_that_says_nothing_keeps_the_earlier_text() {
+        let mut artifact = ArtifactTypeDef {
+            description: "first".into(),
+            yaml_section_suffix: Some("-x".into()),
+            ..Default::default()
+        };
+        let mut link = LinkTypeDef {
+            description: "first".into(),
+            ..Default::default()
+        };
+        artifact.merge_in_place(ArtifactTypeDef {
+            description: " ".into(),
+            ..Default::default()
+        });
+        link.merge_in_place(LinkTypeDef::default());
+        assert_eq!(artifact.description, "first");
+        assert_eq!(artifact.yaml_section_suffix.as_deref(), Some("-x"));
+        assert_eq!(link.description, "first");
+        artifact.merge_in_place(ArtifactTypeDef {
+            description: "second".into(),
+            yaml_section_suffix: Some("-y".into()),
+            ..Default::default()
+        });
+        link.merge_in_place(LinkTypeDef {
+            description: "second".into(),
+            ..Default::default()
+        });
+        assert_eq!(artifact.description, "second");
+        assert_eq!(artifact.yaml_section_suffix.as_deref(), Some("-y"));
+        assert_eq!(link.description, "second");
+    }
+
+    /// #1009: a condition names one operator, not two and not none.
+    // rivet: verifies REQ-010
+    #[test]
+    fn a_condition_has_exactly_one_operator() {
+        let read = |yaml: &str| rivet_yaml::from_str::<Condition>(yaml).map_err(|e| e.to_string());
+        assert!(read("field: a\nequals: x\n").is_ok());
+        let two = read("field: a\nequals: x\nmatches: y\n").unwrap_err();
+        assert!(two.contains("exactly one of"), "{two}");
+        let none = read("field: a\n").unwrap_err();
+        assert!(none.contains("must have one of"), "{none}");
+    }
+
     // rivet: verifies REQ-401
     /// An empty restriction means "any type", so merging an unrestricted
     /// declaration with a restricted one stays unrestricted; two restricted

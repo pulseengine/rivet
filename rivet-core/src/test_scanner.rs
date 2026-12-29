@@ -222,10 +222,18 @@ pub fn default_patterns() -> Vec<MarkerPattern> {
 
 /// Detect the language category from a file extension.
 fn detect_language(path: &Path) -> Option<&'static str> {
+    // Bazel reads these without an extension as well (#1294).
+    if path
+        .file_name()
+        .is_some_and(|n| n == "BUILD" || n == "WORKSPACE")
+    {
+        return Some("python");
+    }
     let ext = path.extension()?.to_str()?;
     match ext {
         "rs" => Some("rust"),
-        "py" | "pyi" => Some("python"),
+        // Starlark (`BUILD.bazel`, `defs.bzl`) has Python's comments and `def`.
+        "py" | "pyi" | "bzl" | "bazel" => Some("python"),
         "c" | "h" | "cpp" | "cxx" | "cc" | "hpp" | "hxx" => Some("generic"),
         "java" => Some("generic"),
         "js" | "ts" | "jsx" | "tsx" => Some("generic"),
@@ -1661,6 +1669,31 @@ void test_safety() {
         assert_eq!(markers.len(), 1);
         assert_eq!(markers[0].target_id, "SYSREQ-005");
         assert_eq!(markers[0].link_type, "verifies");
+    }
+
+    /// #1294: Starlark files were skipped before any pattern ran, so a Bazel
+    /// test target could not carry its evidence.
+    ///
+    /// rivet: verifies REQ-319
+    #[test]
+    fn bazel_files_are_scanned_for_markers() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let names = [
+            "defs.bzl",
+            "BUILD.bazel",
+            "MODULE.bazel",
+            "BUILD",
+            "WORKSPACE",
+        ];
+        for (i, name) in names.iter().enumerate() {
+            let src = format!("# rivet: verifies REQ-{i}\nbuild_test(name = \"t\")\n");
+            std::fs::write(tmp.path().join(name), src).unwrap();
+        }
+        std::fs::write(tmp.path().join("BUILDING"), "# rivet: verifies REQ-9\n").unwrap();
+        let found = scan_source_files(&[tmp.path().to_path_buf()], &default_patterns());
+        let mut ids: Vec<_> = found.iter().map(|m| m.target_id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["REQ-0", "REQ-1", "REQ-2", "REQ-3", "REQ-4"]);
     }
 
     /// #870 / REQ-319: `coverage --tests` read `# rivet: verifies REQ-X` from a

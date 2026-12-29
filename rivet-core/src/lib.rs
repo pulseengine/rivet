@@ -54,6 +54,7 @@ pub mod doc_check;
 pub mod document;
 pub mod embed;
 pub mod embedded;
+pub mod entry_lines;
 pub mod error;
 pub mod experiment;
 pub mod export;
@@ -75,6 +76,7 @@ pub mod mutate;
 // tests (and the mutation gate, which runs default features) see it. Only the
 // HTTP client inside is gated on `oslc`, which is what pulls in `reqwest`.
 pub mod oslc;
+pub mod own_files;
 pub mod ownership;
 pub mod query;
 pub mod remediation;
@@ -712,6 +714,49 @@ fn is_same_overlapped_file(
     cx == cy && overlapped_files.contains(&cx)
 }
 
+/// Refuse a section file with an alias in it.
+///
+/// # Errors
+/// Names the file, the line and the alias.
+pub fn refuse_alias(content: &str, path: &std::path::Path) -> Result<(), Error> {
+    if !content.contains('*') {
+        return Ok(());
+    }
+    let (green, _) = yaml_cst::parse(content);
+    match yaml_hir::alias_error(content, &yaml_cst::SyntaxNode::new_root(green)) {
+        None => Ok(()),
+        Some((offset, message)) => {
+            let line = content[..offset].matches('\n').count() + 1;
+            Err(Error::Adapter(format!(
+                "{}:{line}: {message}",
+                path.display()
+            )))
+        }
+    }
+}
+
+/// The lists that a `stpa-yaml` source has and rivet does not load, with their
+/// file: see [`yaml_hir::unread_lists`]. For the other formats this is empty.
+///
+/// # Errors
+/// If a file cannot be read.
+pub fn unread_lists(
+    source: &model::SourceConfig,
+    base_dir: &Path,
+    schema: &schema::Schema,
+) -> Result<Vec<(PathBuf, yaml_hir::UnreadList)>, Error> {
+    let mut files = Vec::new();
+    if source.format == "stpa-yaml" {
+        collect_yaml_files(&base_dir.join(&source.path), &mut files)?;
+    }
+    files.sort();
+    let lists = files.iter().flat_map(|(path, text)| {
+        let lists = yaml_hir::unread_lists(text, schema).into_iter();
+        lists.map(move |list| (PathBuf::from(path), list))
+    });
+    Ok(lists.collect())
+}
+
 /// Import artifacts from a source using schema-driven rowan extraction.
 fn import_with_schema(
     source: &adapter::AdapterSource,
@@ -722,6 +767,7 @@ fn import_with_schema(
         adapter::AdapterSource::Path(p) => {
             let content = std::fs::read_to_string(p)
                 .map_err(|e| Error::Adapter(format!("read {}: {e}", p.display())))?;
+            refuse_alias(&content, p)?;
             let parsed = yaml_hir::extract_schema_driven(&content, schema, Some(p));
             return Ok(parsed
                 .artifacts
@@ -750,6 +796,7 @@ fn import_with_schema(
         {
             let content = std::fs::read_to_string(&path)
                 .map_err(|e| Error::Adapter(format!("read {}: {e}", path.display())))?;
+            refuse_alias(&content, &path)?;
             let parsed = yaml_hir::extract_schema_driven(&content, schema, Some(&path));
             for sa in parsed.artifacts {
                 let mut a = sa.artifact;

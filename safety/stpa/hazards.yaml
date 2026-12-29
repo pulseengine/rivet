@@ -308,6 +308,31 @@ hazards:
       created-by: ai-assisted
       timestamp: 2026-04-07T03:40:26Z
 
+  - id: H-26
+    title: Rivet deletes engineering work that exists nowhere else
+    description: >
+      Commits, stashes or files that a developer made in a directory that
+      Rivet manages are removed, and no other copy exists. The change was
+      never reviewed, traced or validated, and nobody is told that it is gone.
+    losses: [L-1, L-4]
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-6
+      timestamp: 2026-12-23T13:30:00Z
+
+  - id: H-25
+    title: Rivet reads less from an artifact file than the file says, without an error
+    description: >
+      Text, a value, or every artifact of a file is missing from what Rivet
+      loaded, while the file still holds it and no diagnostic names it.
+      Validation and coverage then judge a smaller project than the one the
+      engineers wrote.
+    losses: [L-1, L-2, L-5]
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-6
+      timestamp: 2026-12-22T22:00:00Z
+
 sub-hazards:
   # --- H-1 refinements: types of stale references ---
   - id: H-1.1

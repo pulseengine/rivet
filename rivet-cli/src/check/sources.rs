@@ -454,7 +454,7 @@ pub fn render_text(report: &Report) -> String {
 /// fix without asking (the `--apply` mode).
 ///
 /// Returns the number of entries updated.
-pub fn apply_updates(report: &Report, interactive: bool) -> Result<usize> {
+pub fn apply_updates(root: &std::path::Path, report: &Report, interactive: bool) -> Result<usize> {
     let now = current_iso8601_utc();
     let mut applied = 0;
     let stdin = io::stdin();
@@ -479,6 +479,7 @@ pub fn apply_updates(report: &Report, interactive: bool) -> Result<usize> {
             continue;
         };
 
+        rivet_core::own_files::check_file(root, file)?;
         if interactive {
             print!("Update {} sha256 to {}? [y/N] ", e.artifact_id, computed);
             io::stdout().flush().ok();

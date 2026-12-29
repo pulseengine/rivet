@@ -2065,3 +2065,47 @@ artifacts:
       created-by: ai-assisted
       model: claude-opus-5-5
       timestamp: 2026-12-18T00:00:00Z
+
+  - id: DD-091
+    type: design-decision
+    title: "Commands that rewrite artifact files work on lines, compare before they write, and write in one place"
+    status: accepted
+    release: v0.44.2
+    description: "How `modify`, `shard`, `consolidate`, `schema migrate` and the other commands that write keep what they were not asked to change (REQ-443, REQ-446, REQ-447)."
+    tags: [edit, silent-failure]
+    fields:
+      alternatives: "Write a file again from its parsed values, as `shard`, `consolidate` and `migrate` did (rejected: comments and spellings such as 1.10 are gone, and a value that was read wrong replaces the right one); keep the values and patch the comments back in (rejected: nothing says where a comment belongs once the lines are gone); check paths in each command (rejected: the command that forgets it is the one that matters)."
+      decision: "`entry_lines` cuts a file into entries and changes lines. A second reading, by place and order and not by the parser, compares old and new before anything is written, and what it cannot follow is refused with the file unchanged. `own_files` holds the check of a path and the write. Commands that write take turns per project folder with a lock on the folder. `tests/writers.rs` runs every command that writes and counts the direct writes in the source."
+      rationale: "A refusal costs a hand edit, a silent loss costs the user's work. Kill criterion: a file that one of these commands changes with exit code 0 and in which a value or a comment that it was not asked to change is lost or in another place, or a new command that writes and leaves `tests/writers.rs` green without a case."
+    links:
+      - type: satisfies
+        target: REQ-443
+      - type: satisfies
+        target: REQ-446
+      - type: satisfies
+        target: REQ-447
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-6
+      timestamp: 2026-12-25T06:40:00Z
+
+  - id: DD-092
+    type: design-decision
+    title: "Where rivet cannot tell what something is, it keeps it and says so"
+    status: accepted
+    release: v0.44.2
+    description: "What `sync` does with a clone that may hold work, and `validate` with a list that no schema names (REQ-442, REQ-444)."
+    tags: [sync, stpa, silent-failure]
+    fields:
+      alternatives: "Ask git whether the clone is clean (rejected: ignored files, stashes, tags and commits without a branch count as clean); ask the user (rejected: `sync` also runs in CI); a warning for an unknown list (rejected: `validate` still passed, and nobody read it)."
+      decision: "`sync` records what its own last run put into a clone. It deletes a clone only if everything there matches that record, and moves any other one to `.rivet/repos/.kept`. A list with ids in an STPA file that no schema names is an error with file and line."
+      rationale: "The record names what rivet made, so everything else is the user's without a list of what git may hold. Kill criterion: a sync that deletes a file, commit or stash that its last run did not put there, or a list with ids that `validate` passes without a word and that is not among the known limits of the release."
+    links:
+      - type: satisfies
+        target: REQ-442
+      - type: satisfies
+        target: REQ-444
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-6
+      timestamp: 2026-12-25T06:40:00Z

@@ -30,6 +30,11 @@ rivet schema migrate aspice --abort          # restore everything from snapshot
 
 The default invocation is plan-only and never modifies the project tree.
 
+`--apply` edits the lines of the files, so comments and the way a value is
+written stay. It works out every file before it changes the first one. An
+artifact it cannot edit by lines, for example one with `fields: {…}` over
+several lines, is named, and no file is changed.
+
 ## Discovering recipes (`--list`)
 
 `rivet schema migrate --list` walks the recipe registry and prints one

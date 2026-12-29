@@ -566,6 +566,11 @@ pub(crate) fn reload_state(
         &schema,
         &marker_verified,
     );
+    cached_diagnostics.extend(crate::duplicate_id_diagnostics(
+        &config,
+        project_path,
+        &schema,
+    ));
 
     // ── Load non-salsa state (docs, results, externals) ──────────────
     let (doc_store, result_store, doc_dirs) = load_docs_and_results(&config, project_path)?;
@@ -706,6 +711,13 @@ fn reload_state_incremental(state: &mut AppState) -> Result<()> {
         &state.schema,
         &state.marker_verified,
     );
+    state
+        .cached_diagnostics
+        .extend(crate::duplicate_id_diagnostics(
+            &config,
+            &project_path,
+            &state.schema,
+        ));
 
     // Drop the salsa lock before doing non-salsa work
     drop(salsa);

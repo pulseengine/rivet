@@ -955,9 +955,9 @@ fn tool_snapshot_capture(project_dir: &Path, name: Option<&str>) -> Result<Value
     let snap = snapshot::capture(&proj.store, &proj.schema, &proj.graph, &git_ctx);
 
     let snapshot_name = name.unwrap_or(&git_commit_short);
-    let snapshot_path = project_dir
-        .join("snapshots")
-        .join(format!("{snapshot_name}.json"));
+    let sub = Path::new("snapshots").join(format!("{snapshot_name}.json"));
+    rivet_core::own_files::check_inside(project_dir, &sub)?;
+    let snapshot_path = project_dir.join(sub);
 
     snapshot::write_to_file(&snap, &snapshot_path).map_err(|e| anyhow::anyhow!("{e}"))?;
 
@@ -974,6 +974,7 @@ fn tool_snapshot_capture(project_dir: &Path, name: Option<&str>) -> Result<Value
 }
 
 fn tool_add(project_dir: &Path, arguments: &Value) -> Result<Value> {
+    let _edit_lock = crate::edit_lock::acquire(project_dir)?;
     let proj = load_project(project_dir)?; // disk-based (snapshot/add only)
 
     let artifact_type = arguments
@@ -1029,7 +1030,7 @@ fn tool_add(project_dir: &Path, arguments: &Value) -> Result<Value> {
         })
         .unwrap_or_default();
 
-    let prefix = mutate::prefix_for_type(artifact_type, &proj.store);
+    let prefix = mutate::prefix_for_new_id(artifact_type, &proj.store, &proj.schema);
     let id = mutate::next_id(&proj.store, &prefix);
 
     let artifact = Artifact {
@@ -1063,7 +1064,8 @@ fn tool_add(project_dir: &Path, arguments: &Value) -> Result<Value> {
         file_path.clone()
     };
 
-    mutate::append_artifact_to_file(&artifact, &abs_path)
+    rivet_core::own_files::check_file(project_dir, &abs_path)?;
+    mutate::append_artifact_to_file(&artifact, &abs_path, &proj.schema)
         .map_err(|e| anyhow::anyhow!("failed to write artifact: {e}"))?;
 
     let links_json: Vec<Value> = artifact
@@ -1158,6 +1160,11 @@ fn tool_query(proj: &McpProject, params: &QueryParams) -> Result<Value> {
 
 /// Append a structured audit log entry for MCP mutations.
 fn mcp_audit_log(project_dir: &Path, tool: &str, details: &Value) {
+    let log = Path::new(".rivet/mcp-audit.jsonl");
+    if let Err(e) = rivet_core::own_files::check_inside(project_dir, log) {
+        eprintln!("warning: no audit entry for {tool}: {e}");
+        return;
+    }
     let log_dir = project_dir.join(".rivet");
     let _ = std::fs::create_dir_all(&log_dir);
     let log_path = log_dir.join("mcp-audit.jsonl");
@@ -1187,6 +1194,7 @@ fn mcp_audit_log(project_dir: &Path, tool: &str, details: &Value) {
 fn tool_modify(project_dir: &Path, p: &ModifyParams) -> Result<Value> {
     use rivet_core::mutate;
 
+    let _edit_lock = crate::edit_lock::acquire(project_dir)?;
     let proj = load_project(project_dir)?;
 
     let set_fields: Vec<(String, String)> = p
@@ -1194,11 +1202,11 @@ fn tool_modify(project_dir: &Path, p: &ModifyParams) -> Result<Value> {
         .as_deref()
         .unwrap_or_default()
         .iter()
-        .filter_map(|s| {
-            let (k, v) = s.split_once('=')?;
-            Some((k.to_string(), v.to_string()))
+        .map(|s| match s.split_once('=') {
+            Some((k, v)) => Ok((k.to_string(), v.to_string())),
+            None => anyhow::bail!("set_fields: '{s}' is not `key=value`; nothing was changed"),
         })
-        .collect();
+        .collect::<Result<_>>()?;
 
     let params = mutate::ModifyParams {
         set_status: p.status.clone(),
@@ -1215,6 +1223,7 @@ fn tool_modify(project_dir: &Path, p: &ModifyParams) -> Result<Value> {
     let source_file = mutate::find_source_file(&p.id, &proj.store)
         .ok_or_else(|| anyhow::anyhow!("cannot find source file for '{}'", p.id))?;
 
+    rivet_core::own_files::check_file(project_dir, &source_file)?;
     mutate::modify_artifact_in_file(&p.id, &params, &source_file, &proj.store, &proj.schema)?;
 
     let result = json!({ "modified": p.id, "file": source_file.display().to_string() });
@@ -1235,6 +1244,7 @@ fn tool_link(project_dir: &Path, source: &str, link_type: &str, target: &str) ->
     use rivet_core::model::Link;
     use rivet_core::mutate;
 
+    let _edit_lock = crate::edit_lock::acquire(project_dir)?;
     let proj = load_project(project_dir)?;
 
     mutate::validate_link(source, link_type, target, &proj.store, &proj.schema)?;
@@ -1248,6 +1258,7 @@ fn tool_link(project_dir: &Path, source: &str, link_type: &str, target: &str) ->
         external: None,
     };
 
+    rivet_core::own_files::check_file(project_dir, &source_file)?;
     mutate::add_link_to_file(source, &link, &source_file)?;
 
     let result = json!({ "linked": format!("{source} --[{link_type}]--> {target}"), "file": source_file.display().to_string() });
@@ -1262,6 +1273,7 @@ fn tool_link(project_dir: &Path, source: &str, link_type: &str, target: &str) ->
 fn tool_unlink(project_dir: &Path, source: &str, link_type: &str, target: &str) -> Result<Value> {
     use rivet_core::mutate;
 
+    let _edit_lock = crate::edit_lock::acquire(project_dir)?;
     let proj = load_project(project_dir)?;
 
     mutate::validate_unlink(source, link_type, target, &proj.store)?;
@@ -1269,6 +1281,7 @@ fn tool_unlink(project_dir: &Path, source: &str, link_type: &str, target: &str) 
     let source_file = mutate::find_source_file(source, &proj.store)
         .ok_or_else(|| anyhow::anyhow!("cannot find source file for '{source}'"))?;
 
+    rivet_core::own_files::check_file(project_dir, &source_file)?;
     mutate::remove_link_from_file(source, link_type, target, &source_file)?;
 
     let result = json!({ "unlinked": format!("{source} --[{link_type}]--> {target}"), "file": source_file.display().to_string() });
@@ -1283,6 +1296,7 @@ fn tool_unlink(project_dir: &Path, source: &str, link_type: &str, target: &str) 
 fn tool_remove(project_dir: &Path, id: &str, force: bool) -> Result<Value> {
     use rivet_core::mutate;
 
+    let _edit_lock = crate::edit_lock::acquire(project_dir)?;
     let proj = load_project(project_dir)?;
 
     mutate::validate_remove(id, force, &proj.store, &proj.graph)?;
@@ -1290,6 +1304,7 @@ fn tool_remove(project_dir: &Path, id: &str, force: bool) -> Result<Value> {
     let source_file = mutate::find_source_file(id, &proj.store)
         .ok_or_else(|| anyhow::anyhow!("cannot find source file for '{id}'"))?;
 
+    rivet_core::own_files::check_file(project_dir, &source_file)?;
     mutate::remove_artifact_from_file(id, &source_file)?;
 
     let result = json!({ "removed": id, "file": source_file.display().to_string() });

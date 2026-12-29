@@ -103,6 +103,169 @@ pub struct ParsedYamlFile {
 
 // ── Entry point ────────────────────────────────────────────────────────
 
+/// The artifacts of a file with an alias (`*name`), from the reader that
+/// resolves aliases, or where the first one is and why the file is refused.
+/// `None` if there is no alias.
+///
+/// The CST walk below takes an alias for an empty value: a status, a link or
+/// a title that is written as one would be missing, and nobody would know.
+/// The generic reader knows only `artifacts:`, so an alias in a section file
+/// is an error.
+///
+/// The walk also passes over `artifacts: [{…}]`, so that is read here too.
+fn resolve_aliases(
+    source: &str,
+    root: &SyntaxNode,
+    source_path: Option<&Path>,
+) -> Option<Result<Vec<Artifact>, (usize, String)>> {
+    let alias = root
+        .descendants_with_tokens()
+        .filter_map(rowan::NodeOrToken::into_token)
+        .find(|t| t.kind() == SyntaxKind::Alias);
+    let Some(alias) = alias else {
+        if !has_artifacts_in_brackets(root) {
+            return None;
+        }
+        // If it cannot be read, that is reported where files are loaded.
+        let read = crate::formats::generic::parse_generic_yaml(source, source_path);
+        return read.ok().map(Ok);
+    };
+    let read = crate::formats::generic::parse_generic_yaml(source, source_path);
+    Some(read.map_err(|e| {
+        (
+            usize::from(alias.text_range().start()),
+            format!(
+                "the YAML alias `{}` would be read as an empty value: write the value out. \
+                 Aliases work only in a file that has nothing but a valid `artifacts:` list ({e})",
+                alias.text()
+            ),
+        )
+    }))
+}
+
+/// Whether the file is `artifacts: [{…}]`, or that in braces.
+fn has_artifacts_in_brackets(root: &SyntaxNode) -> bool {
+    let Some(mapping) = child_of_kind(root, SyntaxKind::Mapping) else {
+        return false;
+    };
+    let first = mapping.first_token();
+    if first.is_some_and(|token| token.kind() == SyntaxKind::LBrace) {
+        return true;
+    }
+    find_mapping_entry(&mapping, "artifacts")
+        .and_then(|e| child_of_kind(&e, SyntaxKind::Value))
+        .and_then(|v| child_of_kind(&v, SyntaxKind::FlowSequence))
+        .is_some_and(|list| list.children().next().is_some())
+}
+
+/// A list in a section file whose entries have an `id` but are not loaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadList {
+    /// The top-level key.
+    pub key: String,
+    /// The line of the key, from 1.
+    pub line: usize,
+    /// The ids of the entries that are not loaded.
+    pub ids: Vec<String>,
+    /// The schema knows the key, so only the notation is the problem.
+    pub known: bool,
+}
+
+impl std::fmt::Display for UnreadList {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { key, ids, .. } = self;
+        let some = ids.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+        let more = if ids.len() > 3 { ", ..." } else { "" };
+        write!(
+            f,
+            "`{key}:` has {} that rivet does not load ({some}{more}): ",
+            match ids.len() {
+                1 => "1 entry".to_string(),
+                n => format!("{n} entries"),
+            }
+        )?;
+        if self.known {
+            write!(
+                f,
+                "write each on a line of its own that starts with `- id:`"
+            )
+        } else {
+            write!(
+                f,
+                "no schema of the project has a section of this name. \
+                 Put them under `artifacts:`, each with a `type:`"
+            )
+        }
+    }
+}
+
+/// The top-level lists of a section file (`format: stpa-yaml`) with entries
+/// that have an `id` and are not loaded, in the order of the file. The entries
+/// come from another reader than the walk that loads them.
+#[must_use]
+pub fn unread_lists(source: &str, schema: &Schema) -> Vec<UnreadList> {
+    fn entries(value: &rivet_yaml::Value) -> Vec<&rivet_yaml::Value> {
+        fn ids(list: &rivet_yaml::Value) -> Vec<&rivet_yaml::Value> {
+            let list = list.as_sequence().into_iter().flatten();
+            list.filter_map(|e| e.as_mapping()?.get("id").filter(|id| !id.is_null()))
+                .collect()
+        }
+        match value.as_mapping() {
+            // Entries may be in groups below the key.
+            Some(groups) => groups.values().flat_map(ids).collect(),
+            None => ids(value),
+        }
+    }
+
+    // A file that does not parse is an error of its own.
+    let Ok(rivet_yaml::Value::Mapping(top)) = rivet_yaml::from_str(source) else {
+        return Vec::new();
+    };
+    let loaded = extract_schema_driven(source, schema, None).artifacts;
+    let loaded: std::collections::HashSet<&str> =
+        loaded.iter().map(|a| a.artifact.id.as_str()).collect();
+    let root = SyntaxNode::new_root(yaml_cst::parse(source).0);
+    let block = child_of_kind(&root, SyntaxKind::Mapping);
+
+    let mut unread = Vec::new();
+    for (key, value) in &top {
+        let Some(key) = key.as_str() else { continue };
+        let known = key == "artifacts"
+            || schema.artifact_types.values().any(|t| {
+                t.yaml_section.as_deref() == Some(key)
+                    || t.yaml_sections.iter().any(|s| s == key)
+                    || t.yaml_section_suffix
+                        .as_deref()
+                        .is_some_and(|suffix| key.ends_with(suffix))
+            });
+        let ids: Vec<String> = entries(value)
+            .into_iter()
+            // A number as an id is loaded as it is written.
+            .filter(|id| !known || id.as_str().is_some_and(|id| !loaded.contains(id)))
+            .map(crate::migrate::yaml_value_as_display)
+            .collect();
+        if ids.is_empty() {
+            continue;
+        }
+        let entry = block.as_ref().and_then(|m| find_mapping_entry(m, key));
+        let start = entry.map_or(0, |e| usize::from(e.text_range().start()));
+        let above = source.get(..start).unwrap_or_default();
+        unread.push(UnreadList {
+            key: key.to_string(),
+            line: above.matches('\n').count() + 1,
+            ids,
+            known,
+        });
+    }
+    unread
+}
+
+/// Why a file is refused for an alias in it, with the byte offset.
+#[must_use]
+pub fn alias_error(source: &str, root: &SyntaxNode) -> Option<(usize, String)> {
+    resolve_aliases(source, root, None)?.err()
+}
+
 /// Parse `source` with the rowan-based YAML parser and extract generic
 /// artifacts with spans.
 pub fn extract_generic_artifacts(source: &str) -> ParsedYamlFile {
@@ -195,9 +358,7 @@ pub fn extract_schema_driven(
             .collect(),
     };
 
-    let Some(root_mapping) = child_of_kind(&root, SyntaxKind::Mapping) else {
-        return result;
-    };
+    let root_mapping = child_of_kind(&root, SyntaxKind::Mapping);
 
     // Build section map: yaml_section_name → (artifact_type_name, shorthand_links)
     let mut section_map: HashMap<&str, (&str, &BTreeMap<String, String>)> = HashMap::new();
@@ -217,7 +378,7 @@ pub fn extract_schema_driven(
     }
 
     // Walk all top-level mapping entries
-    for entry in root_mapping.children() {
+    for entry in root_mapping.iter().flat_map(SyntaxNode::children) {
         if node_kind(&entry) != SyntaxKind::MappingEntry {
             continue;
         }
@@ -353,6 +514,35 @@ pub fn extract_schema_driven(
             }
             // Otherwise: silently skip (legitimate metadata).
         }
+    }
+
+    match resolve_aliases(source, &root, source_path) {
+        None => {}
+        Some(Ok(resolved)) => {
+            let mut walked = std::mem::take(&mut result.artifacts);
+            let nowhere = Span { start: 0, end: 0 };
+            for artifact in resolved {
+                let found = walked.iter().position(|w| w.artifact.id == artifact.id);
+                let spanned = found.map(|i| walked.remove(i));
+                result.artifacts.push(match spanned {
+                    Some(w) => SpannedArtifact { artifact, ..w },
+                    None => SpannedArtifact {
+                        artifact,
+                        id_span: nowhere,
+                        block_span: nowhere,
+                        field_spans: BTreeMap::new(),
+                    },
+                });
+            }
+        }
+        Some(Err((offset, message))) => result.diagnostics.push(ParseDiagnostic {
+            span: Span {
+                start: offset as u32,
+                end: offset as u32,
+            },
+            message,
+            severity: Severity::Error,
+        }),
     }
 
     // Set source_file on all artifacts and detect duplicates

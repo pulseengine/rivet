@@ -177,7 +177,7 @@ pub(crate) fn cmd_verify(
     // Each incoming `verifies` link as (source id, its status, whether the
     // source is itself verified or later). Only the latter is evidence: an
     // `implemented` test specification has not shown anything yet (#1037).
-    let (links, decision, set_fields, rerecord) = {
+    let (links, decision, set_fields, rerecord, verifies_others) = {
         let ctx = ProjectContext::load(cli)?;
         let artifact = ctx
             .store
@@ -245,6 +245,7 @@ pub(crate) fn cmd_verify(
             decision,
             set_fields,
             artifact.status.as_deref() == Some("verified"),
+            artifact.links.iter().any(|l| l.link_type == "verifies"),
         )
     };
     let (qualifying, weak): (Vec<_>, Vec<_>) = links.iter().partition(|(_, _, ok)| *ok);
@@ -273,6 +274,15 @@ pub(crate) fn cmd_verify(
     };
     if qualifying.is_empty() && marker_hits.is_empty() {
         if weak.is_empty() {
+            // Nothing links `verifies` to an artifact that does the verifying
+            // itself, so the advice below names a link it cannot get (#1119).
+            if verifies_others {
+                anyhow::bail!(
+                    "refusing to verify '{id}': no verifying evidence. This artifact \
+                     verifies others, so its evidence is the test it describes: put a \
+                     `// rivet: verifies {id}` marker on that test, then re-run."
+                );
+            }
             anyhow::bail!(
                 "refusing to verify '{id}': no verifying evidence. Add an incoming \
                  `verifies` link from a test/verification artifact, or a \

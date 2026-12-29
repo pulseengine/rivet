@@ -83,6 +83,11 @@ rivet sync
 For `git` externals: clones or fetches the repo
 For `path` externals: creates a symlink
 
+When a link takes the place of a clone (`--local`, or `path:` instead of `git:`),
+rivet deletes the clone only if every file in it is as rivet's last sync left it.
+Otherwise it moves the clone to `.rivet/repos/.kept/<prefix>-<n>` and says so.
+Delete that folder yourself when you no longer need it.
+
 ### `rivet lock`
 
 Pins all externals to exact commit SHAs in `rivet.lock`:

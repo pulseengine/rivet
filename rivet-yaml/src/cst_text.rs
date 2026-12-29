@@ -50,6 +50,10 @@ fn child_of_kind(node: &SyntaxNode, kind: SyntaxKind) -> Option<SyntaxNode> {
     node.children().find(|c| c.kind() == kind)
 }
 
+/// White space and line breaks as YAML 1.2 defines them (§5.4, §5.5). Rust's
+/// `trim` also takes Unicode spaces such as U+00A0, which are content.
+pub(crate) const BLANKS: [char; 4] = [' ', '\t', '\n', '\r'];
+
 /// Get the text of the first scalar token descended from `node`.
 pub fn scalar_text(node: &SyntaxNode) -> Option<String> {
     for token in node.descendants_with_tokens() {
@@ -123,13 +127,19 @@ pub fn scalar_text(node: &SyntaxNode) -> Option<String> {
                                     // Nothing but trailing breaks before the node
                                     // ends: this was the scalar's last line.
                                     let Some(resume) = resume else { break };
-                                    text.truncate(text.trim_end().len());
+                                    text.truncate(text.trim_end_matches(BLANKS).len());
                                     if breaks == 1 {
                                         text.push(' ');
                                     } else {
                                         text.extend(std::iter::repeat_n('\n', breaks - 1));
                                     }
                                     next = Some(resume);
+                                }
+                                // A quote inside a plain scalar is text, and
+                                // the line breaks in it fold like any other.
+                                SyntaxKind::SingleQuotedScalar | SyntaxKind::DoubleQuotedScalar => {
+                                    push_folded(&mut text, st.text());
+                                    next = sibling.next_sibling_or_token();
                                 }
                                 _ => {
                                     text.push_str(st.text());
@@ -139,7 +149,7 @@ pub fn scalar_text(node: &SyntaxNode) -> Option<String> {
                             rowan::NodeOrToken::Node(_) => break,
                         }
                     }
-                    let trimmed = text.trim_end().to_string();
+                    let trimmed = text.trim_end_matches(BLANKS).to_string();
                     return Some(trimmed);
                 }
                 _ => {}
@@ -147,6 +157,29 @@ pub fn scalar_text(node: &SyntaxNode) -> Option<String> {
         }
     }
     None
+}
+
+/// Append `raw`, folding its line breaks as in a plain scalar (YAML 1.2
+/// §6.5): one break is a space, each empty line after it a `\n`.
+fn push_folded(text: &mut String, raw: &str) {
+    let mut lines = raw.split('\n');
+    text.push_str(lines.next().unwrap_or_default());
+    let mut empty = 0usize;
+    for line in lines {
+        let line = line.trim_start_matches(BLANKS);
+        if line.is_empty() {
+            empty += 1;
+            continue;
+        }
+        text.truncate(text.trim_end_matches([' ', '\t', '\r']).len());
+        if empty == 0 {
+            text.push(' ');
+        } else {
+            text.extend(std::iter::repeat_n('\n', empty));
+        }
+        empty = 0;
+        text.push_str(line);
+    }
 }
 
 /// Strip quotes from a scalar token.
@@ -391,7 +424,7 @@ pub fn block_scalar_text(value_node: &SyntaxNode) -> Option<String> {
     let chomp = header
         .chars()
         .skip(1)
-        .take_while(|c| !c.is_whitespace() && *c != '#')
+        .take_while(|c| !BLANKS.contains(c) && *c != '#')
         .fold(Chomp::Clip, |acc, c| match c {
             '-' => Chomp::Strip,
             '+' => Chomp::Keep,

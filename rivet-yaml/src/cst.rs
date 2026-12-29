@@ -262,9 +262,10 @@ fn lex_with_hints(source: &str) -> (Vec<Token<'_>>, Vec<ParseError>) {
                     text: &source[start..pos],
                 });
             }
-            // Comment. In text one needs white space or a line start before it
-            // (YAML 1.2 §6.6): in `[#12](url)` on a wrapped line, `#` is text.
-            b'#' if start >= body_end || matches!(bytes[pos - 1], b' ' | b'\t' | b'\n' | b'\r') => {
+            // Comment. It needs white space (or a line start) before it
+            // (YAML 1.2 §6.6): in `[note]#3` the `#` is text, and taking
+            // it as a comment dropped the rest of a wrapped line.
+            b'#' if pos == 0 || matches!(bytes[pos - 1], b' ' | b'\t' | b'\n' | b'\r') => {
                 while pos < bytes.len() && bytes[pos] != b'\n' && bytes[pos] != b'\r' {
                     pos += 1;
                 }
@@ -455,7 +456,15 @@ fn lex_with_hints(source: &str) -> (Vec<Token<'_>>, Vec<ParseError>) {
                     SyntaxKind::DoubleQuotedScalar
                 };
                 line.advance(bytes, start);
-                match scan_quoted_scalar(bytes, start, line.indent) {
+                // Deeper than the key or `-` it belongs to. That is the
+                // line's own column unless the quote is first on its line; in
+                // text and at the top level the line's column stays the bound.
+                let open_indent = if line.in_indent && !in_flow && start >= body_end {
+                    value_parent(bytes, start).unwrap_or(line.indent)
+                } else {
+                    line.indent
+                };
+                match scan_quoted_scalar(bytes, start, open_indent) {
                     Ok(end) => {
                         pos = end;
                         tokens.push(Token {
@@ -741,8 +750,8 @@ impl QuoteLine {
     }
 }
 
-/// Scan a quoted scalar whose opening quote is at `start`, on a line indented
-/// by `open_indent` spaces, returning the
+/// Scan a quoted scalar whose opening quote is at `start`, in a node whose
+/// lines are indented deeper than `open_indent` spaces, returning the
 /// position just past its closing quote, or `None` if it does not close.
 ///
 /// A quoted scalar may continue onto later lines (YAML 1.2 §7.3.1, §7.3.2;
@@ -877,7 +886,8 @@ fn valid_block_header(header: &str) -> bool {
 /// Advance past a plain (unquoted) scalar value.
 ///
 /// Stops at: newline, `#` preceded by a space or tab, `: ` (colon+space), and
-/// in a flow collection at `,` `]` `}` and at a `:` right before one of them.
+/// in a flow collection at `,` `[` `]` `{` `}` and at a `:` right before `,`
+/// `]` or `}`.
 /// The flow indicators are not plain-safe there (YAML 1.2 §7.3.3), so that
 /// `:` is the value indicator: `[a:, b]` read its first item as the text
 /// `a:` (#1379). In block context they are ordinary characters: breaking on
@@ -896,6 +906,7 @@ fn lex_plain_scalar(_source: &str, bytes: &[u8], start: usize, in_flow: bool) ->
             }
             b':' if pos + 1 < bytes.len()
                 && (bytes[pos + 1] == b' '
+                    || bytes[pos + 1] == b'\t'
                     || bytes[pos + 1] == b'\n'
                     || bytes[pos + 1] == b'\r') =>
             {
@@ -903,15 +914,10 @@ fn lex_plain_scalar(_source: &str, bytes: &[u8], start: usize, in_flow: bool) ->
             }
             b':' if pos + 1 >= bytes.len() => break,
             b':' if in_flow && matches!(bytes[pos + 1], b',' | b']' | b'}') => break,
-            // `{` is deliberately NOT a break byte, though `}` is. `{` only
-            // opens a flow mapping in node position, where the main lexer
-            // already tokenizes it; mid-scalar it is ordinary text. Breaking
-            // on it made `a{b: c}` — a block mapping whose KEY contains a
-            // brace — lex as `a` `{` `b` `:` and produce two spurious errors,
-            // "expected ':' after mapping key" and "expected mapping key,
-            // found Some(LBrace)". Verified by probing both variants; see
+            // Only inside a flow collection. In block context `a{b: c}` is a
+            // mapping whose KEY contains a brace; see
             // `braces_inside_a_key_do_not_create_structure`.
-            b',' | b']' | b'}' if in_flow => break,
+            b',' | b'[' | b']' | b'{' | b'}' if in_flow => break,
             _ => pos += 1,
         }
     }
@@ -1130,6 +1136,19 @@ fn invalid_escape(raw: &str) -> Option<(usize, String)> {
             }
         };
         let hex = bytes.get(i + 2..i + 2 + digits);
+        let code = raw
+            .get(i + 2..i + 2 + digits)
+            .and_then(|h| u32::from_str_radix(h, 16).ok());
+        if code.is_some_and(|c| char::from_u32(c).is_none()) {
+            return Some((
+                i,
+                format!(
+                    "escape `{}` names no Unicode character: write the character itself, or \
+                     `\\U` and its 8 hex digits",
+                    &raw[i..i + 2 + digits]
+                ),
+            ));
+        }
         if !hex.is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit)) {
             return Some((
                 i,
@@ -1168,6 +1187,8 @@ struct Parser<'src> {
     /// stops there: the rest of the input is kept as one error node, and
     /// errors reported while the open collections unwind are dropped.
     depth_error: Option<usize>,
+    /// The document is a flow collection, so nothing sets a column inside it.
+    flow_root: bool,
 }
 
 impl<'src> Parser<'src> {
@@ -1181,6 +1202,7 @@ impl<'src> Parser<'src> {
             byte_offset: 0,
             depth: 0,
             depth_error: None,
+            flow_root: false,
             source_bytes: source.as_bytes(),
             line_starts: source
                 .match_indices(['\n', '\r'])
@@ -1242,6 +1264,165 @@ impl<'src> Parser<'src> {
         if self.at(SyntaxKind::Anchor) {
             self.bump();
             self.eat_spaces();
+            self.refuse_anchored_alias();
+            // `- &x - a`: on its own line, the sequence may have the anchor.
+            if self.at(SyntaxKind::Dash) {
+                self.refuse_inline_block_collection();
+            }
+        }
+    }
+
+    fn refuse_inline_block_collection(&mut self) {
+        self.errors.push(ParseError {
+            offset: self.byte_offset,
+            message: "a block mapping or sequence starts on a line of its own, not after `---` or \
+                      an anchor (YAML 1.2 §8.2)"
+                .into(),
+        });
+    }
+
+    /// At a newline inside a plain scalar that goes on after it, in a flow
+    /// collection within a block collection. A tab at the start of that line
+    /// is no indentation (YAML 1.2 §6.1), and joining the lines made one item
+    /// of two where a comma was missing: `[b` and, after a tab, `c]`.
+    fn refuse_tab_before_continuation(&mut self, from: usize) {
+        let mut offset = self.tokens[from..self.pos]
+            .iter()
+            .fold(self.byte_offset, |at, t| at - t.text.len());
+        for i in from..self.pos {
+            let text = self.tokens[i].text;
+            let line_start = i > from && self.tokens[i - 1].kind == SyntaxKind::Newline;
+            let last = i + 1 == self.pos;
+            if line_start && last && text.starts_with('\t') && !self.flow_root {
+                self.errors.push(ParseError {
+                    offset,
+                    message: "a tab cannot indent the next line of a value: use spaces, or put a \
+                              ',' before it if this is a new entry (YAML 1.2 §6.1)"
+                        .into(),
+                });
+            }
+            offset += text.len();
+        }
+    }
+
+    /// At the node an anchor names. An alias takes no anchor of its own
+    /// (YAML 1.2 §7.1): `&b *a` read as `*a`.
+    fn refuse_anchored_alias(&mut self) {
+        if self.at(SyntaxKind::Alias) {
+            self.errors.push(ParseError {
+                offset: self.byte_offset,
+                message: "an alias cannot have an anchor (YAML 1.2 §7.1)".into(),
+            });
+        }
+    }
+
+    /// At an anchor that a key follows on the same line. It names that key
+    /// (YAML 1.2 §6.9.2), so the mapping keeps it inside the key's node:
+    /// eaten before the mapping, `- &a b: 1` named the mapping.
+    fn anchor_names_key(&self) -> bool {
+        if !self.at(SyntaxKind::Anchor) {
+            return false;
+        }
+        let mut kinds = self.tokens[self.pos + 1..]
+            .iter()
+            .map(|t| t.kind)
+            .filter(|k| *k != SyntaxKind::Whitespace);
+        matches!(
+            kinds.next(),
+            Some(
+                SyntaxKind::PlainScalar
+                    | SyntaxKind::SingleQuotedScalar
+                    | SyntaxKind::DoubleQuotedScalar
+            )
+        ) && kinds.next() == Some(SyntaxKind::Colon)
+    }
+
+    fn newline_since(&self, start: usize) -> bool {
+        self.tokens[start..self.pos]
+            .iter()
+            .any(|t| t.kind == SyntaxKind::Newline)
+    }
+
+    /// Blank and comment-only lines, indentation included, up to the first
+    /// line with content.
+    fn eat_leading_lines(&mut self) {
+        loop {
+            self.eat_trivia();
+            if !(self.at(SyntaxKind::Whitespace)
+                && matches!(
+                    self.tokens.get(self.pos + 1).map(|t| t.kind),
+                    Some(SyntaxKind::Comment | SyntaxKind::Newline) | None
+                ))
+            {
+                return;
+            }
+            self.bump();
+        }
+    }
+
+    /// At a node that already has an anchor, on an earlier line. Another one
+    /// was dropped with its name. One that names the node's first key is fine.
+    fn refuse_second_anchor(&mut self) {
+        self.refuse_anchored_alias();
+        if self.at(SyntaxKind::Anchor) && !self.anchor_names_key() {
+            self.refuse_two_anchors();
+        }
+    }
+
+    /// At the second of two anchors on one node (YAML 1.2 §6.9).
+    fn refuse_two_anchors(&mut self) {
+        self.errors.push(ParseError {
+            offset: self.byte_offset,
+            message: "a node takes one anchor, and this one already has an anchor".into(),
+        });
+    }
+
+    /// At the first token of a node on its own line: it must be indented
+    /// deeper than column `parent` by spaces; a tab does not count.
+    fn refuse_tab_indent(&mut self, parent: usize) {
+        let Some(indent) = self.pos.checked_sub(1).map(|p| self.tokens[p].text) else {
+            return;
+        };
+        let spaces = indent.len() - indent.trim_start_matches(' ').len();
+        if indent[spaces..].starts_with('\t') && spaces <= parent {
+            self.errors.push(ParseError {
+                offset: self.byte_offset,
+                message: "a tab in indentation: YAML indents with spaces only (YAML 1.2 \u{a7}6.1)"
+                    .into(),
+            });
+        }
+    }
+
+    /// A node on a line of its own, below the `-` or `key:` it belongs to and
+    /// indented deeper than that collection's column `parent`. An anchor may
+    /// come first, on the node's line or on one before it.
+    fn parse_next_line_node(&mut self, parent: usize) {
+        self.refuse_tab_indent(parent);
+        if self.at(SyntaxKind::Anchor) && !self.anchor_names_key() {
+            self.eat_anchor();
+            if self.at(SyntaxKind::Newline) || self.at(SyntaxKind::Comment) {
+                self.eat_leading_lines();
+                self.bump_line_indent();
+                if self.at_eof() || self.current_indent() <= parent {
+                    return; // the anchor names an empty node
+                }
+                self.refuse_second_anchor();
+            }
+        }
+        let column = self.current_indent();
+        match self.current_kind() {
+            None => {}
+            Some(SyntaxKind::Dash) => self.parse_block_sequence(column),
+            Some(SyntaxKind::LBracket) => self.parse_flow_sequence(),
+            Some(SyntaxKind::LBrace) => self.parse_flow_mapping(),
+            Some(SyntaxKind::Pipe | SyntaxKind::Gt) => self.parse_block_scalar(parent),
+            Some(
+                SyntaxKind::PlainScalar
+                | SyntaxKind::SingleQuotedScalar
+                | SyntaxKind::DoubleQuotedScalar
+                | SyntaxKind::Alias,
+            ) if !self.peek_colon_after_scalar() => self.parse_next_line_scalar(Some(parent)),
+            _ => self.parse_block_mapping(column),
         }
     }
 
@@ -1330,11 +1511,16 @@ impl<'src> Parser<'src> {
         if !self.bom.is_empty() {
             self.builder.token(SyntaxKind::Whitespace.into(), self.bom);
         }
-        self.eat_trivia();
+        self.eat_leading_lines();
         // Skip document start marker if present
+        // Whether the root starts on the line of the `---`, where a block
+        // collection cannot start.
+        let mut inline = false;
         if self.at(SyntaxKind::DirectiveMarker) {
             self.bump();
-            self.eat_trivia();
+            let after = self.pos;
+            self.eat_leading_lines();
+            inline = !self.newline_since(after);
         }
         // Root content: any node (REQ-346). A document may be a single scalar
         // (`1.5`, `"text"`) or a flow collection as well as a block mapping or
@@ -1344,24 +1530,32 @@ impl<'src> Parser<'src> {
         // file. Parsing a block mapping here read it as `{}` (#1255).
         if !self.at_eof() && !self.at(SyntaxKind::DocumentEnd) {
             // The root may be indented (`  - id: H-1` under a comment line);
-            // its column is the first token's, not 0. Indented blank and
-            // comment lines before it are trivia, indentation included.
-            loop {
-                self.eat_trivia();
-                if self.at(SyntaxKind::Whitespace)
-                    && matches!(
-                        self.tokens.get(self.pos + 1).map(|t| t.kind),
-                        Some(SyntaxKind::Comment | SyntaxKind::Newline) | None
-                    )
-                {
-                    self.bump();
-                    continue;
-                }
-                break;
-            }
+            // its column is the first token's, not 0.
             self.bump_line_indent();
+            if !self.anchor_names_key() {
+                self.eat_anchor();
+                // `&x` on a line of its own: the root node follows it.
+                if self.at(SyntaxKind::Newline) || self.at(SyntaxKind::Comment) {
+                    self.eat_leading_lines();
+                    self.bump_line_indent();
+                    self.refuse_second_anchor();
+                    inline = false;
+                }
+            }
             let root_indent = self.current_indent();
-            self.eat_anchor();
+            let is_key = self.anchor_names_key()
+                || matches!(
+                    self.current_kind(),
+                    Some(
+                        SyntaxKind::PlainScalar
+                            | SyntaxKind::SingleQuotedScalar
+                            | SyntaxKind::DoubleQuotedScalar
+                    )
+                ) && self.peek_colon_after_scalar();
+            if inline && (is_key || self.at(SyntaxKind::Dash)) {
+                self.refuse_inline_block_collection();
+            }
+            self.flow_root = self.at(SyntaxKind::LBracket) || self.at(SyntaxKind::LBrace);
             match self.current_kind() {
                 Some(SyntaxKind::Dash) => self.parse_block_sequence(root_indent),
                 Some(SyntaxKind::LBracket) => self.parse_flow_sequence(),
@@ -1369,26 +1563,24 @@ impl<'src> Parser<'src> {
                 Some(SyntaxKind::Alias) => self.bump(),
                 // A root block scalar (`--- |`); it used to be read as a
                 // mapping key and refused (#1259).
-                Some(SyntaxKind::Pipe | SyntaxKind::Gt) => self.parse_block_scalar(0),
+                Some(SyntaxKind::Pipe | SyntaxKind::Gt) => self.parse_root_block_scalar(),
                 Some(
                     SyntaxKind::PlainScalar
                     | SyntaxKind::SingleQuotedScalar
                     | SyntaxKind::DoubleQuotedScalar,
                 ) if !self.peek_colon_after_scalar() => self.parse_next_line_scalar(None),
+                // An anchor that names an empty node: `&x`.
+                None | Some(SyntaxKind::DocumentEnd | SyntaxKind::DirectiveMarker) => {}
                 _ => self.parse_block_mapping(root_indent),
             }
+        }
+        if !self.at_eof() {
             // Anything left but trivia and markers is content the root node
             // did not take, and reading it as trivia would drop it silently.
-            self.eat_trivia();
-            if self.at(SyntaxKind::Whitespace) {
-                self.bump();
-            }
+            self.eat_leading_lines();
             if self.at(SyntaxKind::DocumentEnd) {
                 self.bump();
-                self.eat_trivia();
-                if self.at(SyntaxKind::Whitespace) {
-                    self.bump();
-                }
+                self.eat_leading_lines();
             }
             if !self.at_eof() && !self.at(SyntaxKind::DirectiveMarker) {
                 self.errors.push(ParseError {
@@ -1505,6 +1697,12 @@ impl<'src> Parser<'src> {
                     first_key = false;
                     self.parse_mapping_entry(indent);
                 }
+                Some(SyntaxKind::Anchor)
+                    if (first_key || indent == min_indent) && self.anchor_names_key() =>
+                {
+                    first_key = false;
+                    self.parse_mapping_entry(indent);
+                }
                 // A key indented past its mapping's column, at a column no
                 // enclosing block uses: `a:` / `  b: 1` / ` c: 2`. It used to
                 // end the inner mapping and join an outer one, so `c` moved
@@ -1565,6 +1763,8 @@ impl<'src> Parser<'src> {
         // §7.4.2, ns-s-implicit-yaml-key / c-s-implicit-json-key): a quoted
         // key that spans lines was read with its break folded (#1258). In a
         // flow mapping a JSON-like key may span lines; that parser is separate.
+        self.builder.start_node(SyntaxKind::Key.into());
+        self.eat_anchor();
         if let Some(t) = self.tokens.get(self.pos) {
             if t.text.contains(['\n', '\r']) {
                 self.errors.push(ParseError {
@@ -1574,7 +1774,6 @@ impl<'src> Parser<'src> {
                 });
             }
         }
-        self.builder.start_node(SyntaxKind::Key.into());
         self.bump(); // consume the key scalar
         self.builder.finish_node();
 
@@ -1594,6 +1793,7 @@ impl<'src> Parser<'src> {
         // Value
         self.eat_spaces();
         self.builder.start_node(SyntaxKind::Value.into());
+        let anchored = self.at(SyntaxKind::Anchor);
         self.eat_anchor();
 
         match self.current_kind() {
@@ -1617,11 +1817,7 @@ impl<'src> Parser<'src> {
                 | SyntaxKind::DoubleQuotedScalar
                 | SyntaxKind::Alias,
             ) => {
-                let quoted = matches!(
-                    self.current_kind(),
-                    Some(SyntaxKind::SingleQuotedScalar | SyntaxKind::DoubleQuotedScalar)
-                );
-                self.check_after_quoted();
+                let quoted = self.check_after_quoted();
                 // Consume all tokens on this line as part of the value
                 while !self.at_eof()
                     && !self.at(SyntaxKind::Newline)
@@ -1641,6 +1837,7 @@ impl<'src> Parser<'src> {
                         break;
                     }
                     self.check_comment_before_continuation();
+                    self.check_quotes_on_continuation();
                     if quoted {
                         self.check_line_after_quoted();
                     }
@@ -1683,23 +1880,11 @@ impl<'src> Parser<'src> {
                         // A value on the line after its key can be any node,
                         // not only a nested mapping (REQ-346): rivet.yaml's own
                         // `trace-exempt-artifacts:` is a flow sequence written
-                        // there, under comment lines. Reading it as a mapping
-                        // failed with "expected mapping key, found LBracket".
-                        match self.current_kind() {
-                            Some(SyntaxKind::LBracket) => self.parse_flow_sequence(),
-                            Some(SyntaxKind::LBrace) => self.parse_flow_mapping(),
-                            Some(SyntaxKind::Pipe | SyntaxKind::Gt) => {
-                                self.parse_block_scalar(entry_indent);
-                            }
-                            Some(
-                                SyntaxKind::PlainScalar
-                                | SyntaxKind::SingleQuotedScalar
-                                | SyntaxKind::DoubleQuotedScalar,
-                            ) if !self.peek_colon_after_scalar() => {
-                                self.parse_next_line_scalar(Some(entry_indent));
-                            }
-                            _ => self.parse_block_mapping(child_indent),
+                        // there, under comment lines.
+                        if anchored {
+                            self.refuse_second_anchor();
                         }
+                        self.parse_next_line_node(entry_indent);
                     }
                     // Else: empty value.
                 }
@@ -1739,11 +1924,39 @@ impl<'src> Parser<'src> {
             if !self.at(SyntaxKind::Dash) {
                 break;
             }
+            // `- - a` / ` - b`: the dash is at no open sequence's column. It
+            // was taken as an item of this one.
+            if indent > min_indent {
+                self.errors.push(ParseError {
+                    offset: self.byte_offset,
+                    message: format!(
+                        "this `-` starts at column {indent}, but its sequence's items start at \
+                         column {min_indent}: indentation must match an item above it"
+                    ),
+                });
+            }
 
             self.builder.start_node(SyntaxKind::SequenceItem.into());
             self.bump(); // consume `-`
+            // `-<tab>- a`: the inner item is indented, and a tab cannot.
+            if self
+                .current()
+                .is_some_and(|t| t.kind == SyntaxKind::Whitespace && t.text.contains('\t'))
+                && self.tokens.get(self.pos + 1).map(|t| t.kind) == Some(SyntaxKind::Dash)
+            {
+                self.errors.push(ParseError {
+                    offset: self.byte_offset,
+                    message:
+                        "a tab in indentation: YAML indents with spaces only (YAML 1.2 \u{a7}6.1)"
+                            .into(),
+                });
+            }
             self.eat_spaces();
-            self.eat_anchor();
+            let mut anchored = false;
+            if !self.anchor_names_key() {
+                anchored = self.at(SyntaxKind::Anchor);
+                self.eat_anchor();
+            }
 
             // Item value
             match self.current_kind() {
@@ -1766,6 +1979,9 @@ impl<'src> Parser<'src> {
                         self.bump();
                     }
                 }
+                Some(SyntaxKind::Anchor) if self.anchor_names_key() => {
+                    self.parse_block_mapping(self.current_indent());
+                }
                 // `- - p` then `  - q`: a sequence nested in the item, at the
                 // inner dash's column. Without this arm the item read as null
                 // and the nested items became siblings (REQ-346).
@@ -1787,11 +2003,7 @@ impl<'src> Parser<'src> {
                         self.parse_block_mapping(self.current_indent());
                         let _ = item_indent;
                     } else {
-                        let quoted = matches!(
-                            self.current_kind(),
-                            Some(SyntaxKind::SingleQuotedScalar | SyntaxKind::DoubleQuotedScalar)
-                        );
-                        self.check_after_quoted();
+                        let quoted = self.check_after_quoted();
                         // Consume all tokens on this line (handles commas in values)
                         while !self.at_eof()
                             && !self.at(SyntaxKind::Newline)
@@ -1817,6 +2029,7 @@ impl<'src> Parser<'src> {
                                 break;
                             }
                             self.check_comment_before_continuation();
+                            self.check_quotes_on_continuation();
                             if quoted {
                                 self.check_line_after_quoted();
                             }
@@ -1844,11 +2057,10 @@ impl<'src> Parser<'src> {
                     if !self.at_eof() {
                         let child_indent = self.current_indent();
                         if child_indent > indent {
-                            if self.at(SyntaxKind::Dash) {
-                                self.parse_block_sequence(child_indent);
-                            } else {
-                                self.parse_block_mapping(child_indent);
+                            if anchored {
+                                self.refuse_second_anchor();
                             }
+                            self.parse_next_line_node(indent);
                         }
                     }
                 }
@@ -1881,8 +2093,27 @@ impl<'src> Parser<'src> {
         let mut anchored: Option<rowan::Checkpoint> = None;
         loop {
             self.eat_flow_trivia();
+            if anchored.is_some()
+                && matches!(
+                    self.current_kind(),
+                    Some(SyntaxKind::RBracket | SyntaxKind::Comma)
+                )
+            {
+                // `[e, &x]` read as `[e]`.
+                self.errors.push(ParseError {
+                    offset: self.byte_offset,
+                    message: "an anchor in a flow sequence must be followed by the item it names"
+                        .into(),
+                });
+            }
             if self.at_eof() || self.at(SyntaxKind::RBracket) {
                 break;
+            }
+            if anchored.is_some() {
+                self.refuse_anchored_alias();
+                if self.at(SyntaxKind::Anchor) {
+                    self.refuse_two_anchors();
+                }
             }
             let checkpoint = anchored.take().unwrap_or_else(|| self.builder.checkpoint());
             let (key_offset, earlier) = (self.byte_offset, item_started);
@@ -1934,9 +2165,25 @@ impl<'src> Parser<'src> {
                     folds = false;
                 }
             }
+            let after = self.pos;
             self.eat_flow_trivia();
             let closes = self.at_eof() || self.at(SyntaxKind::RBracket);
             let folded = folds && self.at(SyntaxKind::PlainScalar);
+            if folded {
+                self.refuse_tab_before_continuation(after);
+            }
+            if folded
+                && self.tokens[after..self.pos]
+                    .iter()
+                    .any(|t| t.kind == SyntaxKind::Comment)
+            {
+                self.errors.push(ParseError {
+                    offset: self.byte_offset,
+                    message: "a comment ends a plain scalar, so this line cannot continue the \
+                              item above it (YAML 1.2 §6.6)"
+                        .into(),
+                });
+            }
             if self.at(SyntaxKind::Comma) {
                 self.bump();
                 item_started = false;
@@ -2010,15 +2257,17 @@ impl<'src> Parser<'src> {
         match self.current_kind() {
             Some(SyntaxKind::LBrace) => self.parse_flow_mapping(),
             Some(SyntaxKind::LBracket) => self.parse_flow_sequence(),
-            // A quoted value ends at its closing quote: text after it is the
+            // A quoted value or an alias ends where it does: text after it is the
             // sequence's to judge, never silently part of this value.
-            Some(SyntaxKind::SingleQuotedScalar | SyntaxKind::DoubleQuotedScalar) => self.bump(),
+            Some(
+                SyntaxKind::SingleQuotedScalar | SyntaxKind::DoubleQuotedScalar | SyntaxKind::Alias,
+            ) => self.bump(),
             _ => {
-                let plain = self.at(SyntaxKind::PlainScalar);
+                let plain = self.check_flow_value_start();
                 loop {
                     while !self.at_eof()
                         && !self.at(SyntaxKind::Comma)
-                        && !self.at(SyntaxKind::RBracket)
+                        && !self.at_flow_bracket()
                         && !self.at(SyntaxKind::Newline)
                         && !self.at(SyntaxKind::Comment)
                     {
@@ -2027,9 +2276,11 @@ impl<'src> Parser<'src> {
                     if !(plain && self.at(SyntaxKind::Newline) && self.flow_plain_continues()) {
                         break;
                     }
+                    let from = self.pos;
                     while self.at(SyntaxKind::Newline) || self.at(SyntaxKind::Whitespace) {
                         self.bump();
                     }
+                    self.refuse_tab_before_continuation(from);
                 }
             }
         }
@@ -2070,11 +2321,6 @@ impl<'src> Parser<'src> {
             if self.at_eof() || self.at(SyntaxKind::RBrace) {
                 break;
             }
-            if self.at(SyntaxKind::Comma) {
-                self.bump();
-                continue;
-            }
-
             match self.current_kind() {
                 Some(
                     SyntaxKind::PlainScalar
@@ -2085,10 +2331,12 @@ impl<'src> Parser<'src> {
                     self.parse_flow_mapping_entry();
                     self.eat_flow_trivia();
                     // `{a: "q" b}` dropped `b` (#1380). An entry that already
-                    // failed has said what is wrong.
-                    if self.errors.len() == before
+                    // failed has said what is wrong. One `,` ends an entry; a
+                    // second one is an entry that is not there.
+                    if self.at(SyntaxKind::Comma) {
+                        self.bump();
+                    } else if self.errors.len() == before
                         && !self.at_eof()
-                        && !self.at(SyntaxKind::Comma)
                         && !self.at(SyntaxKind::RBrace)
                     {
                         self.errors.push(ParseError {
@@ -2131,9 +2379,19 @@ impl<'src> Parser<'src> {
         self.builder.finish_node();
 
         self.eat_spaces();
+        let ends = self.tokens[self.pos..]
+            .iter()
+            .map(|t| t.kind)
+            .find(|k| {
+                !matches!(
+                    k,
+                    SyntaxKind::Whitespace | SyntaxKind::Newline | SyntaxKind::Comment
+                )
+            })
+            .is_some_and(|k| matches!(k, SyntaxKind::Comma | SyntaxKind::RBrace));
         if self.at(SyntaxKind::Colon) {
             self.bump();
-        } else if self.at(SyntaxKind::Comma) || self.at(SyntaxKind::RBrace) {
+        } else if ends {
             // `{a, b}`: a key with no value, which YAML reads as null.
             self.builder.finish_node();
             return;
@@ -2159,18 +2417,20 @@ impl<'src> Parser<'src> {
         match self.current_kind() {
             Some(SyntaxKind::LBrace) => self.parse_flow_mapping(),
             Some(SyntaxKind::LBracket) => self.parse_flow_sequence(),
-            // A quoted value ends at its closing quote: text after it is the
+            // A quoted value or an alias ends where it does: text after it is the
             // mapping's to judge, never silently part of this value.
-            Some(SyntaxKind::SingleQuotedScalar | SyntaxKind::DoubleQuotedScalar) => self.bump(),
+            Some(
+                SyntaxKind::SingleQuotedScalar | SyntaxKind::DoubleQuotedScalar | SyntaxKind::Alias,
+            ) => self.bump(),
             _ => {
-                let plain = self.at(SyntaxKind::PlainScalar);
+                let plain = self.check_flow_value_start();
                 // Everything up to the entry boundary. Nested braces/brackets
                 // are handled above, so a bare `}` or `,` here really does end
                 // the entry.
                 loop {
                     while !self.at_eof()
                         && !self.at(SyntaxKind::Comma)
-                        && !self.at(SyntaxKind::RBrace)
+                        && !self.at_flow_bracket()
                         && !self.at(SyntaxKind::Newline)
                         && !self.at(SyntaxKind::Comment)
                     {
@@ -2183,15 +2443,59 @@ impl<'src> Parser<'src> {
                     if !(plain && self.at(SyntaxKind::Newline) && self.flow_plain_continues()) {
                         break;
                     }
+                    let from = self.pos;
                     while self.at(SyntaxKind::Newline) || self.at(SyntaxKind::Whitespace) {
                         self.bump();
                     }
+                    self.refuse_tab_before_continuation(from);
                 }
             }
         }
         self.builder.finish_node(); // Value
 
         self.builder.finish_node(); // MappingEntry
+    }
+
+    /// At one of `[` `]` `{` `}`, which end a plain scalar in a flow
+    /// collection.
+    fn at_flow_bracket(&self) -> bool {
+        matches!(
+            self.current_kind(),
+            Some(
+                SyntaxKind::LBracket
+                    | SyntaxKind::RBracket
+                    | SyntaxKind::LBrace
+                    | SyntaxKind::RBrace
+            )
+        )
+    }
+
+    /// At the start of a flow value that is no collection, quoted scalar or
+    /// alias. A block indicator cannot start one: `{a: >b}` and `{a: - b}`
+    /// read as `b`. Returns whether a plain scalar starts here.
+    fn check_flow_value_start(&mut self) -> bool {
+        if matches!(
+            self.current_kind(),
+            Some(
+                SyntaxKind::Pipe
+                    | SyntaxKind::Gt
+                    | SyntaxKind::Dash
+                    | SyntaxKind::Colon
+                    | SyntaxKind::DirectiveMarker
+                    | SyntaxKind::DocumentEnd
+            )
+        ) {
+            self.errors.push(ParseError {
+                offset: self.byte_offset,
+                message: "a value in a flow collection cannot start with a block indicator: \
+                          quote it"
+                    .into(),
+            });
+        }
+        if self.at(SyntaxKind::Anchor) {
+            self.refuse_two_anchors();
+        }
+        self.at(SyntaxKind::PlainScalar)
     }
 
     /// At a Newline inside a flow mapping value: is the next non-blank line
@@ -2223,11 +2527,7 @@ impl<'src> Parser<'src> {
     /// A scalar that starts on the line after its key: the line, then any
     /// continuation lines indented deeper than the key.
     fn parse_next_line_scalar(&mut self, entry_indent: Option<usize>) {
-        let quoted = matches!(
-            self.current_kind(),
-            Some(SyntaxKind::SingleQuotedScalar | SyntaxKind::DoubleQuotedScalar)
-        );
-        self.check_after_quoted();
+        let quoted = self.check_after_quoted();
         loop {
             while !self.at_eof() && !self.at(SyntaxKind::Newline) && !self.at(SyntaxKind::Comment) {
                 self.bump();
@@ -2239,6 +2539,7 @@ impl<'src> Parser<'src> {
                 break;
             }
             self.check_comment_before_continuation();
+            self.check_quotes_on_continuation();
             if quoted {
                 self.check_line_after_quoted();
             }
@@ -2267,10 +2568,39 @@ impl<'src> Parser<'src> {
                 .sum::<usize>();
         self.errors.push(ParseError {
             offset,
-            message: "a quoted value ends at its closing quote, so this line cannot \
-                      continue it: put the text inside the quotes"
+            message: "a quoted value ends at its closing quote, and an alias at its name, so this \
+                      line cannot continue it: put the text inside the quotes"
                 .into(),
         });
+    }
+
+    /// At the Newline before a plain-scalar continuation line. A quote in a
+    /// plain scalar is text and quotes nothing, so a ` #` after it starts a
+    /// comment and cuts the value there. The lexer takes the quotes for a
+    /// scalar and kept the ` #`: other parsers read less, so refuse it.
+    fn check_quotes_on_continuation(&mut self) {
+        let mut offset = self.byte_offset;
+        let mut content = false;
+        for t in &self.tokens[self.pos..] {
+            match t.kind {
+                SyntaxKind::Newline if content => return,
+                SyntaxKind::Newline | SyntaxKind::Whitespace => {}
+                SyntaxKind::Comment => return,
+                SyntaxKind::SingleQuotedScalar | SyntaxKind::DoubleQuotedScalar
+                    if [" #", "\t#", "\n#"].iter().any(|h| t.text.contains(h)) =>
+                {
+                    self.errors.push(ParseError {
+                        offset,
+                        message: "a quote inside a plain scalar quotes nothing, so the `#` after \
+                                  it starts a comment: quote the whole value"
+                            .into(),
+                    });
+                    return;
+                }
+                _ => content = true,
+            }
+            offset += t.text.len();
+        }
     }
 
     /// At the Newline before a continuation line: past every blank line, to
@@ -2300,6 +2630,62 @@ impl<'src> Parser<'src> {
         });
     }
 
+    /// The document is one block scalar. YAML lets its text start at column 0
+    /// (§8.1.1.1); this parser wants it indented, and reports such text. A
+    /// line starting with `#` was taken for a comment, and the text dropped.
+    fn parse_root_block_scalar(&mut self) {
+        let start = self.byte_offset;
+        self.parse_block_scalar(0);
+        let body = self.source_bytes[start..self.byte_offset]
+            .iter()
+            .position(|b| *b == b'\n')
+            .map_or(self.byte_offset, |i| start + i);
+        let empty = self.source_bytes[body..self.byte_offset]
+            .iter()
+            .all(u8::is_ascii_whitespace);
+        if empty && self.at(SyntaxKind::Comment) {
+            self.errors.push(ParseError {
+                offset: self.byte_offset,
+                message: "indent the text of a top-level block scalar: at column 0 this line \
+                          reads as a comment here and as text in YAML (§8.1.1.1)"
+                    .into(),
+            });
+        }
+    }
+
+    /// Without an indentation digit, the first line of text sets a block
+    /// scalar's column, and a blank line before it may not hold more spaces
+    /// (YAML 1.2 §8.1.1.1). The text was dropped, or read as a comment.
+    fn refuse_deeper_leading_blank(&mut self, header: usize, parent: usize, column: usize) {
+        let body = self.byte_offset;
+        if self.source_bytes[header..body]
+            .iter()
+            .skip(1)
+            .take_while(|b| !b.is_ascii_whitespace())
+            .any(u8::is_ascii_digit)
+        {
+            return;
+        }
+        let mut at = body;
+        for line in self.source_bytes[body..].split_inclusive(|b| *b == b'\n') {
+            let spaces = line.iter().take_while(|b| **b == b' ').count();
+            if !matches!(line.get(spaces), None | Some(b'\n' | b'\r')) {
+                if spaces > parent && spaces < column {
+                    self.errors.push(ParseError {
+                        offset: at + spaces,
+                        message:
+                            "a blank line above this one is indented deeper, so the column of \
+                                  the block scalar's text is unclear: remove its spaces (YAML 1.2 \
+                                  §8.1.1.1)"
+                                .into(),
+                    });
+                }
+                return;
+            }
+            at += line.len();
+        }
+    }
+
     /// A block scalar (`|` or `>`). Its content indentation is the explicit
     /// indicator added to `parent_indent` (the enclosing collection's column),
     /// or else, as libyaml scans it, the largest of: the spaces on leading
@@ -2312,14 +2698,21 @@ impl<'src> Parser<'src> {
         let header_offset = self.byte_offset;
         self.bump(); // consume `|` or `>`
 
-        // Optional chomp/keep indicator and width on the same line
-        self.eat_spaces();
+        // Optional chomp/keep indicator and width, directly after it
         if matches!(
             self.current_kind(),
             Some(SyntaxKind::PlainScalar | SyntaxKind::Dash)
         ) {
             let header = self.tokens[self.pos].text;
-            if !valid_block_header(header) {
+            if header.starts_with('#') {
+                // `|#c` is not a comment: one needs white space before it (#1258).
+                self.errors.push(ParseError {
+                    offset: self.byte_offset,
+                    message: "a comment after a block scalar header needs a space before it \
+                              (YAML 1.2 §6.6)"
+                        .into(),
+                });
+            } else if !valid_block_header(header) {
                 self.errors.push(ParseError {
                     offset: self.byte_offset,
                     message: format!(
@@ -2330,27 +2723,21 @@ impl<'src> Parser<'src> {
                 });
             }
             self.bump_as(SyntaxKind::PlainScalar); // chomp indicator like `|+`, `|-`, `|2`
-            // Up to a comment or the line's end: with the space left there,
-            // it counted as the text's first line, and `a: |+ # c` or `a: |-`
-            // with trailing spaces lost text.
-            if matches!(
-                self.tokens.get(self.pos + 1).map(|t| t.kind),
-                None | Some(SyntaxKind::Comment | SyntaxKind::Newline)
-            ) {
-                self.eat_spaces();
-            }
         }
+        self.eat_spaces();
         if self.at(SyntaxKind::Comment) {
-            // `|#c` is not a comment: one needs white space before it (#1258).
-            if self.tokens[self.pos - 1].kind != SyntaxKind::Whitespace {
-                self.errors.push(ParseError {
-                    offset: self.byte_offset,
-                    message: "a comment after a block scalar header needs a space before it \
-                              (YAML 1.2 §6.6)"
-                        .into(),
-                });
-            }
             self.bump();
+        } else if !self.at_eof() && !self.at(SyntaxKind::Newline) {
+            // `>- some text` read as an empty scalar.
+            self.errors.push(ParseError {
+                offset: self.byte_offset,
+                message: "invalid block scalar header: the text starts on the line after \
+                          `|` or `>` (YAML 1.2 §8.1.1)"
+                    .into(),
+            });
+            while !self.at_eof() && !self.at(SyntaxKind::Newline) {
+                self.bump();
+            }
         }
 
         // Consume newline after header
@@ -2364,6 +2751,7 @@ impl<'src> Parser<'src> {
             self.byte_offset,
             parent_indent,
         );
+        self.refuse_deeper_leading_blank(header_offset, parent_indent, content_indent);
 
         loop {
             if self.at_eof() {
@@ -2441,7 +2829,8 @@ impl<'src> Parser<'src> {
 
         // Measure indent
         if la < self.tokens.len() && self.tokens[la].kind == SyntaxKind::Whitespace {
-            line_indent = self.tokens[la].text.len();
+            let indent = self.tokens[la].text;
+            line_indent = indent.len() - indent.trim_start_matches(' ').len();
             la += 1;
         }
 
@@ -2532,26 +2921,30 @@ impl<'src> Parser<'src> {
         }
     }
 
-    /// At the first token of a block scalar value: a quoted scalar must end
-    /// the value, so only spaces, a comment or the line end may follow it.
-    /// `k: 'abc' def` used to read as `abc` and drop the rest (#1246).
-    fn check_after_quoted(&mut self) {
-        if !matches!(
-            self.current_kind(),
-            Some(SyntaxKind::SingleQuotedScalar | SyntaxKind::DoubleQuotedScalar)
-        ) {
-            return;
-        }
+    /// At the first token of a block scalar value: a quoted scalar or an
+    /// alias must end the value, so only spaces, a comment or the line end may
+    /// follow it. `k: 'abc' def` used to read as `abc` and drop the rest
+    /// (#1246), and so did `k: *x def`. Returns whether it was such a value.
+    fn check_after_quoted(&mut self) -> bool {
+        let message = match self.current_kind() {
+            Some(SyntaxKind::SingleQuotedScalar | SyntaxKind::DoubleQuotedScalar) => {
+                "text after a closing quote: a quoted value must end the line \
+                 (quote the whole value, or use '' for a quote inside single quotes)"
+            }
+            Some(SyntaxKind::Alias) => {
+                "text after an alias: an alias is the whole value and must end the line"
+            }
+            _ => return false,
+        };
         self.bump();
         self.eat_spaces();
         if !self.at_eof() && !self.at(SyntaxKind::Newline) && !self.at(SyntaxKind::Comment) {
             self.errors.push(ParseError {
                 offset: self.byte_offset,
-                message: "text after a closing quote: a quoted value must end the line \
-                          (quote the whole value, or use '' for a quote inside single quotes)"
-                    .into(),
+                message: message.into(),
             });
         }
+        true
     }
 
     /// Look ahead to see if there's a colon after the current scalar on the same line.
@@ -2981,8 +3374,8 @@ artifacts:
         assert!(errors.is_empty(), "should have no parse errors: {errors:?}");
         assert_eq!(
             count_kind(&root, SyntaxKind::SequenceItem),
-            34,
-            "should have 34 sequence items (22 hazards + 12 sub-hazards)"
+            36,
+            "should have 36 sequence items (24 hazards + 12 sub-hazards)"
         );
     }
 
@@ -3715,6 +4108,9 @@ artifacts:
             "a:\n\tb : 1\n",
             // a sequence item whose value starts on the next line
             "-\n\tb: 1\n",
+            // a scalar below a key needs one space at least (§8.2.1); this was
+            // read as `bar`, which saphyr and libyaml refuse
+            "foo:\n\tbar\n",
         ] {
             let errs = errors_of(src);
             assert!(
@@ -3732,10 +4128,11 @@ artifacts:
             "a: 1\n\t# a comment indented with a tab\nb: 2\n",
             "a: [1,\n\t2]\n",
             "a: x\ty\n",
-            // tab before a flow collection or a next-line scalar is separation
+            // a tab before a root flow collection, or after the spaces that
+            // indent a next-line scalar, is separation (6CA3, DK95/00)
             "\t[\n\t]\n",
             "\t{}\n",
-            "foo:\n\tbar\n",
+            "foo:\n \tbar\n",
         ] {
             assert_eq!(errors_of(src), Vec::<String>::new(), "{src:?}");
         }
@@ -4221,6 +4618,7 @@ artifacts:
             (format!("k: \"a\"\n{blank}  b\n"), true),
             ("\"a\": ".repeat(n), true),
             (format!("k: |\n  t\n{}", "  \"\n".repeat(n)), false),
+            (format!("- 1\n{}", "&a |\n".repeat(n)), true),
             (format!("[{}", "- a: |\n  b\n\"\\\n".repeat(n / 4)), true),
         ] {
             let started = std::time::Instant::now();
@@ -4251,6 +4649,7 @@ artifacts:
             ("- {a: b} ".repeat(8_000), None),
             (floats, Some(20_000)),
             ("- a\r".repeat(60_000), None),
+            ("\"a\"\r".repeat(60_000), None),
             (format!("k: |\r{}", "  a\r".repeat(60_000)), None),
             (format!("k: |\r{}", "\r".repeat(100_000)), None),
             (format!("{}b: 1\n] x\n", "\"a\r".repeat(60_000)), None),
@@ -4507,7 +4906,9 @@ artifacts:
         }
         // Not text.
         assert_eq!(comments("a: x #c\n"), 1);
-        assert_eq!(comments("a: 'x'#c\n"), 1);
+        // After a finished value a `#` with no space before it is an error.
+        assert_eq!(comments("a: 'x'#c\n"), 0);
+        assert!(!errors_of("a: 'x'#c\n").is_empty());
         // `b,c` is one scalar outside a collection and three tokens inside.
         let plain = |src: &str, text: &str| {
             let tokens = last(src);
@@ -4529,6 +4930,60 @@ artifacts:
         ] {
             plain(&format!("a: {flow}\n"), "b");
             plain(&format!("a: {flow}\n"), "c");
+        }
+    }
+
+    // rivet: verifies REQ-346
+    #[test]
+    fn yaml_that_was_read_although_the_spec_forbids_it() {
+        for (src, says) in [
+            ("--- a: 1\nb: 2\n", "line of its own"),
+            ("--- - a\n", "line of its own"),
+            ("--- &x a: b\n", "line of its own"),
+            ("&x - a\n", "line of its own"),
+            ("- &x - a\n", "line of its own"),
+            ("- - &x - a\n", "line of its own"),
+            ("a:\n- &x - b\n", "line of its own"),
+            ("a:\n  &x - b\n", "line of its own"),
+            ("a: [\n\tb\n\tc]\n", "a tab cannot indent"),
+            ("a: {k: b\n\tc}\n", "a tab cannot indent"),
+            ("a: [k: b\n\tc]\n", "a tab cannot indent"),
+            ("a: &x 1\nb: &y *x\n", "an alias cannot have an anchor"),
+            ("- &x 1\n- &y *x\n", "an alias cannot have an anchor"),
+            ("[&x 1, &y *x]\n", "an alias cannot have an anchor"),
+            ("[&x &y a]\n", "a node takes one anchor"),
+            ("[&x &y {a: 1}]\n", "a node takes one anchor"),
+            ("{a: &x &y 1}\n", "anchor"),
+            ("a: &x &y 1\n", "Anchor"),
+            ("- &x &y 1\n", "Anchor"),
+            ("{a: &x 1, b: &y *x}\n", "an alias cannot have an anchor"),
+            ("a: >\n \n  \n   \n # c\n", "a blank line above this one"),
+            ("a: |\n   \n  text\n", "a blank line above this one"),
+        ] {
+            let errors = errors_of(src);
+            assert!(
+                errors.iter().any(|e| e.contains(says)),
+                "{src:?}: {errors:?}"
+            );
+        }
+        for src in [
+            "---\na: 1\n",
+            "--- # c\na: 1\n",
+            "--- text\n",
+            "--- [a]\n",
+            "--- &x\na: 1\n",
+            "&x\n- a\n",
+            "&x a: 1\n",
+            "- &x\n  - a\n",
+            "a: [\n\tb,\n\tc]\n",
+            "a: [b\n  \tc]\n",
+            "[b\n\tc]\n",
+            "a: |\n\n  \n  text\n",
+            "a: |2\n    \n  text\n",
+            "a: |\n    \nb: 1\n",
+        ] {
+            let errors = errors_of(src);
+            assert!(errors.is_empty(), "{src:?}: {errors:?}");
         }
     }
 }

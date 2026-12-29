@@ -44,8 +44,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::entry_lines::{Entries, Plan};
 use crate::error::Error;
 use crate::schema::Schema;
+use crate::yaml_edit;
 
 // ── Recipe shape ────────────────────────────────────────────────────────
 
@@ -583,10 +585,11 @@ pub fn diff_artifacts(
 /// mechanical / decidable changes and ignores conflicts (they're left
 /// for the conflict-marker path).
 ///
-/// We work at the parsed `rivet_yaml::Value` level rather than CST
-/// editing for simplicity and because Phase 1 explicitly does not
-/// preserve formatting (snapshots cover the rollback story). The result
-/// is canonical-formatted YAML via `rivet_yaml::to_string`.
+/// The planned changes are made in the lines of the file. The rest stays as it
+/// is written, with its comments. Before the text is returned it is compared
+/// with the old one twice: by the place of each text in the lines, and by what
+/// the parser reads. If either finds another change than the planned ones, the
+/// error names the artifact and what is in the way.
 pub fn apply_to_file(
     original: &str,
     file_changes: &[&PlannedChange],
@@ -657,10 +660,13 @@ pub fn apply_to_file(
         }
     }
 
+    let mut plans: Vec<(String, Plan)> = Vec::new();
     for artifact in artifacts.iter_mut() {
         let Some(map) = artifact.as_mapping_mut() else {
+            plans.push(Default::default());
             continue;
         };
+        let mut plan = Plan::default();
 
         let id = map
             .get(rivet_yaml::Value::String("id".into()))
@@ -676,6 +682,7 @@ pub fn apply_to_file(
 
         if let Some(t) = current_type.as_deref() {
             if let Some(tr) = type_map.get(t) {
+                plan.kind = (tr.from != tr.to).then(|| (tr.from.clone(), tr.to.clone()));
                 map.insert(
                     rivet_yaml::Value::String("type".into()),
                     rivet_yaml::Value::String(tr.to.clone()),
@@ -696,6 +703,9 @@ pub fn apply_to_file(
                         .map(|s| s.to_string());
                     if let Some(t) = current_type.as_deref() {
                         if let Some(lr) = link_map.get(t) {
+                            if lr.from != lr.to {
+                                plan.links.insert(lr.from.clone(), lr.to.clone());
+                            }
                             link_map_val.insert(
                                 rivet_yaml::Value::String("type".into()),
                                 rivet_yaml::Value::String(lr.to.clone()),
@@ -712,14 +722,79 @@ pub fn apply_to_file(
         // `fields:` sub-mapping. We migrate both for compatibility
         // with both YAML conventions used in the codebase.
         if let Some(renames) = field_renames.get(&id) {
+            plan.renames = renames.clone();
             apply_field_renames(map, renames);
         }
         if let Some(drops) = field_drops.get(&id) {
+            let keep = |policy| matches!(policy, UnmappedFieldPolicy::KeepAsOrphan);
+            let drops_of = drops
+                .iter()
+                .map(|(field, policy)| (field.clone(), keep(*policy)));
+            plan.drops = drops_of.collect();
             apply_field_drops(map, drops);
         }
+        plans.push((id, plan));
     }
+    in_lines(original, &plans, &doc)
+}
 
-    rivet_yaml::to_string(&doc).map_err(Error::Yaml)
+/// `original` with the plans carried out, one for each entry. `want` is what the
+/// parser has to read then.
+fn in_lines(
+    original: &str,
+    plans: &[(String, Plan)],
+    want: &rivet_yaml::Value,
+) -> Result<String, Error> {
+    let refuse =
+        |id: &str, line: usize, why: &str| Err(Error::Schema(format!("{id} (line {line}): {why}")));
+    if plans.iter().all(|(_, plan)| plan.is_empty()) {
+        return Ok(original.to_string());
+    }
+    let entries = Entries::read(original).filter(|entries| entries.len() == plans.len());
+    let Some(mut entries) = entries else {
+        let mut lines = original.lines();
+        let at = lines.position(|line| line.contains("artifacts"));
+        return refuse(
+            "`artifacts:`",
+            at.unwrap_or(0) + 1,
+            "write the key at the left margin and each artifact on lines of its own, the first one with `- ` in front",
+        );
+    };
+    for (n, (id, plan)) in plans.iter().enumerate() {
+        if plan.is_empty() {
+            continue;
+        }
+        if let Err(why) = entries.migrate(n, plan) {
+            return refuse(id, entries.line(n), &why);
+        }
+    }
+    let new = entries.text();
+    let read: rivet_yaml::Value = match rivet_yaml::from_str(&new) {
+        Ok(read) => read,
+        Err(e) => {
+            let why = format!("it would not parse any more ({e}). Change this file by hand");
+            return refuse("the file", 1, &why);
+        }
+    };
+    if yaml_edit::same_value(&read, want) {
+        return Ok(new);
+    }
+    let list = |doc: &rivet_yaml::Value| -> Vec<rivet_yaml::Value> {
+        let list = doc.as_mapping().and_then(|m| m.get("artifacts"));
+        list.and_then(|v| v.as_sequence())
+            .cloned()
+            .unwrap_or_default()
+    };
+    let (read, want) = (list(&read), list(want));
+    let mut pairs = read.iter().zip(&want);
+    let other = pairs.position(|(a, b)| !yaml_edit::same_value(a, b));
+    let id = other.and_then(|n| plans.get(n));
+    refuse(
+        id.map_or("the file", |(id, _)| id.as_str()),
+        other.map_or(1, |n| entries.line(n)),
+        "in the way it is written, it cannot be changed by lines. Write its values without \
+         anchors, tabs and `|+`, or change this artifact by hand",
+    )
 }
 
 /// Like [`apply_to_file`], but tolerates conflict-class changes by
@@ -849,12 +924,8 @@ pub const CONFLICT_CLOSE: &str = ">>>>>>>";
 
 /// Render conflict markers for a single artifact field-value conflict.
 ///
-/// We don't surgically embed the markers into the existing YAML
-/// (that would require a YAML preserving editor we don't have); instead
-/// we replace the whole file with a hand-rolled YAML that preserves all
-/// other artifacts byte-faithfully, while the conflicted artifact is
-/// rewritten into a minimal form with the markers in place. The user
-/// edits the file, removes the markers, and runs `--continue`.
+/// Only the lines of the field change. The user edits the file, removes the
+/// markers, and runs `--continue`.
 ///
 /// Returns the new file content. The markers look like:
 ///
@@ -885,85 +956,23 @@ pub fn write_conflict_markers(
         ));
     };
 
-    let mut doc: rivet_yaml::Value = rivet_yaml::from_str(original).map_err(Error::Yaml)?;
-    let artifacts = doc
-        .as_mapping_mut()
-        .and_then(|m| m.get_mut("artifacts"))
-        .and_then(|v| v.as_sequence_mut())
-        .ok_or_else(|| Error::Schema("file has no `artifacts:` sequence".into()))?;
-
-    // Find the artifact by id and stamp a sentinel onto the field so
-    // the post-serialise pass can splice in the human-readable markers.
-    let sentinel = format!("__RIVET_CONFLICT_SENTINEL__{artifact_id}__{field}__");
-    let mut found = false;
-    for art in artifacts.iter_mut() {
-        let Some(map) = art.as_mapping_mut() else {
-            continue;
-        };
-        let id = map
-            .get(rivet_yaml::Value::String("id".into()))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .unwrap_or_default();
-        if id != artifact_id {
-            continue;
-        }
-        if let Some(fields) = map
-            .get_mut(rivet_yaml::Value::String("fields".into()))
-            .and_then(|v| v.as_mapping_mut())
-        {
-            fields.insert(
-                rivet_yaml::Value::String(field.clone()),
-                rivet_yaml::Value::String(sentinel.clone()),
-            );
-        }
-        found = true;
-        break;
-    }
-    if !found {
-        return Err(Error::Schema(format!(
-            "artifact {artifact_id} not found in file"
-        )));
-    }
-
-    let serialised = rivet_yaml::to_string(&doc).map_err(Error::Yaml)?;
-
-    // Splice the sentinel line out and replace it with a multi-line
-    // conflict block. We match on `<field>: <sentinel>` so we don't
-    // accidentally rewrite a different field. The indentation used for
-    // the body lines is two more spaces than the field-line indent.
-    let needle = format!("{field}: {sentinel}");
-    let replacement = render_conflict_block(
-        in_type,
-        field,
-        source_preset,
-        target_preset,
-        from_value,
-        target_constraint,
-    );
-
-    let mut out = String::with_capacity(serialised.len() + replacement.len());
-    let mut found_line = false;
-    for line in serialised.split_inclusive('\n') {
-        if !found_line && line.contains(&needle) {
-            found_line = true;
-            // preserve leading indent of the original line
-            let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
-            for body_line in replacement.lines() {
-                out.push_str(&indent);
-                out.push_str(body_line);
-                out.push('\n');
-            }
-        } else {
-            out.push_str(line);
-        }
-    }
-    if !found_line {
-        return Err(Error::Schema(
-            "internal: conflict sentinel was lost during serialisation".into(),
-        ));
-    }
-    Ok(out)
+    let refuse = |why: String| Error::Schema(format!("{artifact_id}: {why}"));
+    let mut entries = Entries::read(original).ok_or_else(|| {
+        refuse("the file has no `artifacts:` list with one entry per line".into())
+    })?;
+    let n = entries.find(artifact_id).map_err(refuse)?;
+    let block = |as_written: Option<&str>| {
+        render_conflict_block(
+            in_type,
+            field,
+            source_preset,
+            target_preset,
+            as_written.unwrap_or(from_value),
+            target_constraint,
+        )
+    };
+    entries.replace_field(n, field, block).map_err(refuse)?;
+    Ok(entries.text())
 }
 
 fn render_conflict_block(
@@ -1003,6 +1012,11 @@ pub fn scan_conflict_markers(content: &str) -> Vec<usize> {
     hits
 }
 
+/// The number of the line where the artifact `id` starts, for a message.
+pub fn line_of(content: &str, id: &str) -> usize {
+    Entries::read(content).map_or(1, |entries| entries.find(id).map_or(1, |n| entries.line(n)))
+}
+
 /// True if `content` contains any unresolved conflict markers.
 pub fn has_conflict_markers(content: &str) -> bool {
     !scan_conflict_markers(content).is_empty()
@@ -1026,58 +1040,20 @@ pub fn restore_artifact_from_snapshot(
     let proj_content = std::fs::read_to_string(&proj_path)
         .map_err(|e| Error::Io(format!("reading {}: {}", proj_path.display(), e)))?;
 
-    let mut proj_doc: rivet_yaml::Value =
-        rivet_yaml::from_str(&proj_content).map_err(Error::Yaml)?;
-    let snap_doc: rivet_yaml::Value = rivet_yaml::from_str(&snap_content).map_err(Error::Yaml)?;
-
-    // Find the snapshot version of this artifact.
-    let snap_artifact = snap_doc
-        .as_mapping()
-        .and_then(|m| m.get("artifacts"))
-        .and_then(|v| v.as_sequence())
-        .and_then(|seq| {
-            seq.iter().find(|a| {
-                a.as_mapping()
-                    .and_then(|m| m.get("id"))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s == artifact_id)
-                    .unwrap_or(false)
-            })
-        })
-        .cloned()
-        .ok_or_else(|| {
-            Error::Schema(format!(
-                "artifact {artifact_id} not in snapshot {}",
-                snap_path.display()
-            ))
-        })?;
-
-    // Replace (or insert) the artifact in the project doc.
-    let proj_artifacts = proj_doc
-        .as_mapping_mut()
-        .and_then(|m| m.get_mut("artifacts"))
-        .and_then(|v| v.as_sequence_mut())
-        .ok_or_else(|| Error::Schema(format!("no artifacts seq in {}", proj_path.display())))?;
-    let mut replaced = false;
-    for art in proj_artifacts.iter_mut() {
-        let id = art
-            .as_mapping()
-            .and_then(|m| m.get("id"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .unwrap_or_default();
-        if id == artifact_id {
-            *art = snap_artifact.clone();
-            replaced = true;
-            break;
-        }
-    }
-    if !replaced {
-        proj_artifacts.push(snap_artifact);
-    }
-
-    let new_content = rivet_yaml::to_string(&proj_doc).map_err(Error::Yaml)?;
-    std::fs::write(&proj_path, new_content)
+    // Only this artifact's lines go back. What was resolved in others stays.
+    let refuse = |why: String| {
+        Error::Schema(format!(
+            "{artifact_id} in {}: {why}. Nothing was changed",
+            proj_path.display()
+        ))
+    };
+    let lines = |text: &str| {
+        Entries::read(text).ok_or_else(|| refuse("the file has no `artifacts:` list".into()))
+    };
+    let mut entries = lines(&proj_content)?;
+    let old = lines(&snap_content)?;
+    entries.take_over(artifact_id, &old).map_err(refuse)?;
+    std::fs::write(&proj_path, entries.text())
         .map_err(|e| Error::Io(format!("writing {}: {}", proj_path.display(), e)))?;
     Ok(())
 }

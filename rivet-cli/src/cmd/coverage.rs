@@ -10,10 +10,11 @@ use rivet_core::store::Store;
 
 use crate::{
     Cli, ProjectContext, apply_baseline_scope, default_marker_scan_paths, load_result_store,
-    marker_verified_ids, resolve_variant_arg, validate_format,
+    marker_scan_paths, marker_verified_ids_in, resolve_variant_arg, validate_format,
 };
 
 /// Show traceability coverage report.
+#[allow(clippy::too_many_arguments)] // one parameter per CLI option
 pub(crate) fn cmd_coverage(
     cli: &Cli,
     sexpr_filter: Option<&str>,
@@ -22,13 +23,15 @@ pub(crate) fn cmd_coverage(
     baseline_name: Option<&str>,
     variant_arg: Option<&str>,
     strict_empty: bool,
+    scan_paths: &[PathBuf],
 ) -> Result<bool> {
     validate_format(format, &["text", "json"])?;
     let ctx = ProjectContext::load(cli)?;
     let mut store = apply_baseline_scope(ctx.store, baseline_name, &ctx.config);
     let schema = ctx.schema;
     // REQ-389: `verifies` source markers are verification evidence.
-    let markers = marker_verified_ids(&cli.project);
+    let markers =
+        marker_verified_ids_in(&cli.project, &marker_scan_paths(&cli.project, scan_paths));
     let mut graph = if baseline_name.is_some() {
         LinkGraph::build(&store, &schema)
     } else {
@@ -484,20 +487,7 @@ pub(crate) fn cmd_coverage_tests(cli: &Cli, format: &str, scan_paths: &[PathBuf]
 
     // Resolve scan paths: workspace-aware defaults shared with `rivet verify`
     // so the two agree on where markers live (#603).
-    let paths: Vec<PathBuf> = if scan_paths.is_empty() {
-        default_marker_scan_paths(&cli.project)
-    } else {
-        scan_paths
-            .iter()
-            .map(|p| {
-                if p.is_absolute() {
-                    p.clone()
-                } else {
-                    cli.project.join(p)
-                }
-            })
-            .collect()
-    };
+    let paths = marker_scan_paths(&cli.project, scan_paths);
 
     let patterns = test_scanner::default_patterns();
     let markers = test_scanner::scan_source_files_in_project(&cli.project, &paths, &patterns);

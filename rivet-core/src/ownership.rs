@@ -98,6 +98,12 @@ pub fn guard_write(
     mode: WriteMode,
     file_exists: bool,
 ) -> Result<(), Error> {
+    if let Some((root, sub)) = rivet_dir
+        .parent()
+        .and_then(|root| Some((root, target.strip_prefix(root).ok()?)))
+    {
+        crate::own_files::check_inside(root, sub)?;
+    }
     let ownership = classify(rivet_dir, target);
     match (ownership, mode) {
         // RivetOwned: scaffold + upgrade + resync OK, runtime rejected.

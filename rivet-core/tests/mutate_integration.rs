@@ -507,6 +507,25 @@ fn test_prefix_for_type_fallback_no_artifacts() {
     );
 }
 
+/// #1440: a fresh store gave `REQUIREMENT-001`, the schema's example `REQ-001`.
+// rivet: verifies REQ-031
+#[test]
+fn a_type_without_artifacts_takes_the_prefix_of_its_schema_example() {
+    let schema = load_schema_files(&["common", "dev"]);
+    let store = Store::new();
+    for (artifact_type, prefix) in [
+        ("requirement", "REQ"),
+        ("design-decision", "DD"),
+        ("verification", "VER"),
+        ("no-such-type", "NOSUCHTYPE"),
+    ] {
+        assert_eq!(
+            mutate::prefix_for_new_id(artifact_type, &store, &schema),
+            prefix
+        );
+    }
+}
+
 // ── Test: validate_modify rejects invalid field values ───────────────────
 
 // rivet: verifies REQ-031
@@ -629,7 +648,12 @@ fn test_append_artifact_to_file() {
         source_file: None,
     };
 
-    mutate::append_artifact_to_file(&artifact, &file_path).unwrap();
+    mutate::append_artifact_to_file(
+        &artifact,
+        &file_path,
+        &load_schema_files(&["common", "dev"]),
+    )
+    .unwrap();
 
     let content = std::fs::read_to_string(&file_path).unwrap();
     assert!(content.contains("REQ-001"));

@@ -21,17 +21,31 @@
 //! commit and sets `YAML_TEST_SUITE`. Without it the test says so and passes
 //! locally, but fails under CI, so it cannot skip there.
 //!
-//! The counts are ratchets: a change may raise `MATCHED`, `INVALID_REJECTED`
-//! or lower `INVALID_ACCEPTED`, and then the constant moves with it.
+//! The counts are ratchets: a change may raise `MATCHED` or
+//! `INVALID_REJECTED`, and then the constant moves with it. An invalid case
+//! that is accepted needs a line in `INVALID_ACCEPTED` that says why.
 
 use std::path::{Path, PathBuf};
 
 /// yaml-test-suite `data-2022-01-17`.
 pub const SUITE_COMMIT: &str = "6e6c296ae9c9d2d5c4134b4b64d01b29ac19ff6f";
 
-const MATCHED: usize = 170;
-const INVALID_REJECTED: usize = 75;
-const INVALID_ACCEPTED: usize = 19;
+const MATCHED: usize = 182;
+const INVALID_REJECTED: usize = 90;
+/// Invalid by YAML 1.2, read on purpose: libyaml reads each of these forms the
+/// same way, and no text is lost.
+const INVALID_ACCEPTED: [(&str, &str); 4] = [
+    ("9C9N", "a flow collection may close at its parent's column"),
+    (
+        "G5U8",
+        "`-` alone is text in a flow collection, `waitFor: [-]`",
+    ),
+    ("Y79Y/003", "a tab may indent an entry of a flow collection"),
+    (
+        "YJV2",
+        "`-` alone is text in a flow collection, `waitFor: [-]`",
+    ),
+];
 
 fn to_json(v: &rivet_yaml::Value) -> serde_json::Value {
     use rivet_yaml::Value as Y;
@@ -93,6 +107,7 @@ fn cases(root: &Path) -> Vec<PathBuf> {
 }
 
 // rivet: verifies REQ-346
+// rivet: verifies FEAT-142
 #[test]
 fn rivet_yaml_is_never_silently_wrong_on_the_yaml_test_suite() {
     let Ok(root) = std::env::var("YAML_TEST_SUITE") else {
@@ -158,10 +173,7 @@ fn rivet_yaml_is_never_silently_wrong_on_the_yaml_test_suite() {
         rejected >= INVALID_REJECTED,
         "rejected {rejected} < recorded {INVALID_REJECTED}"
     );
-    assert!(
-        accepted.len() <= INVALID_ACCEPTED,
-        "invalid accepted {} > recorded {INVALID_ACCEPTED}: {}",
-        accepted.len(),
-        accepted.join(", ")
-    );
+    let recorded: Vec<_> = INVALID_ACCEPTED.iter().map(|(id, _)| *id).collect();
+    accepted.sort_unstable();
+    assert_eq!(accepted, recorded, "invalid cases that are accepted");
 }

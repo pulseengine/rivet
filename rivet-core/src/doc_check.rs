@@ -1520,6 +1520,8 @@ pub fn apply_fixes(ctx: &DocCheckContext<'_>, report: &CheckReport) -> std::io::
                 })
                 .into_owned();
             if new != content {
+                crate::own_files::check_file(ctx.project_root, &abs)
+                    .map_err(std::io::Error::other)?;
                 std::fs::write(&abs, new)?;
                 fixed += 1;
             }

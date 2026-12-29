@@ -9,7 +9,7 @@
 
 schema:
   name: dev
-  version: "0.6.0"
+  version: "0.7.0"
   extends: [common]
   description: >
     Software development tracking types. Used to manage requirements,
@@ -187,6 +187,7 @@ artifact-types:
           - analysis
           - inspection
           - demonstration
+          - formal-verification
         description: How the verification is performed.
       - name: baseline
         type: string

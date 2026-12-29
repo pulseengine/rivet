@@ -681,7 +681,7 @@ pub fn validate_structural_with_externals_and_variant(
                 message: format!(
                     "id '{}' can't be used as a commit-trailer reference \
                      (trailers need an uppercase-alphanumeric prefix and an \
-                     all-digit suffix, e.g. REQ-001); rename it to trace this \
+                     all-digit or all-letter suffix, e.g. REQ-001); rename it to trace this \
                      artifact through commits",
                     artifact.id
                 ),
@@ -1396,7 +1396,9 @@ pub fn validate_structural_with_externals_and_variant(
             scan(desc);
         }
         for value in artifact.fields.values() {
-            if let Some(s) = value.as_str() {
+            // A field that holds one id and nothing else is a reference, not
+            // prose, and its type may have no link that says the same (#1309).
+            if let Some(s) = value.as_str().filter(|s| !store.contains(s.trim())) {
                 scan(s);
             }
         }

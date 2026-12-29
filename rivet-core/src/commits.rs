@@ -337,7 +337,8 @@ pub fn looks_like_artifact_id_attempt(token: &str) -> bool {
 /// have IDs that validate but silently fail to trace through commits (#577).
 ///
 /// Matches simple IDs like `REQ-001` and compound-prefix IDs like `UCA-C-10`.
-/// The last hyphen-separated segment must be all digits; every preceding
+/// The last hyphen-separated segment must be all digits or all uppercase
+/// letters (`REQ-SEAM-TYPED-WIT`, #1438); every preceding
 /// segment must be non-empty, contain at least one uppercase ASCII letter, and
 /// consist only of uppercase ASCII letters or digits — so a digit-bearing
 /// prefix like `MAD1-101` is accepted (#577), while `123-4` (no letter),
@@ -355,10 +356,17 @@ pub fn is_artifact_id(s: &str) -> bool {
                     && seg.chars().any(|c| c.is_ascii_uppercase())
             })
             && !suffix.is_empty()
-            && suffix.chars().all(|c| c.is_ascii_digit())
+            && (suffix.chars().all(|c| c.is_ascii_digit())
+                || suffix.chars().all(|c| c.is_ascii_uppercase()))
     } else {
         false
     }
+}
+
+/// Whether a token from a trailer is an ordinary word such as `NON-ASCII`: it
+/// has the shape of an id that ends in a word (#1438), and no artifact has it.
+pub fn is_prose_word(token: &str, known_ids: &HashSet<String>) -> bool {
+    !token.ends_with(|c: char| c.is_ascii_digit()) && !known_ids.contains(token)
 }
 
 /// Compute the Levenshtein edit distance between two strings.
@@ -634,7 +642,12 @@ pub fn analyze_commits(
     let mut exempt = Vec::new();
     let mut artifact_coverage: BTreeSet<String> = BTreeSet::new();
 
-    for commit in commits {
+    for mut commit in commits {
+        for ids in commit.artifact_refs.values_mut() {
+            ids.retain(|id| !is_prose_word(id, known_ids));
+        }
+        commit.artifact_refs.retain(|_, ids| !ids.is_empty());
+
         // 1. Check exemption first
         if is_exempt(&commit, exempt_types) {
             exempt.push(commit);
@@ -1129,6 +1142,38 @@ mod tests {
         assert!(!analysis.unimplemented.contains("FEAT-010"));
     }
 
+    /// An uppercase word in a trailer must not turn existing history red.
+    // rivet: verifies REQ-239
+    #[test]
+    fn a_word_that_no_artifact_has_is_not_a_broken_ref() {
+        let known: HashSet<String> = ["REQ-1", "REQ-SEAM-WIT"].map(String::from).into();
+        assert!(is_prose_word("NON-ASCII", &known));
+        assert!(!is_prose_word("REQ-SEAM-WIT", &known));
+        assert!(!is_prose_word("REQ-999", &known));
+        let commit = |refs: &[&str]| ParsedCommit {
+            hash: "a".into(),
+            subject: "fix: x".into(),
+            body: String::new(),
+            author: "t".into(),
+            date: "2026-01-01".into(),
+            commit_type: Some("fix".into()),
+            artifact_refs: [(
+                "refs".to_string(),
+                refs.iter().map(|r| r.to_string()).collect(),
+            )]
+            .into(),
+            malformed_refs: Vec::new(),
+            changed_files: Vec::new(),
+            has_skip_trailer: false,
+        };
+        let commits = vec![commit(&["REQ-1", "NON-ASCII"]), commit(&["NON-ASCII"])];
+        let a = analyze_commits(commits, &known, &[], &[], &[], &BTreeMap::new());
+        assert_eq!(
+            (a.linked.len(), a.broken_refs.len(), a.orphans.len()),
+            (1, 0, 1)
+        );
+    }
+
     // -- expand_artifact_range --
 
     // rivet: verifies REQ-017
@@ -1286,10 +1331,24 @@ mod tests {
         assert!(!is_artifact_id("-1"));
     }
 
+    /// #1438: a trailer naming `REQ-SEAM-TYPED-WIT` was dropped as prose, so
+    /// the commit counted as one without a trailer.
+    // rivet: verifies REQ-239
+    #[test]
+    fn trailers_may_name_an_id_that_ends_in_a_word() {
+        assert_eq!(
+            extract_artifact_refs("REQ-SEAM-TYPED-WIT, REQ-1 and so-on, REQ-O1 hot-fix"),
+            (
+                vec!["REQ-SEAM-TYPED-WIT".to_string(), "REQ-1".to_string()],
+                vec!["REQ-O1".to_string()]
+            )
+        );
+    }
+
     // #577 (REQ-239): a digit-bearing prefix segment (e.g. `MAD1`) is a valid
     // commit-trailer ref — the parser used to require letter-only prefixes,
     // forcing a rename loop. Segments must still contain at least one letter
-    // and the suffix must be all digits.
+    // and a last segment with a digit must be all digits.
     // rivet: verifies REQ-239
     #[test]
     fn artifact_id_accepts_digit_bearing_prefix() {

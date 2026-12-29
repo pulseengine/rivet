@@ -48,7 +48,7 @@ pub(crate) fn cmd_next_id(
     };
     let resolved_prefix = match (effective_type, prefix) {
         (Some(t), _) if looks_like_literal_prefix(t) => t.to_string(),
-        (Some(t), _) => mutate::prefix_for_type(t, &store),
+        (Some(t), _) => mutate::prefix_for_new_id(t, &store, &ctx.schema),
         (_, Some(p)) => p.to_string(),
         (None, None) => anyhow::bail!(
             "specify an artifact type or prefix, e.g. `rivet next-id requirement`, \
@@ -133,7 +133,7 @@ pub(crate) fn cmd_add(
         validate_explicit_id(explicit)?;
         explicit.to_string()
     } else {
-        let prefix = mutate::prefix_for_type(artifact_type, &store);
+        let prefix = mutate::prefix_for_new_id(artifact_type, &store, &schema);
         next_id_git_aware(&cli.project, &store, &prefix)
     };
 
@@ -278,15 +278,19 @@ pub(crate) fn cmd_add(
             .unwrap_or_default()
     };
 
+    // One file per artifact. The id starts as the others in the project do.
+    let own_file = |dir: &std::path::Path| -> Result<std::path::PathBuf> {
+        let name = format!("{id}.yaml");
+        rivet_core::own_files::check_name(&id)?;
+        rivet_core::own_files::check_inside(dir, std::path::Path::new(&name))?;
+        Ok(dir.join(name))
+    };
+
     // Determine target file
     let target_file = if let Some(f) = file {
         let p = cli.project.join(f);
         // An explicit directory target means one file per artifact.
-        if p.is_dir() {
-            p.join(format!("{id}.yaml"))
-        } else {
-            p
-        }
+        if p.is_dir() { own_file(&p)? } else { p }
     } else if let Some(existing) = mutate::find_file_for_type(artifact_type, &store) {
         // Artifacts of this type already live somewhere. If the owning source is
         // per-id, the new artifact gets its own `<ID>.yaml` file instead of
@@ -295,11 +299,7 @@ pub(crate) fn cmd_add(
             .parent()
             .is_some_and(|d| layout_for_dir(d) == SourceLayout::PerId);
         if is_per_id {
-            let dir = existing
-                .parent()
-                .unwrap_or(existing.as_path())
-                .to_path_buf();
-            dir.join(format!("{id}.yaml"))
+            own_file(existing.parent().unwrap_or(existing.as_path()))?
         } else {
             existing
         }
@@ -322,7 +322,7 @@ pub(crate) fn cmd_add(
             })?;
         let src = cli.project.join(&src_cfg.path);
         if src_cfg.layout == SourceLayout::PerId && src.is_dir() {
-            src.join(format!("{id}.yaml"))
+            own_file(&src)?
         } else if src.is_dir() {
             src.join(format!("{artifact_type}s.yaml"))
         } else {
@@ -330,9 +330,26 @@ pub(crate) fn cmd_add(
         }
     };
 
+    if file.is_none() {
+        // Only a path that the user typed may lead out of the project.
+        let folder = target_file.parent().filter(|dir| dir.exists());
+        if folder.is_some() {
+            rivet_core::own_files::check_file(&cli.project, &target_file)?;
+        } else {
+            anyhow::ensure!(
+                !target_file
+                    .components()
+                    .any(|part| part.as_os_str() == ".."),
+                "{} is outside of the project. Nothing was changed",
+                target_file.display()
+            );
+        }
+    }
+
     // #552: ensure the target file exists with an `artifacts:` list header, so
     // the first artifact of a type can be added without --file.
-    if !target_file.exists() {
+    let created = !target_file.exists();
+    if created {
         if let Some(parent) = target_file.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating {}", parent.display()))?;
@@ -343,7 +360,12 @@ pub(crate) fn cmd_add(
     }
 
     // Write to file
-    mutate::append_artifact_to_file(&artifact, &target_file)
+    mutate::append_artifact_to_file(&artifact, &target_file, &schema)
+        .inspect_err(|_| {
+            if created {
+                std::fs::remove_file(&target_file).ok();
+            }
+        })
         .with_context(|| format!("writing to {}", target_file.display()))?;
 
     println!("{id}");
@@ -377,6 +399,7 @@ pub(crate) fn cmd_link(
         external: None,
     };
 
+    rivet_core::own_files::check_file(&cli.project, &source_file)?;
     mutate::add_link_to_file(source_id, &link, &source_file)
         .with_context(|| format!("updating {}", source_file.display()))?;
 
@@ -404,6 +427,7 @@ pub(crate) fn cmd_unlink(
     let source_file = mutate::find_source_file(source_id, &store)
         .ok_or_else(|| anyhow::anyhow!("cannot determine source file for '{source_id}'"))?;
 
+    rivet_core::own_files::check_file(&cli.project, &source_file)?;
     mutate::remove_link_from_file(source_id, link_type, target_id, &source_file)
         .with_context(|| format!("updating {}", source_file.display()))?;
 
@@ -565,6 +589,7 @@ pub(crate) fn cmd_modify_inner(
             .ok_or_else(|| anyhow::anyhow!("cannot determine source file for '{tid}'"))?;
         // Thread the staged content through, so two artifacts in one file both
         // land instead of the second overwriting the first.
+        rivet_core::own_files::check_file(&cli.project, &source_file)?;
         let base = staged
             .base_content(&source_file)
             .with_context(|| format!("reading {}", source_file.display()))?;
@@ -599,6 +624,7 @@ pub(crate) fn cmd_remove(cli: &Cli, id: &str, force: bool) -> Result<bool> {
     let source_file = mutate::find_source_file(id, &store)
         .ok_or_else(|| anyhow::anyhow!("cannot determine source file for '{id}'"))?;
 
+    rivet_core::own_files::check_file(&cli.project, &source_file)?;
     mutate::remove_artifact_from_file(id, &source_file)
         .with_context(|| format!("updating {}", source_file.display()))?;
 
@@ -774,7 +800,14 @@ pub(crate) fn cmd_stamp(
         );
     }
 
-    let mut stamped = 0;
+    let mut stamped: Vec<String> = Vec::new();
+    let stamp = rivet_core::yaml_edit::Stamp {
+        created_by,
+        model,
+        session_id,
+        timestamp: Some(&timestamp),
+        reviewed_by,
+    };
     // Group artifacts by source file to minimize file I/O
     let mut by_file: std::collections::BTreeMap<std::path::PathBuf, Vec<String>> =
         std::collections::BTreeMap::new();
@@ -785,46 +818,25 @@ pub(crate) fn cmd_stamp(
         // Skip artifacts without source files (externals, etc.)
     }
 
+    for file in by_file.keys() {
+        rivet_core::own_files::check_file(&cli.project, file)?;
+    }
+
     let mut skipped: Vec<(String, String)> = Vec::new();
     for (file_path, artifact_ids) in &by_file {
         let content = std::fs::read_to_string(file_path)
             .with_context(|| format!("reading {}", file_path.display()))?;
 
-        let mut editor = rivet_core::yaml_edit::YamlEditor::parse(&content);
-        let mut file_touched = false;
-
-        for aid in artifact_ids {
-            // Nested artifacts (e.g. STPA control-actions inside a
-            // controller entry) can be visible to the store walk but
-            // invisible to the YamlEditor CST walk. Warn and skip
-            // instead of bailing the whole batch — the caller usually
-            // wants "stamp everything I can" not "stamp everything or
-            // nothing".
-            // MERGE, not replace (#912). `set_provenance` overwrites the
-            // whole block, so the documented hook form — `--created-by`
-            // alone — erased `model` on 270 artifacts and `session-id` on 4
-            // in this repository's own tree and advanced `timestamp` on 575.
-            // `timestamp` is create-only: `model.rs` documents it as the time
-            // of creation and the Polarion export maps it to
-            // `WorkItem.created`, so advancing it falsifies a creation date.
-            match editor.merge_provenance(
-                aid,
-                created_by,
-                model,
-                session_id,
-                Some(&timestamp),
-                reviewed_by,
-            ) {
-                Ok(()) => {
-                    stamped += 1;
-                    file_touched = true;
-                }
-                Err(e) => skipped.push((aid.clone(), e.to_string())),
-            }
-        }
-
-        if file_touched {
-            std::fs::write(file_path, editor.to_string())
+        // Nested artifacts (e.g. STPA control-actions inside a controller
+        // entry) can be visible to the store walk but invisible to the editor.
+        // Skip these with a message instead of bailing the whole batch: the
+        // caller usually wants "stamp everything I can".
+        let ids: Vec<&str> = artifact_ids.iter().map(String::as_str).collect();
+        let (new, done, refused) = rivet_core::yaml_edit::stamp_yaml(&content, &ids, &stamp);
+        stamped.extend(done);
+        skipped.extend(refused);
+        if new != content {
+            std::fs::write(file_path, new)
                 .with_context(|| format!("writing {}", file_path.display()))?;
         }
     }
@@ -835,10 +847,10 @@ pub(crate) fn cmd_stamp(
         }
     }
 
-    if stamped == 1 {
-        println!("stamped {}", ids[0]);
-    } else {
-        println!("stamped {stamped} artifacts");
+    match &stamped[..] {
+        [] if ids.len() == 1 => anyhow::bail!("'{}' is not stamped", ids[0]),
+        [one] => println!("stamped {one}"),
+        more => println!("stamped {} artifacts", more.len()),
     }
 
     Ok(true)
@@ -847,14 +859,18 @@ pub(crate) fn cmd_stamp(
 // ── Batch types and command ──────────────────────────────────────────────
 
 /// A batch file containing multiple mutations to apply atomically.
+///
+/// An unknown key is an error: `set-status` in place of `set_status` was
+/// ignored, and the batch reported success.
 #[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BatchFile {
     mutations: Vec<BatchMutation>,
 }
 
 /// A single mutation within a batch file.
 #[derive(Debug, serde::Deserialize)]
-#[serde(tag = "action", rename_all = "lowercase")]
+#[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
 enum BatchMutation {
     Add {
         #[serde(rename = "type")]
@@ -889,6 +905,7 @@ enum BatchMutation {
 
 /// A link entry within a batch add mutation.
 #[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BatchLink {
     #[serde(rename = "type")]
     link_type: String,
@@ -897,6 +914,7 @@ struct BatchLink {
 
 /// A field assignment within a batch modify mutation.
 #[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BatchFieldSet {
     key: String,
     value: String,
@@ -942,7 +960,7 @@ pub(crate) fn cmd_batch(cli: &Cli, file: &std::path::Path) -> Result<bool> {
                 links,
                 fields,
             } => {
-                let prefix = mutate::prefix_for_type(artifact_type, &validation_store);
+                let prefix = mutate::prefix_for_new_id(artifact_type, &validation_store, &schema);
                 let id = mutate::next_id(&validation_store, &prefix);
 
                 let link_vec: Vec<Link> = links
@@ -1042,7 +1060,7 @@ pub(crate) fn cmd_batch(cli: &Cli, file: &std::path::Path) -> Result<bool> {
                 links,
                 fields,
             } => {
-                let prefix = mutate::prefix_for_type(artifact_type, &store);
+                let prefix = mutate::prefix_for_new_id(artifact_type, &store, &schema);
                 let id = mutate::next_id(&store, &prefix);
 
                 let link_vec: Vec<Link> = links
@@ -1083,10 +1101,13 @@ pub(crate) fn cmd_batch(cli: &Cli, file: &std::path::Path) -> Result<bool> {
                         )
                     })?;
 
+                rivet_core::own_files::check_file(&cli.project, &target_file)?;
                 let base = staged
                     .base_content(&target_file)
                     .with_context(|| format!("reading {}", target_file.display()))?;
-                staged.stage(target_file, mutate::append_artifact_yaml(&base, &artifact));
+                let text = mutate::append_artifact_yaml(&base, &artifact, &schema)
+                    .with_context(|| format!("adding to {}", target_file.display()))?;
+                staged.stage(target_file, text);
 
                 applied.push(format!("added {id}"));
                 store.upsert(artifact);
@@ -1114,6 +1135,7 @@ pub(crate) fn cmd_batch(cli: &Cli, file: &std::path::Path) -> Result<bool> {
                     external: None,
                 };
 
+                rivet_core::own_files::check_file(&cli.project, &source_file)?;
                 let base = staged
                     .base_content(&source_file)
                     .with_context(|| format!("reading {}", source_file.display()))?;
@@ -1149,6 +1171,7 @@ pub(crate) fn cmd_batch(cli: &Cli, file: &std::path::Path) -> Result<bool> {
                     )
                 })?;
 
+                rivet_core::own_files::check_file(&cli.project, &source_file)?;
                 let base = staged
                     .base_content(&source_file)
                     .with_context(|| format!("reading {}", source_file.display()))?;

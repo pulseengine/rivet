@@ -15660,3 +15660,301 @@ fn swe1_allocated_to_swe2_counts_unallocated_sw_reqs() {
         vec!["SWR-2", "SWR-3"]
     );
 }
+
+/// A dev project in a temp dir with `artifacts/a.yaml` set to `artifacts`.
+fn dev_project(artifacts: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let init = Command::new(rivet_bin())
+        .args(["init", "--preset", "dev", "--dir"])
+        .arg(dir.path())
+        .output()
+        .expect("init");
+    assert!(init.status.success());
+    std::fs::remove_file(dir.path().join("artifacts/requirements.yaml")).unwrap();
+    std::fs::write(dir.path().join("artifacts/a.yaml"), artifacts).unwrap();
+    dir
+}
+
+/// #1284: `coverage` and `validate` counted a source marker as verification,
+/// `check gaps-json` and `validate --explain` listed the same rule as open.
+// rivet: verifies REQ-389
+#[test]
+fn gaps_json_and_explain_count_source_markers() {
+    let dir = dev_project(
+        "artifacts:\n  - id: REQ-001\n    type: requirement\n    title: marked\n    status: approved\n  - id: REQ-002\n    type: requirement\n    title: not\n    status: approved\n",
+    );
+    std::fs::create_dir(dir.path().join("tests")).unwrap();
+    std::fs::write(
+        dir.path().join("tests/t.rs"),
+        "// rivet: verifies REQ-001\n#[test]\nfn t() {}\n",
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(rivet_bin())
+            .arg("--project")
+            .arg(dir.path())
+            .args(args)
+            .output()
+            .expect("run rivet");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let gaps: serde_json::Value = serde_json::from_str(&run(&["check", "gaps-json"])).unwrap();
+    let unverified: Vec<_> = gaps["gaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|g| g.to_string().contains("requirement-verification"))
+        .map(|g| g["artifact_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(unverified, ["REQ-002"], "{gaps}");
+    let explain = |id| run(&["validate", "--explain", id]);
+    let marked = explain("REQ-001");
+    assert!(marked.contains("source marker"), "{marked}");
+    assert!(!explain("REQ-002").contains("source marker"));
+}
+
+/// #1167: a project without `schemas/` took the caller's `./schemas`, so its
+/// verdict depended on the directory rivet was started from.
+// rivet: verifies REQ-010
+#[test]
+fn schemas_do_not_come_from_the_callers_directory() {
+    let dir = dev_project(
+        "artifacts:\n  - id: REQ-001\n    type: requirement\n    title: t\n    status: draft\n",
+    );
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::create_dir(elsewhere.path().join("schemas")).unwrap();
+    std::fs::write(
+        elsewhere.path().join("schemas/dev.yaml"),
+        "schema:\n  name: dev\n  version: \"9.9.9\"\nartifact-types: []\n",
+    )
+    .unwrap();
+    let validate = |cwd: &std::path::Path| {
+        let out = Command::new(rivet_bin())
+            .current_dir(cwd)
+            .arg("--project")
+            .arg(dir.path())
+            .arg("validate")
+            .output()
+            .expect("run rivet");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    };
+    let here = validate(dir.path());
+    assert!(here.0, "{}", here.1);
+    assert_eq!(validate(elsewhere.path()), here);
+}
+
+/// #1352: a proof had to be recorded as `analysis`.
+// rivet: verifies REQ-010
+#[test]
+fn dev_verification_method_accepts_formal_verification() {
+    let refused = |method: &str| {
+        let dir = dev_project(&format!(
+            "artifacts:\n  - id: REQ-001\n    type: requirement\n    title: t\n    status: draft\n  - id: VER-001\n    type: verification\n    title: proof\n    status: draft\n    fields:\n      method: {method}\n    links:\n      - type: verifies\n        target: REQ-001\n"
+        ));
+        let out = Command::new(rivet_bin())
+            .arg("--project")
+            .arg(dir.path())
+            .args(["validate", "--format", "json"])
+            .output()
+            .expect("run rivet");
+        String::from_utf8_lossy(&out.stdout).contains("field 'method'")
+    };
+    assert!(!refused("formal-verification"));
+    assert!(refused("guesswork"));
+}
+
+/// The output of `rivet --project dir args…`: exit code, stdout, stderr.
+fn run_in(dir: &std::path::Path, args: &[&str]) -> (Option<i32>, String, String) {
+    let out = Command::new(rivet_bin())
+        .arg("--project")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("run rivet");
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// #1438 made `NON-ASCII` in a trailer an unknown id. Next to an id it is a
+/// word; alone it is taken for a mistyped id.
+// rivet: verifies REQ-239
+#[test]
+fn an_uppercase_word_next_to_an_id_is_not_an_unknown_id() {
+    let dir = dev_project(
+        "artifacts:\n  - id: REQ-001\n    type: requirement\n    title: t\n  - id: REQ-SEAM-WIT\n    type: requirement\n    title: s\n",
+    );
+    let config = dir.path().join("rivet.yaml");
+    let mut text = std::fs::read_to_string(&config).unwrap();
+    text.push_str("commits:\n  trailers:\n    Refs: relates-to\n");
+    std::fs::write(&config, text).unwrap();
+    let check = |refs: &str| {
+        let msg = dir.path().join("msg");
+        std::fs::write(&msg, format!("fix: x\n\nRefs: {refs}\n")).unwrap();
+        run_in(dir.path(), &["commit-msg-check", msg.to_str().unwrap()])
+    };
+    for ok in ["REQ-001, NON-ASCII names", "REQ-SEAM-WIT"] {
+        let (code, _, err) = check(ok);
+        assert_eq!(code, Some(0), "{ok}: {err}");
+    }
+    for (bad, id) in [
+        ("REQ-SEAM-WAT", "REQ-SEAM-WAT"),
+        ("REQ-001, REQ-002", "REQ-002"),
+    ] {
+        let (code, _, err) = check(bad);
+        assert_eq!(code, Some(1), "{bad}");
+        assert!(
+            err.contains("unknown artifact IDs") && err.contains(id),
+            "{err}"
+        );
+    }
+}
+
+/// #1057: `add --field` stored a reserved key as a literal under `fields:`,
+/// which `modify --set-field` refuses.
+// rivet: verifies REQ-031
+#[test]
+fn add_refuses_the_reserved_fields_that_modify_refuses() {
+    let dir = dev_project("artifacts:\n");
+    let (code, _, err) = run_in(
+        dir.path(),
+        &[
+            "add",
+            "-t",
+            "requirement",
+            "--title",
+            "t",
+            "--field",
+            "provenance.reviewed-by=me",
+        ],
+    );
+    assert_eq!(code, Some(1));
+    assert!(err.contains("reserved top-level key 'provenance'"), "{err}");
+}
+
+/// `source-file` is reserved, but the stpa schema declares it on `controller`.
+// rivet: verifies REQ-007
+#[test]
+fn add_accepts_a_reserved_name_that_the_type_declares() {
+    let dir = dev_project("artifacts:\n");
+    let config = dir.path().join("rivet.yaml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("dev"), "{text}");
+    std::fs::write(&config, text.replacen("dev", "stpa", 1)).unwrap();
+    let args = [
+        "add",
+        "-t",
+        "controller",
+        "--title",
+        "c",
+        "--field",
+        "source-file=a.c",
+    ];
+    let (code, out, err) = run_in(dir.path(), &args);
+    assert_eq!(code, Some(0), "{out}{err}");
+    let id = out.lines().last().unwrap();
+    let args = ["modify", id, "--set-field", "source-file=b.c"];
+    let (code, out, err) = run_in(dir.path(), &args);
+    assert_eq!(code, Some(0), "{out}{err}");
+}
+
+/// #1332: the rule table ignored `--scan-paths`, and a path that does not
+/// exist was not an error.
+// rivet: verifies REQ-389
+#[test]
+fn coverage_scan_paths_apply_to_the_rule_table() {
+    let dir = dev_project(
+        "artifacts:\n  - id: REQ-001\n    type: requirement\n    title: t\n    status: approved\n",
+    );
+    std::fs::create_dir(dir.path().join("tests")).unwrap();
+    std::fs::write(
+        dir.path().join("controls.toml"),
+        "# rivet: verifies REQ-001\n",
+    )
+    .unwrap();
+    let covered = |extra: &[&str]| {
+        let mut args = vec!["coverage", "--format", "json"];
+        args.extend_from_slice(extra);
+        let (code, out, err) = run_in(dir.path(), &args);
+        assert_eq!(code, Some(0), "{err}");
+        let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+        json["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "requirement-verification")
+            .unwrap()["covered"]
+            .as_u64()
+    };
+    assert_eq!(covered(&[]), Some(0));
+    assert_eq!(covered(&["--scan-paths", "controls.toml"]), Some(1));
+    for tests in [&["--tests"][..], &[]] {
+        let args = [&["coverage", "--scan-paths", "gone"], tests].concat();
+        let (code, _, err) = run_in(dir.path(), &args);
+        assert_eq!(code, Some(2), "{err}");
+        assert!(err.contains("does not exist"), "{err}");
+    }
+}
+
+/// #1119: the refusal asked for an incoming `verifies` link, which an artifact
+/// that does the verifying cannot get.
+// rivet: verifies REQ-007
+#[test]
+fn verify_names_the_marker_route_for_a_verification_artifact() {
+    let dir = dev_project(
+        "artifacts:\n  - id: REQ-001\n    type: requirement\n    title: t\n    status: implemented\n  - id: VER-001\n    type: verification\n    title: v\n    status: implemented\n    links:\n      - type: verifies\n        target: REQ-001\n",
+    );
+    let (code, _, err) = run_in(dir.path(), &["verify", "VER-001"]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("`// rivet: verifies VER-001` marker"), "{err}");
+    assert!(!err.contains("incoming"), "{err}");
+    std::fs::create_dir(dir.path().join("tests")).unwrap();
+    std::fs::write(
+        dir.path().join("tests/t.rs"),
+        "// rivet: verifies VER-001\n#[test]\nfn t() {}\n",
+    )
+    .unwrap();
+    let (code, _, err) = run_in(dir.path(), &["verify", "VER-001"]);
+    assert_eq!(code, Some(0), "{err}");
+}
+
+/// #1309: a field that holds one id is a reference, not prose.
+// rivet: verifies REQ-004
+#[test]
+fn a_field_holding_only_an_id_is_not_a_prose_mention() {
+    let mentions = |rationale: &str| {
+        let dir = dev_project(&format!(
+            "artifacts:\n  - id: REQ-001\n    type: requirement\n    title: t\n    status: draft\n  - id: DD-001\n    type: design-decision\n    title: d\n    status: draft\n    fields:\n      rationale: {rationale}\n"
+        ));
+        let (_, out, _) = run_in(dir.path(), &["validate"]);
+        out.contains("prose mentions 'REQ-001'")
+    };
+    assert!(!mentions("REQ-001"));
+    assert!(mentions("because of REQ-001"));
+}
+
+/// #1444: no blank line after a new file's root key, and `modify` takes
+/// `--status` as `add` does.
+// rivet: verifies REQ-031
+#[test]
+fn modify_takes_status_and_add_leaves_no_blank_first_line() {
+    let dir = dev_project("artifacts:\n");
+    let file = dir.path().join("artifacts/a.yaml");
+    let path = file.to_str().unwrap();
+    let (code, _, err) = run_in(
+        dir.path(),
+        &["add", "-t", "requirement", "--title", "t", "--file", path],
+    );
+    assert_eq!(code, Some(0), "{err}");
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.starts_with("artifacts:\n  - id: REQ-001\n"), "{text}");
+    let (code, _, err) = run_in(dir.path(), &["modify", "REQ-001", "--status", "approved"]);
+    assert_eq!(code, Some(0), "{err}");
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("status: approved"), "{text}");
+}

@@ -196,8 +196,8 @@ pub fn cmd_copy_to_project(
         );
     }
     let rivet_dir = project_root.join(".rivet");
-    std::fs::create_dir_all(rivet_dir.join("templates/pipelines").join(kind))
-        .with_context(|| format!("creating .rivet/templates/pipelines/{kind}/"))?;
+    let folder = rivet_dir.join("templates/pipelines").join(kind);
+    rivet_core::own_files::make_folder(project_root, &folder)?;
 
     let mut copied: Vec<(String, String)> = Vec::new(); // (path-rel-to-project, sha)
     let mut skipped: Vec<String> = Vec::new();

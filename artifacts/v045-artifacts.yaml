@@ -1,0 +1,232 @@
+# Release plan of 2026-12-22, changed on 2026-12-23: the goals of v0.44.2 and
+# v0.45.0 and items planned for them. An item names the goal it serves with a
+# traces-to link.
+artifacts:
+  - id: FEAT-142
+    type: feature
+    title: "Faults that lost data when rivet read, wrote or synced project files are repaired"
+    status: verified
+    description: >
+      The goal of v0.44.2. First comes the deleted clone (REQ-444). It is
+      reached when every item that traces to it is on main and no invalid YAML
+      file of the official test suite is accepted without a written reason.
+      Then this artifact becomes verified, as the last step before the tag.
+      What is still open stands under "Known limits" on the release page.
+    tags: [release-goal]
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-6
+      timestamp: 2026-12-23T15:00:00Z
+    release: v0.44.2
+
+  - id: FEAT-144
+    type: feature
+    title: "A status needs proof: done means tested"
+    status: approved
+    description: >
+      The goal of the release after v0.44.2 (#1344, order of work in #1347).
+      It serves North Star objective O3. The trust-ledger scan (#1432) and the
+      order of test runs (#1434) move here from v0.44.2. What happens to
+      rivet's own verified artifacts without a recorded result is still open.
+    tags: [release-goal]
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-6
+      timestamp: 2026-12-23T15:00:00Z
+    release: v0.45.0
+
+  - id: REQ-444
+    type: requirement
+    title: "rivet sync never deletes work that only an external's clone holds"
+    status: verified
+    description: |-
+      `rivet sync --local`, or `path:` in place of `git:`, replaces `.rivet/repos/<prefix>` by a link and deletes the clone. v0.44.1 does so without asking. Now a clone is deleted only if all its files are as rivet's last sync left them; any other one is moved to `.rivet/repos/.kept/`, also with `--force`.
+
+      ACCEPTANCE: when a link replaces the clone, no commit, stash, tag or file that only the clone holds is lost, whatever rivet commands ran before; rivet deletes a clone only when it can show that nothing changed since its own last checkout. `rivet sync --force` over a clone names the changes it discards. A clone without own work is replaced as before.
+    tags: [cross-repo, stpa]
+    fields:
+      category: functional
+      priority: must
+      effect: behaviour
+      verification-criteria: "Tests with a stash, a commit on a branch, a commit on a detached HEAD, an unpushed tag, an untracked file and an edit, each also after lock and sync --locked."
+    links:
+      - type: constraint-satisfies
+        target: CC-L-12
+      - type: constraint-satisfies
+        target: CC-L-13
+      - type: traces-to
+        target: FEAT-142
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-6
+      timestamp: 2026-12-23T15:00:00Z
+    release: v0.44.2
+
+  - id: REQ-446
+    type: requirement
+    title: "Two rivet commands that edit a project at the same time both keep their change"
+    status: verified
+    description: |-
+      Every command that edits artifacts reads the project and writes whole files back. In v0.44.1, of 20 `rivet modify` started at once on one file, one change was kept, and all 20 reported success. Agents work in parallel, so this happens.
+
+      ACCEPTANCE: commands and MCP tools that write artifacts take turns per project folder, from before they read until after they have written. Commands that only read do not wait. A command that does not get its turn within a minute fails and changes nothing. A command that is killed blocks nobody. On Windows there is no lock.
+    tags: [silent-failure, stpa]
+    fields:
+      category: functional
+      priority: must
+      effect: behaviour
+      verification-criteria: "A CLI test that starts modify, batch, sql, stamp, link and two adds at once and finds every change in the file."
+    links:
+      - type: constraint-satisfies
+        target: CC-L-15
+      - type: traces-to
+        target: REQ-007
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-6
+      timestamp: 2026-12-24T16:00:00Z
+    release: v0.44.2
+
+  - id: REQ-447
+    type: requirement
+    title: "Commands beside the plain edits change only what they were asked to"
+    status: verified
+    description: |-
+      `supplier pull`, `check sources`, `schema migrate --skip` and `--abort`, `shard` and `consolidate` wrote files by ways of their own. In v0.44.1 they changed another artifact, undid the user's work, deleted new files or dropped comments, with exit code 0.
+
+      ACCEPTANCE: each of them changes the artifacts it names and nothing else in the files; `--abort` brings back every migrated file and deletes none that was added; `shard` and `consolidate` keep comments and the way a number is written, or keep the original and say so. No command writes to a file outside of the project unless the user typed its path; one that `sources:` names there is read only. LIMIT: `init --hooks` writes into `.git`, where git itself runs what it finds.
+    tags: [silent-failure, stpa]
+    fields:
+      category: functional
+      priority: must
+      effect: behaviour
+      verification-criteria: "CLI tests with an id that starts like another one, a file added before the abort, a conflict resolved before the skip, comments and 1.10 before the split, and a source, a link, a plan and an id that lead out of the project. Every command that writes, run once for each path that it writes with a link there; a new command or a new direct write turns the test red."
+    links:
+      - type: constraint-satisfies
+        target: CC-L-16
+      - type: constraint-satisfies
+        target: CC-L-14
+      - type: traces-to
+        target: FEAT-142
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-6
+      timestamp: 2026-12-24T19:00:00Z
+    release: v0.44.2
+
+  - id: REQ-437
+    type: requirement
+    title: "A requirement can hold its one-sentence statement in an optional field of its own (#1393)"
+    status: draft
+    description: >
+      Requirement descriptions here mix the requirement with its history, so
+      nothing can check the requirement's wording. Moved to v0.45.0 by the
+      release plan of 2026-12-22; #1393 holds the proposal and the lint rules
+      that would read the field.
+    tags: [schema, requirements-quality, plan-v0.45.0]
+    fields:
+      category: functional
+      priority: should
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-6
+      timestamp: 2026-12-22T00:00:00Z
+    release: v0.45.0
+    links:
+      - type: traces-to
+        target: REQ-010
+
+  - id: REQ-438
+    type: requirement
+    title: "Projects share one base schema profile, and rivet reports where a project's types or fields differ from it (#1395)"
+    status: draft
+    description: >
+      Projects choose different requirement types and add local ones, so the
+      same fact has different shapes across repositories. Moved to v0.45.0 by
+      the release plan of 2026-12-22; #1395 holds the owner's decision of
+      2026-12-04 for a profile entry that rivet expands into a schema list and
+      a type allowlist.
+    tags: [schema, cross-repo, plan-v0.45.0]
+    fields:
+      category: functional
+      priority: should
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-6
+      timestamp: 2026-12-22T00:00:00Z
+    release: v0.45.0
+    links:
+      - type: traces-to
+        target: REQ-010
+
+  - id: REQ-439
+    type: requirement
+    title: "An artifact can link to a tracker issue with a typed link that rivet checks"
+    status: draft
+    description: >
+      Issues appear in artifacts only as `(#N)` in a title, so rivet cannot say
+      which release may close an issue. Moved to v0.45.0 by the release plan of
+      2026-12-22. The owner chose issues as link targets (`gh:owner/repo#N`)
+      over a separate field on 2026-12-11.
+    tags: [traceability, issues, plan-v0.45.0]
+    fields:
+      category: functional
+      priority: should
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-6
+      timestamp: 2026-12-22T00:00:00Z
+    release: v0.45.0
+    links:
+      - type: traces-to
+        target: REQ-020
+
+  - id: REQ-440
+    type: requirement
+    title: "A release states its goal in one sentence that a tool can read, without counting as an open item of the release"
+    status: draft
+    description: >
+      rivet has a `release:` field per artifact and no place for the goal of a
+      release. Until it has one, exactly one artifact of the release carries
+      the tag `release-goal` and its title is the goal. That artifact counts
+      in `rivet release status`, so an unverified goal reads as an open item.
+      Moved to v0.45.0 by the release plan of 2026-12-22. The tag and the
+      release identify one title, which is what a migration would move.
+    tags: [release-planning, plan-v0.45.0]
+    fields:
+      category: functional
+      priority: should
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-6
+      timestamp: 2026-12-22T00:00:00Z
+    release: v0.45.0
+    links:
+      - type: traces-to
+        target: REQ-233
+
+  - id: REQ-445
+    type: requirement
+    title: "rivet validate fails on a result file it cannot read or does not understand"
+    status: proposed
+    description: |-
+      Found by warte with 0.43.3, confirmed on v0.44.1 (2026-12-23): `rivet validate` passes, also with `--strict`, when a file in the `results:` folder has an unknown status (`passed`), broken YAML, an unknown key, an unknown artifact or another extension than expected, and when the folder is missing. `release status` with `require: results` and `trace-results` report the first two; validate and coverage exit 0 in every case.
+
+      The commands also disagree. `rivet docs recorded-results`, `coverage --tests` and `release status` count a result recorded on the requirement itself; `trace-results` says "no test evidence". An entry whose id fits no artifact is named by none of them.
+
+      ACCEPTANCE: when rivet.yaml names a `results:` folder, validate reads it and fails, naming file and entry, on YAML it cannot read, an unknown status, an unknown key and an artifact that does not exist. A file it skips and a missing folder are at least a warning. Every command that reads results follows the rule in `rivet docs recorded-results`, and names an entry that fits no artifact as an error. Whether an artifact that was deleted later may stay in old runs is a design decision still open.
+    tags: [results, verification-evidence, silent-failure]
+    fields:
+      category: functional
+      priority: must
+      verification-criteria: "One planted file per case in a CLI test, each of which validate passes on v0.44.1, and a correct file that still passes."
+    links:
+      - type: traces-to
+        target: FEAT-144
+      - type: traces-to
+        target: REQ-413
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-6
+      timestamp: 2026-12-23T17:00:00Z
+    release: v0.45.0
