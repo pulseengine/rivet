@@ -324,6 +324,8 @@ jobs:
         run: bash tools/ci/detect-changes_test.sh
       - name: CI Gate skip-rule test (temper aggregate_accepts_skip)
         run: bash tools/ci/ci-gate-check_test.sh
+      - name: Mutation parts and verdict (tools/ci/mutants-verdict_test.sh)
+        run: bash tools/ci/mutants-verdict_test.sh
       # No fork pull request reaches a self-hosted runner: every self-hosted
       # runs-on uses the fail-closed same-repository guard (ported from
       # relay#689). The tests include a planted unguarded site in the real
@@ -1402,8 +1404,71 @@ jobs:
             mutants-out/mutants.out/*.json
           if-no-files-found: warn
 
-  # rivet-cli mutation — HARD GATE (0 surviving mutants), single shard, every
-  # push + PR. Split from the rivet-core matrix (mutants-core) so the gate stays
+  # How many parts the two jobs below split into: one for a normal change,
+  # more for a large one, each planned for about 60 of its 90 minutes. Lists
+  # the mutants only, builds nothing.
+  mutants-plan:
+    name: Mutation Testing (plan)
+    needs: [changes, test]
+    if: (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch') && needs.changes.outputs.rust == 'true'
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","rust-cpu"]') || 'ubuntu-24.04' }}
+    timeout-minutes: 10
+    outputs:
+      cli_total: ${{ steps.plan.outputs.cli_total }}
+      cli_of: ${{ steps.plan.outputs.cli_of }}
+      cli_parts: ${{ steps.plan.outputs.cli_parts }}
+      core_total: ${{ steps.plan.outputs.core_total }}
+      core_of: ${{ steps.plan.outputs.core_of }}
+      core_parts: ${{ steps.plan.outputs.core_parts }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # REQ-288: --in-diff needs the PR base commit present locally; a
+          # shallow clone makes `git diff <base>...HEAD` fail and (previously,
+          # silently) yield an empty diff.
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # SHA-pinned (REQ-267)
+        with:
+          toolchain: 1.100.0
+      - name: Install cargo-mutants
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        with:
+          tool: cargo-mutants
+      - name: Compute diff for in-diff scoping
+        run: |
+          git fetch --no-tags origin "${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha || 'main' }}" 2>/dev/null || true
+          BASE="${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}"
+          if [ -z "$BASE" ]; then BASE="$(git rev-parse HEAD~1 2>/dev/null || git rev-parse HEAD)"; fi
+          if ! git diff "$BASE"...HEAD -- '*.rs' > pr.diff; then
+            echo "::error::could not diff $BASE...HEAD — the base commit is not present (shallow clone?); refusing to run a mutation gate over an unknown diff"
+            exit 1
+          fi
+          echo "diff lines: $(wc -l < pr.diff | tr -d ' ')"
+      - id: plan
+        name: Count the mutants and plan the parts
+        run: |
+          set -euo pipefail
+          count() {
+            : > list.txt
+            if [ -s pr.diff ]; then cargo mutants "$@" --in-diff pr.diff --list > list.txt || return 1; fi
+            wc -l < list.txt | tr -d ' '
+          }
+          # Seconds per mutant, build and tests. Measured 2026-12-30 on a busy
+          # server at low priority: rivet-core 148 in the slowest part. The
+          # tests of rivet-cli took 275, so one that hangs costs 550. The last
+          # number is the most parts of each. They run 6 and 2 at once, first
+          # rivet-core, then rivet-cli, together in at most 5 rounds: planned for
+          # 300 of the queue's 360 minutes. The jobs before them took 4 to 26 in
+          # 13 of 14 runs.
+          core="$(count -p rivet-core -p rivet-yaml)"
+          cli="$(count -p rivet-cli)"
+          bash tools/ci/mutants-plan.sh core "$core" 150 24 | tee -a "$GITHUB_OUTPUT"
+          bash tools/ci/mutants-plan.sh cli "$cli" 600 8 | tee -a "$GITHUB_OUTPUT"
+          of() { sed -n "s/^$1_of=//p" "$GITHUB_OUTPUT"; }
+          bash tools/ci/mutants-plan.sh rounds "$(of core)" 6 "$(of cli)" 2 5
+
+  # rivet-cli mutation — HARD GATE (0 surviving mutants), in the merge queue,
+  # in the parts that mutants-plan planned. Split from the rivet-core matrix (mutants-core) so the gate stays
   # fast and per-push while the heavy 16-shard rivet-core sweep moved to nightly
   # (#498). Tuning rationale (timeout 30 / --jobs 2) is documented on
   # mutants-core's identical step.
@@ -1414,8 +1479,11 @@ jobs:
   # p95 ~23 h on a 14-day audit). Keep `lean-mem` reserved for the genuinely
   # RAM-bound gating jobs (Miri, Verus) and the nightly mutants-core fan-out.
   mutants-cli:
-    name: Mutation Testing (rivet-cli)
-    needs: [changes, test]
+    name: Mutation Testing (rivet-cli, part ${{ matrix.part }} of ${{ needs.mutants-plan.outputs.cli_of }})
+    # After all rivet-core parts: the server tests of rivet-cli reach their own
+    # time limit when those run beside them. If one of those parts is red, this
+    # job is skipped, and CI Gate takes that for red as well.
+    needs: [changes, test, mutants-plan, mutants-core-pr]
     # A CI Gate need, run in the merge queue only, diffed against
     # merge_group.base_sha (owner decisions rust-cpu-capacity, 2026-12-09, and
     # rivet-mutants-gate, 2026-12-10): a surviving mutant in the queue entry's
@@ -1425,7 +1493,13 @@ jobs:
     # advisory, a change that goes back to the owner.
     if: (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch') && needs.changes.outputs.rust == 'true'
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","rust-cpu"]') || 'ubuntu-24.04' }}
-    timeout-minutes: 45
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      # The rest wait without a runner, and their 90 minutes start later.
+      max-parallel: 2
+      matrix:
+        part: ${{ fromJSON(needs.mutants-plan.outputs.cli_parts) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1454,7 +1528,8 @@ jobs:
       # `--in-diff` asks the question that actually matters per PR: is the code
       # THIS PR changed covered by a test? Full-scope stays on the nightly
       # mutants-core path.
-      - name: Compute diff for in-diff scoping
+      - id: diff
+        name: Compute diff for in-diff scoping
         run: |
           git fetch --no-tags origin "${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha || 'main' }}" 2>/dev/null || true
           BASE="${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}"
@@ -1480,11 +1555,14 @@ jobs:
             echo "no Rust changes in this diff — nothing to mutate"
             exit 0
           fi
+          # `.git` goes into the copy because a test of this crate reads the
+          # history. The limit is twice the run without a mutant, because that
+          # run depends on the machine.
           # Record cargo-mutants' own exit status. The check step needs it to
           # tell "ran fine, nothing in scope" apart from "crashed" — both leave
           # no mutants-out/. `|| true` alone erased that distinction.
           set +e
-          cargo mutants -p rivet-cli --timeout 60 --jobs 2 --output mutants-out --in-diff pr.diff
+          cargo mutants -p rivet-cli --timeout-multiplier 2 --minimum-test-timeout 60 --copy-vcs true --jobs 2 --output mutants-out --sharding round-robin --shard "${{ matrix.part }}/${{ needs.mutants-plan.outputs.cli_of }}" --in-diff pr.diff
           echo "$?" > mutants-exit-status
           set -e
           echo "cargo-mutants exit status: $(cat mutants-exit-status)"
@@ -1510,13 +1588,19 @@ jobs:
             STATUS="$(cat mutants-exit-status 2>/dev/null || echo missing)"
             if [ "$STATUS" = "0" ]; then
               echo "cargo-mutants exited 0 and wrote no report: this PR's diff contains no rivet-cli mutants (the changed code lives in another crate). Nothing for this gate to check."
-              echo "NOTE: rivet-core changes are covered by the sibling mutants-core-pr job (advisory), which is diff-scoped the same way as this gate (#816 / REQ-299)."
+              echo "NOTE: rivet-core changes are covered by the sibling mutants-core-pr job, which is diff-scoped the same way as this gate (#816 / REQ-299)."
               exit 0
             fi
             echo "::error::no $REPORT/outcomes.json and cargo-mutants exited '$STATUS' — it crashed or its output layout changed; refusing to report a pass over missing evidence"
             ls -R mutants-out 2>/dev/null || echo "(no mutants-out/ at all)"
             exit 1
           fi
+          # 0 all caught, 2 some survived, 3 some ran out of time. With 4 the
+          # tests failed without a mutant.
+          case "$(cat mutants-exit-status 2>/dev/null)" in
+            0 | 2 | 3) ;;
+            *) echo "::error::cargo-mutants gave no result (exit status $(cat mutants-exit-status 2>/dev/null || echo missing))"; exit 1 ;;
+          esac
           MISSED=0
           if [ -f "$REPORT/missed.txt" ]; then
             MISSED=$(wc -l < "$REPORT/missed.txt" | tr -d ' ')
@@ -1527,17 +1611,26 @@ jobs:
             head -30 "$REPORT/missed.txt"
             exit 1
           fi
+      - name: Keep the exit status for the verdict
+        if: always()
+        run: |
+          mkdir -p mutants-out
+          if [ -s pr.diff ]; then cp mutants-exit-status mutants-out/exit-status
+          elif [ "${{ steps.diff.outcome }}" = success ]; then echo 0 > mutants-out/exit-status
+          fi
       - name: Upload mutants report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: mutants-report-rivet-cli-0-of-1
+          name: mutants-report-cli-${{ matrix.part }}-of-${{ needs.mutants-plan.outputs.cli_of }}
           # REQ-288: was `mutants-out/*.txt|*.json`, which matched nothing — no
           # rivet-cli mutants report has ever been uploaded, in any run.
-          path: mutants-out/mutants.out/
-          if-no-files-found: warn
+          path: |
+            mutants-out/exit-status
+            mutants-out/mutants.out/
+          if-no-files-found: error
 
-  # rivet-core mutation — diff-scoped gate, single shard, every
+  # rivet-core mutation — diff-scoped gate, in planned parts, every
   # merge-queue entry (#816 / REQ-299; moved off push and PR by
   # rust-cpu-capacity, 2026-12-09). Sibling to `mutants-cli` above: same
   # `--in-diff` cost model (proportional to changed lines, not crate size),
@@ -1565,13 +1658,19 @@ jobs:
   # crate and its integration tests would blow the per-PR budget on any
   # non-trivial diff.
   mutants-core-pr:
-    name: Mutation Testing (rivet-core, PR-diff)
-    needs: [changes, test]
+    name: Mutation Testing (rivet-core, PR-diff, part ${{ matrix.part }} of ${{ needs.mutants-plan.outputs.core_of }})
+    needs: [changes, test, mutants-plan]
     # A CI Gate need in the merge queue, like mutants-cli above
     # (rivet-mutants-gate, 2026-12-10).
     if: (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch') && needs.changes.outputs.rust == 'true'
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","rust-cpu"]') || 'ubuntu-24.04' }}
-    timeout-minutes: 45
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      # The rest wait without a runner, and their 90 minutes start later.
+      max-parallel: 6
+      matrix:
+        part: ${{ fromJSON(needs.mutants-plan.outputs.core_parts) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1593,7 +1692,8 @@ jobs:
         run: |
           rm -rf mutants-out
           find target -maxdepth 2 -name 'mutants.out*' -mtime +1 -exec rm -rf {} + 2>/dev/null || true
-      - name: Compute diff for in-diff scoping
+      - id: diff
+        name: Compute diff for in-diff scoping
         run: |
           git fetch --no-tags origin "${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha || 'main' }}" 2>/dev/null || true
           BASE="${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}"
@@ -1619,7 +1719,7 @@ jobs:
           # it to tell "ran fine, nothing in scope" apart from "crashed"
           # — both leave no mutants-out/.
           set +e
-          cargo mutants -p rivet-core -p rivet-yaml --timeout 60 --jobs 1 --output mutants-out --in-diff pr.diff -- --lib
+          cargo mutants -p rivet-core -p rivet-yaml --timeout-multiplier 3 --minimum-test-timeout 60 --jobs 1 --output mutants-out --sharding round-robin --shard "${{ matrix.part }}/${{ needs.mutants-plan.outputs.core_of }}" --in-diff pr.diff -- --lib
           echo "$?" > mutants-exit-status
           set -e
           echo "cargo-mutants exit status: $(cat mutants-exit-status)"
@@ -1644,23 +1744,67 @@ jobs:
             ls -R mutants-out 2>/dev/null || echo "(no mutants-out/ at all)"
             exit 1
           fi
+          # 0 all caught, 2 some survived, 3 some ran out of time. With 4 the
+          # tests failed without a mutant.
+          case "$(cat mutants-exit-status 2>/dev/null)" in
+            0 | 2 | 3) ;;
+            *) echo "::error::cargo-mutants gave no result (exit status $(cat mutants-exit-status 2>/dev/null || echo missing))"; exit 1 ;;
+          esac
           MISSED=0
           if [ -f "$REPORT/missed.txt" ]; then
             MISSED=$(wc -l < "$REPORT/missed.txt" | tr -d ' ')
           fi
           echo "Surviving mutants in rivet-core (diff-scoped): $MISSED"
           if [ "$MISSED" -gt 0 ]; then
-            echo "::error::$MISSED mutant(s) survived in code this PR changed — add tests to kill them (advisory — the workflow does not fail on this until promotion)"
+            echo "::error::$MISSED mutant(s) survived in code this PR changed — add tests to kill them"
             head -30 "$REPORT/missed.txt"
             exit 1
+          fi
+      - name: Keep the exit status for the verdict
+        if: always()
+        run: |
+          mkdir -p mutants-out
+          if [ -s pr.diff ]; then cp mutants-exit-status mutants-out/exit-status
+          elif [ "${{ steps.diff.outcome }}" = success ]; then echo 0 > mutants-out/exit-status
           fi
       - name: Upload mutants report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: mutants-report-rivet-core-pr-0-of-1
-          path: mutants-out/mutants.out/
-          if-no-files-found: warn
+          name: mutants-report-core-${{ matrix.part }}-of-${{ needs.mutants-plan.outputs.core_of }}
+          path: |
+            mutants-out/exit-status
+            mutants-out/mutants.out/
+          if-no-files-found: error
+
+  # One verdict over all parts: each part planned is there, all planned mutants
+  # were tried, none survived. A part that is missing or broke off is red.
+  mutants-verdict:
+    name: Mutation Testing (verdict)
+    needs: [changes, test, mutants-plan, mutants-cli, mutants-core-pr]
+    if: (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch') && needs.changes.outputs.rust == 'true'
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","light"]') || 'ubuntu-24.04' }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: tools/ci
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mutants-report-*
+          path: reports
+      - name: Every part is there and no mutant survived
+        env:
+          CLI_OF: ${{ needs.mutants-plan.outputs.cli_of }}
+          CLI_TOTAL: ${{ needs.mutants-plan.outputs.cli_total }}
+          CORE_OF: ${{ needs.mutants-plan.outputs.core_of }}
+          CORE_TOTAL: ${{ needs.mutants-plan.outputs.core_total }}
+        run: |
+          bad=0
+          bash tools/ci/mutants-verdict.sh reports mutants-report-cli "$CLI_OF" "$CLI_TOTAL" || bad=1
+          bash tools/ci/mutants-verdict.sh reports mutants-report-core "$CORE_OF" "$CORE_TOTAL" || bad=1
+          exit "$bad"
 
   # ── Fuzz testing (main only — too slow for PRs) ───────────────────
   fuzz:
@@ -2155,8 +2299,10 @@ jobs:
       - trust-ledger
       # rivet-mutants-gate (owner, 2026-12-10): diff-scoped mutation, run in
       # the merge queue only; a surviving mutant blocks the merge.
+      - mutants-plan
       - mutants-cli
       - mutants-core-pr
+      - mutants-verdict
     # Self-hosted, deliberately. This job is a `jq` read of `toJSON(needs)` —
     # a sparse checkout of tools/ci, no toolchain, no sudo — and every one of the
     # twelve jobs above runs on the self-hosted pool. Its availability was

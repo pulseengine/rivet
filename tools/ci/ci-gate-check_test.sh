@@ -89,20 +89,24 @@ done
 # Mutation jobs (rivet-mutants-gate, 2026-12-10): CI Gate needs that run in
 # the merge queue only. A skip passes on pull_request, push and schedule, or
 # when rust=false; a queue run with rust=true must have run them.
-MUT_OK="mutants-cli=success mutants-core-pr=success"
+MUT_OK="mutants-plan=success mutants-cli=success mutants-core-pr=success mutants-verdict=success"
 Q_OK="fmt=success clippy=success test=success msrv=success semver-checks=skipped deny=success docs-check=success yaml-lint=success traceability=success wasm-seam=success supply-chain=skipped kani=skipped verus=skipped rocq=skipped trust-ledger=success"
 needs success true true true $Q_OK $MUT_OK
 expect pass merge_group "queue run: mutation jobs succeeded"
-needs success true true true $Q_OK mutants-cli=skipped mutants-core-pr=success
+needs success true true true $Q_OK mutants-plan=success mutants-cli=skipped mutants-core-pr=success mutants-verdict=success
 expect fail merge_group "queue run: mutants-cli skipped although rust=true"
-needs success true true true $Q_OK mutants-cli=success mutants-core-pr=skipped
+needs success true true true $Q_OK mutants-plan=success mutants-cli=success mutants-core-pr=skipped mutants-verdict=success
 expect fail merge_group "queue run: mutants-core-pr skipped although rust=true"
-needs success true true true $ALL_OK $PROOFS_OK mutants-cli=skipped mutants-core-pr=skipped
+needs success true true true $Q_OK mutants-plan=success mutants-cli=success mutants-core-pr=success mutants-verdict=skipped
+expect fail merge_group "queue run: mutants-verdict skipped although rust=true"
+needs success true true true $Q_OK mutants-plan=success mutants-cli=skipped mutants-core-pr=failure mutants-verdict=skipped
+expect fail merge_group "queue run: a red rivet-core part, and rivet-cli skipped for it"
+needs success true true true $ALL_OK $PROOFS_OK mutants-plan=skipped mutants-cli=skipped mutants-core-pr=skipped mutants-verdict=skipped
 expect pass pull_request "PR run: mutation jobs skip by event"
 expect pass push "push run: mutation jobs skip by event"
-PROOFS=false needs success false true false fmt=skipped clippy=skipped test=success msrv=skipped semver-checks=skipped deny=skipped docs-check=success yaml-lint=success traceability=success wasm-seam=skipped supply-chain=skipped kani=skipped verus=skipped rocq=skipped trust-ledger=skipped mutants-cli=skipped mutants-core-pr=skipped
+PROOFS=false needs success false true false fmt=skipped clippy=skipped test=success msrv=skipped semver-checks=skipped deny=skipped docs-check=success yaml-lint=success traceability=success wasm-seam=skipped supply-chain=skipped kani=skipped verus=skipped rocq=skipped trust-ledger=skipped mutants-plan=skipped mutants-cli=skipped mutants-core-pr=skipped mutants-verdict=skipped
 expect pass merge_group "queue run, rust=false: mutation jobs skipped by the detector"
-for j in mutants-cli mutants-core-pr; do
+for j in mutants-plan mutants-cli mutants-core-pr mutants-verdict; do
   needs success true true true $Q_OK $MUT_OK
   sed -i.bak "s/\"$j\":{\"result\":\"success\"/\"$j\":{\"result\":\"failure\"/" "$tmp/needs.json"
   expect fail merge_group "queue run: a failed $j (surviving mutant) fails the gate"
