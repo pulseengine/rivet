@@ -68,6 +68,33 @@ use crate::store::Store;
 /// by uppercasing the type name and stripping hyphens (e.g. `"sw-req"` becomes
 /// `"SWREQ"`).
 pub fn prefix_for_type(artifact_type: &str, store: &Store) -> String {
+    prefix_in_use(artifact_type, store).unwrap_or_else(|| uppercase_prefix(artifact_type))
+}
+
+/// As [`prefix_for_type`], but a type with no artifacts yet takes the prefix
+/// of its schema `example` (`REQ-001`) before the uppercased type name
+/// (#1440).
+pub fn prefix_for_new_id(artifact_type: &str, store: &Store, schema: &Schema) -> String {
+    let from_example = || {
+        let example = schema.artifact_type(artifact_type)?.example.as_deref()?;
+        let id = example
+            .lines()
+            .find_map(|l| l.trim_start().strip_prefix("- id:"))?
+            .trim();
+        let (prefix, number) = id.rsplit_once('-')?;
+        let numbered = !number.is_empty() && number.chars().all(|c| c.is_ascii_digit());
+        let named = prefix.starts_with(|c: char| c.is_ascii_uppercase())
+            && prefix
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-');
+        (numbered && named).then(|| prefix.to_string())
+    };
+    prefix_in_use(artifact_type, store)
+        .or_else(from_example)
+        .unwrap_or_else(|| uppercase_prefix(artifact_type))
+}
+
+fn prefix_in_use(artifact_type: &str, store: &Store) -> Option<String> {
     // Scan existing artifacts of this type to learn the prefix convention.
     for id_str in store.by_type(artifact_type) {
         if let Some(dash_pos) = id_str.rfind('-') {
@@ -75,12 +102,15 @@ pub fn prefix_for_type(artifact_type: &str, store: &Store) -> String {
             let suffix = &id_str[dash_pos + 1..];
             // Verify the suffix is purely numeric (i.e. this is a PREFIX-NNN id).
             if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
-                return prefix.to_string();
+                return Some(prefix.to_string());
             }
         }
     }
+    None
+}
 
-    // Fallback: uppercase the type name with hyphens removed.
+/// Uppercase the type name with hyphens removed.
+fn uppercase_prefix(artifact_type: &str) -> String {
     artifact_type
         .split('-')
         .flat_map(|seg| seg.chars())
@@ -146,6 +176,46 @@ where
 
 // ── Validation ──────────────────────────────────────────────────────────
 
+/// Refuse a reserved top-level key, or a dotted path into one, as a key under
+/// `fields:`. See [`RESERVED_TOP_LEVEL_KEYS`] for the rationale (scope + YAML
+/// safety). Shared by `add` and `modify` (#1057).
+fn refuse_reserved_field_keys<'a>(keys: impl Iterator<Item = &'a str>) -> Result<(), Error> {
+    for key in keys {
+        // `provenance.reviewed-by` is not a path into the provenance block:
+        // it was stored as a literal dotted key under `fields:`, which the
+        // `ai-generated-needs-review` rule cannot see (#1358).
+        if let Some((head, _)) = key.split_once('.')
+            && RESERVED_TOP_LEVEL_KEYS.contains(&head)
+        {
+            let hint = if head == "provenance" {
+                " — use `rivet stamp <ID>` with --created-by, --model, --session-id \
+                 or --reviewed-by"
+            } else {
+                ""
+            };
+            return Err(Error::Validation(format!(
+                "'{key}' names a sub-field of the reserved top-level key '{head}'; \
+                 `set_fields` writes keys under `fields:` and would store it as a \
+                 literal dotted key{hint}"
+            )));
+        }
+        if RESERVED_TOP_LEVEL_KEYS.contains(&key) {
+            let hint = match key {
+                "title" => " — use the `title` / `set_title` parameter",
+                "status" => " — use the `status` / `set_status` parameter",
+                "description" => " — use the `description` / `set_description` parameter",
+                "tags" => " — use the `add_tags` / `remove_tags` parameters",
+                _ => "",
+            };
+            return Err(Error::Validation(format!(
+                "'{key}' is a reserved top-level artifact key and cannot be set via \
+                 `set_fields` (which targets the `fields:` sub-map){hint}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Validate that a new artifact can be added to the store.
 pub fn validate_add(artifact: &Artifact, store: &Store, schema: &Schema) -> Result<(), Error> {
     // Type must exist in schema
@@ -165,6 +235,12 @@ pub fn validate_add(artifact: &Artifact, store: &Store, schema: &Schema) -> Resu
             artifact.id
         )));
     }
+
+    // A field that the type itself declares is not a mistake: `controller` in
+    // the stpa schema has a `source-file`.
+    let declared = |k: &&str| type_def.fields.iter().any(|f| f.name == *k);
+    let keys = artifact.fields.keys().map(String::as_str);
+    refuse_reserved_field_keys(keys.filter(|k| !declared(k)))?;
 
     // Check required fields
     for field in &type_def.fields {
@@ -501,41 +577,9 @@ pub fn validate_modify_for_verify(
             ))
         })?;
 
-    // Reject attempts to write reserved top-level keys through `set_fields`.
-    // See [`RESERVED_TOP_LEVEL_KEYS`] for the rationale (scope + YAML safety).
-    for (key, _) in &params.set_fields {
-        // `provenance.reviewed-by` is not a path into the provenance block:
-        // it was stored as a literal dotted key under `fields:`, which the
-        // `ai-generated-needs-review` rule cannot see (#1358).
-        if let Some((head, _)) = key.split_once('.')
-            && RESERVED_TOP_LEVEL_KEYS.contains(&head)
-        {
-            let hint = if head == "provenance" {
-                " — use `rivet stamp <ID>` with --created-by, --model, --session-id \
-                 or --reviewed-by"
-            } else {
-                ""
-            };
-            return Err(Error::Validation(format!(
-                "'{key}' names a sub-field of the reserved top-level key '{head}'; \
-                 `set_fields` writes keys under `fields:` and would store it as a \
-                 literal dotted key{hint}"
-            )));
-        }
-        if RESERVED_TOP_LEVEL_KEYS.contains(&key.as_str()) {
-            let hint = match key.as_str() {
-                "title" => " — use the `title` / `set_title` parameter",
-                "status" => " — use the `status` / `set_status` parameter",
-                "description" => " — use the `description` / `set_description` parameter",
-                "tags" => " — use the `add_tags` / `remove_tags` parameters",
-                _ => "",
-            };
-            return Err(Error::Validation(format!(
-                "'{key}' is a reserved top-level artifact key and cannot be set via \
-                 `set_fields` (which targets the `fields:` sub-map){hint}"
-            )));
-        }
-    }
+    let declared = |k: &&str| type_def.fields.iter().any(|f| f.name == *k);
+    let keys = params.set_fields.iter().map(|(k, _)| k.as_str());
+    refuse_reserved_field_keys(keys.filter(|k| !declared(k)))?;
 
     // REQ-385: a value must parse as its field's declared type.
     for (key, value) in &params.set_fields {
@@ -647,12 +691,17 @@ pub fn find_file_for_type(artifact_type: &str, store: &Store) -> Option<PathBuf>
     None
 }
 
-/// Append a new artifact to a YAML file that uses the `artifacts:` list format.
-pub fn append_artifact_to_file(artifact: &Artifact, file_path: &Path) -> Result<(), Error> {
+/// Append a new artifact to the list of a YAML file that holds its type.
+pub fn append_artifact_to_file(
+    artifact: &Artifact,
+    file_path: &Path,
+    schema: &Schema,
+) -> Result<(), Error> {
     let content = std::fs::read_to_string(file_path)
         .map_err(|e| Error::Io(format!("{}: {}", file_path.display(), e)))?;
 
-    let new_content = append_artifact_yaml(&content, artifact);
+    let new_content = append_artifact_yaml(&content, artifact, schema)
+        .map_err(|e| Error::Validation(format!("{}: {e}", file_path.display())))?;
 
     std::fs::write(file_path, &new_content)
         .map_err(|e| Error::Io(format!("{}: {}", file_path.display(), e)))?;
@@ -660,21 +709,295 @@ pub fn append_artifact_to_file(artifact: &Artifact, file_path: &Path) -> Result<
     Ok(())
 }
 
-/// Append an artifact to YAML text, returning the new text.
+/// Append an artifact to the list for its type in YAML text, returning the new
+/// text. That list is `artifacts:`, or the section that the schema names for
+/// the type, such as `hazards:`.
 ///
 /// The pure half of [`append_artifact_to_file`] — reads nothing, writes
 /// nothing — so a batch can compute every file before committing any of it
 /// (REQ-367).
-#[must_use]
-pub fn append_artifact_yaml(content: &str, artifact: &Artifact) -> String {
-    let yaml_block = render_artifact_yaml(artifact);
-    let mut new_content = content.to_string();
-    if !new_content.ends_with('\n') {
-        new_content.push('\n');
+///
+/// # Errors
+/// Returns [`Error::Validation`] if the text has no list for the type, or if
+/// the new text would not read back as the old one plus the artifact, for
+/// example below a flow list `[{id: A-1}]`.
+pub fn append_artifact_yaml(
+    content: &str,
+    artifact: &Artifact,
+    schema: &Schema,
+) -> Result<String, Error> {
+    let refuse = |why: String| {
+        Error::Validation(format!(
+            "cannot add '{}' here: {why}; the file is unchanged",
+            artifact.id
+        ))
+    };
+    let read = |text: &str| {
+        rivet_yaml::from_str::<rivet_yaml::Value>(text)
+            .map_err(|e| refuse(format!("the file would not parse: {e}")))
+    };
+    let mut text = content.to_string();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
     }
-    new_content.push('\n');
-    new_content.push_str(&yaml_block);
-    new_content
+    let old = read(content)?;
+    if read(&text)? != old {
+        return Err(refuse(
+            "the file ends in a text without a line break, and a line after it would add one to \
+             the text. End the file with a line break first"
+                .into(),
+        ));
+    }
+    if old.is_null() {
+        text.push_str("artifacts:\n");
+    }
+    let keys: Vec<&str> = match old.as_mapping() {
+        Some(map) => map.iter().filter_map(|(key, _)| key.as_str()).collect(),
+        None if old.is_null() => vec!["artifacts"],
+        None => Vec::new(),
+    };
+    use crate::yaml_hir::extract_schema_driven;
+    let ty = &artifact.artifact_type;
+    let is_section = |key: &str| {
+        schema.artifact_type(ty).is_some_and(|t| {
+            t.yaml_section.as_deref() == Some(key)
+                || t.yaml_sections.iter().any(|s| s == key)
+                || t.yaml_section_suffix
+                    .as_deref()
+                    .is_some_and(|suffix| key.ends_with(suffix))
+        })
+    };
+    let mut why = None;
+    let artifacts = keys.iter().filter(|key| **key == "artifacts");
+    for key in artifacts.chain(keys.iter().filter(|key| is_section(key))) {
+        let holds = old.as_mapping().and_then(|m| m.get(*key));
+        if holds.is_some_and(|v| v.as_mapping().is_some()) {
+            let problem = format!("'{key}' has its entries in groups. Add it by hand");
+            why = why.or(Some(problem));
+            continue;
+        }
+        match append_to_list(&text, key, &keys, artifact) {
+            Err(problem) => why = why.or(Some(problem)),
+            Ok(candidates) => {
+                for new_content in candidates {
+                    let problem = match rivet_yaml::from_str(&new_content) {
+                        Err(e) => format!("the file would not parse: {e}"),
+                        Ok(new) if !is_extended_by(&old, &new, key, &artifact.id) => {
+                            "its other entries would change".into()
+                        }
+                        Ok(_) => {
+                            let file = extract_schema_driven(&new_content, schema, None);
+                            let mut read = file.artifacts.iter().map(|a| &a.artifact);
+                            match read.find(|a| a.id == artifact.id) {
+                                None => "it would not be read as an artifact".into(),
+                                Some(read) => match read_differently(artifact, read, schema) {
+                                    None => return Ok(new_content),
+                                    Some(what) => {
+                                        format!("{what} would be read back as something else")
+                                    }
+                                },
+                            }
+                        }
+                    };
+                    why = why.or(Some(problem));
+                }
+            }
+        }
+    }
+    Err(refuse(why.unwrap_or_else(|| {
+        format!(
+            "the file has no list for the type '{ty}' (its keys: {})",
+            keys.join(", ")
+        )
+    })))
+}
+
+/// What of `artifact` a loader would read back differently, if anything. In a
+/// section, a field such as `scenario` or `name` stands for the description or
+/// the title, and one such as `hazards` for links.
+fn read_differently(artifact: &Artifact, read: &Artifact, schema: &Schema) -> Option<String> {
+    let text = |s: &Option<String>| s.as_deref().unwrap_or("").replace("\r\n", "\n");
+    let links = |a: &Artifact| -> Vec<(String, String)> {
+        let pairs = a.links.iter().map(|l| (&l.link_type, &l.target));
+        pairs.map(|(l, t)| (l.clone(), t.clone())).collect()
+    };
+    // The reader of sections takes a plain `-1` or `1e-7` for a text. What was
+    // written is the number.
+    fn same(a: &rivet_yaml::Value, b: &rivet_yaml::Value) -> bool {
+        use rivet_yaml::Value;
+        match (a, b) {
+            (Value::Number(_), Value::String(text)) => {
+                rivet_yaml::from_str::<Value>(text).is_ok_and(|b| b.is_number() && same(a, &b))
+            }
+            (Value::Sequence(a), Value::Sequence(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
+            }
+            (Value::Mapping(a), Value::Mapping(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .all(|(key, a)| b.get(key).is_some_and(|b| same(a, b)))
+            }
+            _ => a == b || rivet_yaml::to_string(a).ok() == rivet_yaml::to_string(b).ok(),
+        }
+    }
+    // Named first: it is the reason if the title or the description differs.
+    let mut fields = artifact.fields.iter();
+    if let Some((key, _)) =
+        fields.find(|(key, value)| !read.fields.get(*key).is_some_and(|b| same(value, b)))
+    {
+        let link = schema
+            .artifact_type(&artifact.artifact_type)
+            .and_then(|t| t.shorthand_links.get(key))
+            .map(|link| format!(" (give a link of type '{link}' instead)"))
+            .or(match key.as_str() {
+                "scenario" => Some(" (use --description instead)".into()),
+                "name" => Some(" (use --title instead)".into()),
+                _ => None,
+            });
+        return Some(format!("the field '{key}'{}", link.unwrap_or_default()));
+    }
+    let checks = [
+        (read.artifact_type == artifact.artifact_type, "its type"),
+        (read.title == artifact.title, "its title"),
+        (
+            text(&read.description) == text(&artifact.description),
+            "its description",
+        ),
+        (read.status == artifact.status, "its status"),
+        (read.release == artifact.release, "its release"),
+        (read.tags == artifact.tags, "one of its tags"),
+        (links(read) == links(artifact), "one of its links"),
+    ];
+    checks
+        .into_iter()
+        .find_map(|(same, what)| (!same).then(|| what.into()))
+}
+
+/// The texts that `artifact` at the end of the block list under the root key
+/// `key` could give, the usual layout first. The caller reads them back: a
+/// line inside a block text can look like an entry or like a root key.
+fn append_to_list(
+    text: &str,
+    key: &str,
+    keys: &[&str],
+    artifact: &Artifact,
+) -> Result<Vec<String>, String> {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let after = |line: &str, key: &str| {
+        let line = line.trim_start_matches('\u{feff}');
+        let quote = ['"', '\''].into_iter().find(|q| line.starts_with(*q));
+        let mut rest = line.trim_start_matches(['"', '\'']).strip_prefix(key)?;
+        if let Some(quote) = quote {
+            rest = rest.strip_prefix(quote)?;
+        }
+        Some(rest.trim_start().strip_prefix(':')?.trim().to_string())
+    };
+    let Some((start, value)) = lines
+        .iter()
+        .enumerate()
+        .find_map(|(i, line)| Some((i, after(line, key)?)))
+    else {
+        return Err(format!("the key '{key}' is not at the start of a line"));
+    };
+    let end = (start + 1..lines.len())
+        .find(|&i| lines[i].starts_with("...") || keys.iter().any(|k| after(lines[i], k).is_some()))
+        .unwrap_or(lines.len());
+    // `artifacts: []` takes no entry below it.
+    let empty = value
+        .strip_prefix('[')
+        .and_then(|rest| rest.trim_start().strip_prefix(']'));
+    let head = match empty {
+        Some(comment) => {
+            let line = lines[start];
+            let line_end = if line.ends_with("\r\n") { "\r\n" } else { "\n" };
+            let name = line.split('[').next().unwrap_or(line).trim_end();
+            format!("{}{name}{comment}{line_end}", lines[..start].concat())
+        }
+        None => lines[..=start].concat(),
+    };
+
+    let list = &lines[start + 1..end];
+    let mut columns: Vec<usize> = list
+        .iter()
+        .map(|l| (l, l.trim_start()))
+        .filter(|(_, item)| item.starts_with("- ") || item.trim_end() == "-")
+        .map(|(l, item)| l.len() - item.len())
+        .collect();
+    columns.sort_unstable();
+    columns.dedup();
+    // A blank line separates two artifacts, not the root key from the first.
+    // After a `|+` text it would belong to the text.
+    let separators: &[&str] = if columns.is_empty() {
+        &[""]
+    } else {
+        &["\n", ""]
+    };
+    if columns.is_empty() {
+        columns.push(2);
+    }
+    // Comments at the margin before the next root key are about that key.
+    let content = list
+        .iter()
+        .rposition(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        .map_or(0, |i| i + 1);
+    let places = if end == lines.len() {
+        [list.len(), content]
+    } else {
+        [content, list.len()]
+    };
+
+    let entry = render_artifact_yaml(artifact, key != "artifacts");
+    let mut candidates = Vec::new();
+    for column in columns {
+        let indent = " ".repeat(column);
+        let mut block = String::new();
+        for line in entry.lines() {
+            let line = line.strip_prefix("  ").unwrap_or(line);
+            if !line.is_empty() {
+                block.push_str(&indent);
+            }
+            block.push_str(line);
+            block.push('\n');
+        }
+        for place in places {
+            for separator in separators {
+                candidates.push(format!(
+                    "{head}{}{separator}{block}{}{}",
+                    list[..place].concat(),
+                    list[place..].concat(),
+                    lines[end..].concat()
+                ));
+            }
+        }
+    }
+    Ok(candidates)
+}
+
+/// Whether `new` is `old` with one entry `id` added at the end of the list
+/// under the root key `key`.
+fn is_extended_by(old: &rivet_yaml::Value, new: &rivet_yaml::Value, key: &str, id: &str) -> bool {
+    use rivet_yaml::Value;
+    let Some(new_map) = new.as_mapping() else {
+        return false;
+    };
+    let null = Value::Null;
+    let before = |key: &Value| old.as_mapping().and_then(|m| m.get(key)).unwrap_or(&null);
+    let same_keys = old.as_mapping().is_none_or(|m| m.len() == new_map.len());
+    same_keys
+        && new_map.iter().all(|(k, value)| {
+            let before = before(k);
+            if k.as_str() != Some(key) {
+                return before == value;
+            }
+            let entries = before.as_sequence().map_or(&[][..], |s| s.as_slice());
+            (before.is_null() || before.as_sequence().is_some())
+                && value
+                    .as_sequence()
+                    .and_then(|s| s.split_last())
+                    .is_some_and(|(last, rest)| {
+                        rest == entries && last.get("id").and_then(Value::as_str) == Some(id)
+                    })
+        })
 }
 
 /// Add a link to an artifact in YAML text, returning the new text.
@@ -685,8 +1008,10 @@ pub fn add_link_yaml(content: &str, source_id: &str, link: &Link) -> Result<Stri
     crate::yaml_edit::add_link_yaml(content, source_id, link)
 }
 
-/// Render a single artifact as YAML suitable for appending under `artifacts:`.
-fn render_artifact_yaml(artifact: &Artifact) -> String {
+/// Render a single artifact as an entry of `artifacts:`, or of a `section` such
+/// as `hazards:`. There the section is the type, `type:` can be a field of its
+/// own, and the fields stand beside the title.
+fn render_artifact_yaml(artifact: &Artifact, section: bool) -> String {
     // Exhaustiveness guard (#634): destructure `Artifact` here so any new
     // struct field fails to compile — forcing an explicit decision about
     // whether the emitter needs to serialize it. Do NOT collapse this into
@@ -716,10 +1041,12 @@ fn render_artifact_yaml(artifact: &Artifact) -> String {
 
     let mut lines = Vec::new();
 
-    use crate::yaml_edit::{yaml_quote_inline_scalar, yaml_render_scalar_value};
+    use crate::yaml_edit::{yaml_flow_list, yaml_quote_inline_scalar, yaml_render_scalar_value};
 
     lines.push(format!("  - id: {id}"));
-    lines.push(format!("    type: {artifact_type}"));
+    if !section {
+        lines.push(format!("    type: {artifact_type}"));
+    }
     // Values are YAML-safe-quoted (colons, leading specials, etc.) and
     // multi-line values become block-literal scalars — reusing the same emitter
     // the modify/set path uses, so `add` never writes invalid YAML.
@@ -744,30 +1071,36 @@ fn render_artifact_yaml(artifact: &Artifact) -> String {
     }
 
     if !tags.is_empty() {
-        let tag_list: Vec<String> = tags.iter().map(|t| yaml_quote_inline_scalar(t)).collect();
-        lines.push(format!("    tags: [{}]", tag_list.join(", ")));
+        lines.push(format!("    tags: {}", yaml_flow_list(tags)));
     }
 
     if !fields.is_empty() {
-        lines.push("    fields:".to_string());
+        let depth = if section { 4 } else { 6 };
+        let pad = " ".repeat(depth);
+        if !section {
+            lines.push("    fields:".to_string());
+        }
         for (key, value) in fields {
             match value {
                 rivet_yaml::Value::String(s) => {
-                    lines.push(format!("      {key}: {}", yaml_render_scalar_value(s, 6)));
+                    lines.push(format!(
+                        "{pad}{key}: {}",
+                        yaml_render_scalar_value(s, depth)
+                    ));
                 }
-                rivet_yaml::Value::Number(n) => lines.push(format!("      {key}: {n}")),
-                rivet_yaml::Value::Bool(b) => lines.push(format!("      {key}: {b}")),
+                rivet_yaml::Value::Number(n) => lines.push(format!("{pad}{key}: {n}")),
+                rivet_yaml::Value::Bool(b) => lines.push(format!("{pad}{key}: {b}")),
                 // Nested sequence/mapping: emit as properly-indented YAML under
                 // the key (serde produces valid YAML; we just shift it right),
                 // not as a block-scalar string — so a list field stays a list.
                 other => {
-                    lines.push(format!("      {key}:"));
+                    lines.push(format!("{pad}{key}:"));
                     let nested = rivet_yaml::to_string(other).unwrap_or_default();
                     for nl in nested.lines() {
                         if nl.is_empty() {
                             lines.push(String::new());
                         } else {
-                            lines.push(format!("        {nl}"));
+                            lines.push(format!("{pad}  {nl}"));
                         }
                     }
                 }
@@ -816,18 +1149,16 @@ fn render_artifact_yaml(artifact: &Artifact) -> String {
             federation: _federation,
         } = prov;
         lines.push("    provenance:".to_string());
-        lines.push(format!("      created-by: {created_by}"));
-        if let Some(m) = model {
-            lines.push(format!("      model: {m}"));
-        }
-        if let Some(sid) = session_id {
-            lines.push(format!("      session-id: {sid}"));
-        }
-        if let Some(ts) = timestamp {
-            lines.push(format!("      timestamp: {ts}"));
-        }
-        if let Some(rb) = reviewed_by {
-            lines.push(format!("      reviewed-by: {rb}"));
+        for (key, text) in [
+            ("created-by", Some(created_by)),
+            ("model", model.as_ref()),
+            ("session-id", session_id.as_ref()),
+            ("timestamp", timestamp.as_ref()),
+            ("reviewed-by", reviewed_by.as_ref()),
+        ] {
+            if let Some(text) = text {
+                lines.push(format!("      {key}: {}", yaml_quote_inline_scalar(text)));
+            }
         }
     }
 
@@ -946,19 +1277,9 @@ impl StagedWrites {
     pub fn commit(self) -> Result<usize, Error> {
         let n = self.files.len();
         for (path, content) in self.files {
-            // Same directory, so the rename is within one filesystem and is
-            // therefore atomic; a temp file elsewhere would degrade to a copy.
-            let tmp = path.with_extension(format!(
-                "{}.rivet-tmp",
-                path.extension().map_or("", |e| e.to_str().unwrap_or(""))
-            ));
-            std::fs::write(&tmp, &content)
-                .map_err(|e| Error::Io(format!("{}: {}", tmp.display(), e)))?;
-            std::fs::rename(&tmp, &path).map_err(|e| {
-                // Leave no debris behind if the rename is what failed.
-                let _ = std::fs::remove_file(&tmp);
-                Error::Io(format!("{}: {}", path.display(), e))
-            })?;
+            // The rename would put a new file in place of a link.
+            let path = path.canonicalize().unwrap_or(path);
+            crate::own_files::replace(&path, &content)?;
         }
         Ok(n)
     }
@@ -1587,7 +1908,7 @@ mod tests {
         artifact.status = Some("draft".to_string());
         artifact.tags = vec!["core".to_string(), "test".to_string()];
 
-        let yaml = render_artifact_yaml(&artifact);
+        let yaml = render_artifact_yaml(&artifact, false);
         assert!(yaml.contains("- id: REQ-099"));
         assert!(yaml.contains("type: requirement"));
         assert!(yaml.contains("title: Test artifact"));
@@ -1610,7 +1931,7 @@ mod tests {
         artifact.status = Some("draft".to_string());
         artifact.tags = vec!["core".to_string()];
 
-        let body = render_artifact_yaml(&artifact);
+        let body = render_artifact_yaml(&artifact, false);
         // Must parse as a real artifacts document (the bug failed here).
         let doc = format!("schema: dev\nartifacts:\n{body}");
         let parsed: rivet_yaml::Value =
@@ -1640,7 +1961,7 @@ mod tests {
             ]),
         );
 
-        let body = render_artifact_yaml(&artifact);
+        let body = render_artifact_yaml(&artifact, false);
         let doc = format!("schema: dev\nartifacts:\n{body}");
         let parsed: rivet_yaml::Value =
             rivet_yaml::from_str(&doc).expect("rendered artifact YAML must parse");
@@ -1672,7 +1993,7 @@ mod tests {
             federation: None,
         });
 
-        let body = render_artifact_yaml(&artifact);
+        let body = render_artifact_yaml(&artifact, false);
         let doc = format!("schema: dev\nartifacts:\n{body}");
         let parsed: rivet_yaml::Value =
             rivet_yaml::from_str(&doc).expect("rendered artifact YAML must parse");
@@ -1691,7 +2012,7 @@ mod tests {
         let mut artifact = artifact_with_links("REQ-099", "requirement", &[]);
         artifact.title = "T".to_string();
         artifact.provenance = None;
-        let body = render_artifact_yaml(&artifact);
+        let body = render_artifact_yaml(&artifact, false);
         assert!(
             !body.contains("provenance:"),
             "unstamped add must not emit a provenance block, got:\n{body}"
@@ -1735,7 +2056,7 @@ mod tests {
             .fields_per_variant
             .insert("automotive".to_string(), overlay);
 
-        let body = render_artifact_yaml(&artifact);
+        let body = render_artifact_yaml(&artifact, false);
         assert!(
             !body.contains("fields-per-variant:"),
             "no add-path populates fields_per_variant today (#634). If this now \
@@ -1769,7 +2090,7 @@ mod tests {
             }),
         }];
 
-        let body = render_artifact_yaml(&artifact);
+        let body = render_artifact_yaml(&artifact, false);
         // Emitter today writes only the flat `target: <id>` — no `org:`,
         // no `contract:`, no `sha256:`, no `anchor:` sub-keys.
         assert!(
@@ -1814,7 +2135,7 @@ mod tests {
             }),
         });
 
-        let body = render_artifact_yaml(&artifact);
+        let body = render_artifact_yaml(&artifact, false);
         assert!(
             body.contains("created-by: supplier-pull"),
             "existing provenance fields still emitted, got:\n{body}"
@@ -2020,5 +2341,219 @@ mod tests {
         // A dotted key whose head is not reserved is still a domain field.
         assert!(validate_modify("REQ-1", &with("asil.level"), &store, &schema).is_ok());
         assert!(validate_modify("REQ-1", &with("priority"), &store, &schema).is_ok());
+    }
+
+    /// `add` wrote the entry at a fixed column. In a list at another column,
+    /// or below `artifacts: []`, the file no longer parsed, and `add` reported
+    /// success.
+    // rivet: verifies REQ-031
+    #[test]
+    fn an_added_artifact_goes_into_the_list_as_it_is_written() {
+        let old = "id: REQ-1\n@type: requirement\n@title: t\n";
+        let schema = make_test_schema();
+        let artifact = Artifact {
+            id: "REQ-2".into(),
+            artifact_type: "requirement".into(),
+            title: "new".into(),
+            description: Some("one\n\ntwo\n".into()),
+            ..Default::default()
+        };
+        let item = |dash: &str| format!("{dash}- {}", old.replace('@', &format!("{dash}  ")));
+        for (src, before) in [
+            ("artifacts: []\n".to_string(), 0),
+            ("artifacts: [ ] # c\n".into(), 0),
+            ("artifacts:\n".into(), 0),
+            ("artifacts: # c".into(), 0),
+            ("# c\n".into(), 0),
+            (String::new(), 0),
+            (format!("artifacts:\n{}", item("")), 1),
+            (format!("artifacts:\n{}", item("  ")), 1),
+            (format!("artifacts: # c\n{}", item("    ")), 1),
+            (format!("artifacts:\n{}", item("  ")).trim_end().into(), 1),
+            (
+                format!("artifacts:\n{}", item("  ")).replace('\n', "\r\n"),
+                1,
+            ),
+            (
+                format!("artifacts:\n{}    description: |+\n      x\n\n", item("  ")),
+                1,
+            ),
+        ] {
+            let out = append_artifact_yaml(&src, &artifact, &schema)
+                .unwrap_or_else(|e| panic!("{src:?}: {e}"));
+            let v: rivet_yaml::Value = rivet_yaml::from_str(&out).unwrap();
+            let list = v["artifacts"].as_sequence().unwrap();
+            assert_eq!(list.len(), before + 1, "{out}");
+            assert_eq!(list[before]["description"].as_str(), Some("one\n\ntwo\n"));
+            if before == 1 {
+                assert!(out.starts_with(src.trim_end()), "{src:?} changed: {out:?}");
+                let was: rivet_yaml::Value = rivet_yaml::from_str(&src).unwrap();
+                assert_eq!(list[0], was["artifacts"][0], "{out}");
+            }
+        }
+        for key in ["\u{feff}artifacts:", "\"artifacts\":", "'artifacts' :"] {
+            for (src, count) in [
+                (format!("{key} []\n"), 1),
+                (format!("{key}\n{}", item("")), 2),
+                (format!("{key}\n{}...\n", item("  ")), 2),
+            ] {
+                let out = append_artifact_yaml(&src, &artifact, &schema).unwrap();
+                assert!(out.starts_with(key), "{out}");
+                let v: rivet_yaml::Value = rivet_yaml::from_str(&out).unwrap();
+                assert_eq!(v["artifacts"].as_sequence().unwrap().len(), count, "{out}");
+            }
+        }
+        // The list at the end counts, not the first one or a `- ` in a text.
+        for first in [
+            "losses:\n- id: L-1\n",
+            "losses:\n    - id: L-1\n      x: |\n        - a\n",
+            "metadata:\n  authors:\n        - a\n",
+        ] {
+            for dash in ["", "  ", "    "] {
+                let src = format!("{first}artifacts:\n{}", item(dash));
+                let out = append_artifact_yaml(&src, &artifact, &schema).unwrap();
+                assert!(out.starts_with(&src), "{out}");
+                let v: rivet_yaml::Value = rivet_yaml::from_str(&out).unwrap();
+                assert_eq!(v["artifacts"].as_sequence().unwrap().len(), 2, "{out}");
+            }
+        }
+        for (src, why) in [
+            (
+                "artifacts:\n  - id: REQ-1\n    x: |\n      a",
+                "End the file with a line break",
+            ),
+            ("artifacts: [{id: REQ-1}]\n", "would not parse"),
+            (
+                "hazards:\n  - id: H-1\n",
+                "no list for the type 'requirement'",
+            ),
+            ("- id: REQ-1\n", "no list for the type 'requirement'"),
+        ] {
+            let e = append_artifact_yaml(src, &artifact, &schema)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                e.contains(why) && e.contains("the file is unchanged"),
+                "{src:?}: {e}"
+            );
+        }
+    }
+
+    /// `add` wrote the entry at the end of the file. A hazard went below
+    /// `sub-hazards:`, was read as a sub-hazard, and `add` reported success.
+    // rivet: verifies REQ-031
+    #[test]
+    fn an_added_artifact_goes_into_the_list_for_its_type() {
+        let schema = crate::embedded::load_schemas_with_fallback(
+            &["common".into(), "stpa".into()],
+            Path::new("no-schemas-here"),
+        )
+        .unwrap();
+        let artifact = |id: &str, ty: &str| Artifact {
+            id: id.into(),
+            artifact_type: ty.into(),
+            title: "new".into(),
+            description: Some("one\n\ntwo\n".into()),
+            fields: [("severity", "high"), ("note", "a\nb\n")]
+                .map(|(k, v)| (k.to_string(), rivet_yaml::Value::from(v)))
+                .into(),
+            ..Default::default()
+        };
+        let hazards = "hazards:\n  - id: H-1\n    title: h\n    description: |\n      sub-hazards:\n      - x\n";
+        let subs = "# About the parts.\nsub-hazards:\n- id: H-1.1\n  title: s\n  parent: H-1\n";
+        for src in [format!("{hazards}\n{subs}"), format!("{subs}\n{hazards}")] {
+            for (id, ty, key) in [
+                ("H-2", "hazard", "hazards"),
+                ("H-1.2", "sub-hazard", "sub-hazards"),
+            ] {
+                let new = artifact(id, ty);
+                let out = append_artifact_yaml(&src, &new, &schema).unwrap();
+                let v: rivet_yaml::Value = rivet_yaml::from_str(&out).unwrap();
+                assert_eq!(v[key].as_sequence().unwrap().len(), 2, "{out}");
+                assert!(out.contains("# About the parts.\nsub-hazards:"), "{out}");
+                let read = crate::yaml_hir::extract_schema_driven(&out, &schema, None);
+                assert_eq!(read.artifacts.len(), 3, "{out}");
+                let added = read.artifacts.iter().find(|a| a.artifact.id == id);
+                let added = &added.unwrap().artifact;
+                assert_eq!(added.artifact_type, ty);
+                assert_eq!(added.description, new.description);
+                assert_eq!(added.fields, new.fields);
+            }
+            let e = append_artifact_yaml(&src, &artifact("L-1", "loss"), &schema).unwrap_err();
+            assert!(e.to_string().contains("no list for the type 'loss'"), "{e}");
+        }
+        // What stands for another value in a section would replace it.
+        for (ty, key, value) in [
+            ("loss-scenario", "scenario", "x"),
+            ("controller", "name", "x"),
+            ("loss-scenario", "hazards", "[H-1]"),
+        ] {
+            let mut new = artifact("X-1", ty);
+            new.fields
+                .insert(key.into(), rivet_yaml::Value::from(value));
+            let src = "loss-scenarios: []\ncontrollers: []\n";
+            let e = append_artifact_yaml(src, &new, &schema).unwrap_err();
+            assert!(e.to_string().contains(&format!("the field '{key}'")), "{e}");
+            let link = "a link of type 'leads-to-hazard' instead";
+            assert_eq!(e.to_string().contains(link), key == "hazards", "{e}");
+        }
+        // Texts that YAML would read as something else are quoted.
+        for text in [
+            " a\n b",
+            "a\n\n",
+            "\n",
+            "a\n\tb",
+            "a\u{1}\nb",
+            "\u{feff}a",
+            "0x1F",
+            "a\rb",
+        ] {
+            let mut new = artifact("H-2", "hazard");
+            new.title = text.into();
+            new.description = Some(text.into());
+            new.tags = vec![text.into(), "a,b".into(), "[c".into()];
+            new.fields.insert("k".into(), rivet_yaml::Value::from(text));
+            let out = append_artifact_yaml(hazards, &new, &schema)
+                .unwrap_or_else(|e| panic!("{text:?}: {e}"));
+            let read = crate::yaml_hir::extract_schema_driven(&out, &schema, None);
+            let read = &read.artifacts.last().unwrap().artifact;
+            assert_eq!(read.description, new.description);
+            assert_eq!((&read.title, &read.tags), (&new.title, &new.tags));
+        }
+        // A number is written plain, and this reader takes `-1` for a text.
+        for number in ["-1", "-0.5", "1e-7", "7", "0.25"] {
+            let mut new = artifact("H-2", "hazard");
+            let value: rivet_yaml::Value = rivet_yaml::from_str(number).unwrap();
+            assert!(value.as_f64().is_some(), "{number}");
+            let nested = format!("{{l: [{number}, a], m: {{n: {number}}}}}");
+            new.fields.insert("k".into(), value.clone());
+            new.fields
+                .insert("nested".into(), rivet_yaml::from_str(&nested).unwrap());
+            let out = append_artifact_yaml(hazards, &new, &schema)
+                .unwrap_or_else(|e| panic!("{number}: {e}"));
+            let read: rivet_yaml::Value = rivet_yaml::from_str(&out).unwrap();
+            let entry = read["hazards"].as_sequence().unwrap().last().unwrap();
+            assert_eq!(entry["k"], value, "{out}");
+        }
+        // `scenario` and `name` stand for the description and the title.
+        for (key, option) in [("scenario", "--description"), ("name", "--title")] {
+            let mut new = artifact("H-2", "hazard");
+            new.fields.insert(key.into(), "S".into());
+            let e = append_artifact_yaml(hazards, &new, &schema).unwrap_err();
+            assert!(e.to_string().contains(option), "{e}");
+        }
+        // UCAs stand in groups, and `add` cannot know which one is meant.
+        let groups = "core-ucas:\n  providing:\n    - id: UCA-1\n      title: u\n";
+        let e = append_artifact_yaml(groups, &artifact("UCA-2", "uca"), &schema).unwrap_err();
+        assert!(e.to_string().contains("in groups"), "{e}");
+        // An empty section, and a list that is followed by another key.
+        let new = artifact("H-1", "hazard");
+        for src in [
+            "hazards: []\nother: 1\n",
+            "hazards:\n\n# next\nother: |\n  a\n",
+        ] {
+            let out = append_artifact_yaml(src, &new, &schema).unwrap();
+            assert!(out.starts_with("hazards:\n  - id: H-1\n"), "{out}");
+        }
     }
 }

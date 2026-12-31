@@ -660,7 +660,7 @@ first commit.
 {
   "command": "review-export",
   "commit": "<full 40-character sha of HEAD>",
-  "release": "v0.44.1",
+  "release": "v0.44.2",
   "since": null,
   "count": 1,
   "artifacts": [
@@ -669,7 +669,7 @@ first commit.
       "type": "requirement",
       "title": "Text-file-first artifact management",
       "status": "approved",
-      "release": "v0.44.1",
+      "release": "v0.44.2",
       "description": "Multi-line description, or null",
       "tags": ["core"],
       "fields": { "priority": "must" },
@@ -1722,6 +1722,11 @@ rivet sync
 
 For `git` externals: clones or fetches the repo
 For `path` externals: creates a symlink
+
+When a link takes the place of a clone (`--local`, or `path:` instead of `git:`),
+rivet deletes the clone only if every file in it is as rivet's last sync left it.
+Otherwise it moves the clone to `.rivet/repos/.kept/<prefix>-<n>` and says so.
+Delete that folder yourself when you no longer need it.
 
 ### `rivet lock`
 
@@ -4178,6 +4183,11 @@ rivet schema migrate aspice --abort          # restore everything from snapshot
 ```
 
 The default invocation is plan-only and never modifies the project tree.
+
+`--apply` edits the lines of the files, so comments and the way a value is
+written stay. It works out every file before it changes the first one. An
+artifact it cannot edit by lines, for example one with `fields: {…}` over
+several lines, is named, and no file is changed.
 
 ## Discovering recipes (`--list`)
 

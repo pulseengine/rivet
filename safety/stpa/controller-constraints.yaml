@@ -753,3 +753,153 @@ controller-constraints:
     provenance:
       created-by: ai-assisted
       timestamp: 2026-04-07T03:40:26Z
+
+  # =========================================================================
+  # Failures that were reported as success (found in December 2026)
+  # =========================================================================
+  - id: CC-C-28
+    controller: CTRL-CORE
+    constraint: >
+      Core must load every value with the text the YAML 1.2 rules give it,
+      or report an error with file, line and column.
+    ucas: [UCA-C-28]
+    hazards: [H-25]
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-6
+      timestamp: 2026-12-22T22:00:00Z
+
+  - id: CC-C-29
+    controller: CTRL-CORE
+    constraint: >
+      Core must report an error for a file under a source path that is a
+      list of artifacts without the `artifacts:` key.
+    ucas: [UCA-C-29]
+    hazards: [H-25, H-3]
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-6
+      timestamp: 2026-12-22T22:00:00Z
+
+  - id: CC-C-30
+    controller: CTRL-CORE
+    constraint: >
+      Core must report every top-level list in a file under a source path
+      that it does not load, with the file and the name of the list.
+    ucas: [UCA-C-30]
+    hazards: [H-25, H-3]
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-6
+      timestamp: 2026-12-22T23:31:00Z
+
+  - id: CC-L-8
+    controller: CTRL-CLI
+    constraint: >
+      CLI must report a change to an artifact file as done only when the
+      written file still parses and holds every artifact it held before.
+    ucas: [UCA-L-8]
+    hazards: [H-24, H-1]
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-6
+      timestamp: 2026-12-22T22:00:00Z
+
+  - id: CC-L-9
+    controller: CTRL-CLI
+    constraint: >
+      CLI must put an external that names a branch on the commit the remote
+      has for that branch, or fail and say why.
+    ucas: [UCA-L-9]
+    hazards: [H-1, H-3]
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-6
+      timestamp: 2026-12-22T22:00:00Z
+
+
+  - id: CC-L-10
+    controller: CTRL-CLI
+    constraint: >
+      CLI must not replace an artifact file unless the new files hold every
+      value of the old one with the same text at the same place, shown
+      without the parser that read the old file.
+    ucas: [UCA-L-10]
+    hazards: [H-25, H-1]
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-6
+      timestamp: 2026-12-22T23:31:00Z
+
+  - id: CC-L-11
+    controller: CTRL-CLI
+    constraint: >
+      CLI must report a new artifact as added only when the written file is
+      read back with that artifact under the type that was asked for.
+    ucas: [UCA-L-11]
+    hazards: [H-1, H-3]
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-6
+      timestamp: 2026-12-23T12:15:00Z
+
+  - id: CC-L-12
+    controller: CTRL-CLI
+    constraint: >
+      CLI must not delete or leave behind a commit, a stash or a file in an
+      external's clone that no remote has, unless the user forces it and is
+      told what is lost.
+    ucas: [UCA-L-12]
+    hazards: [H-26]
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-6
+      timestamp: 2026-12-23T13:30:00Z
+
+  - id: CC-L-13
+    controller: CTRL-CLI
+    constraint: >
+      CLI must run git for an external only in that external's clone, and must
+      stop if the clone is not a usable repository.
+    ucas: [UCA-L-13]
+    hazards: [H-26]
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-6
+      timestamp: 2026-12-24T11:00:00Z
+
+  - id: CC-L-14
+    controller: CTRL-CLI
+    constraint: >
+      CLI must read an edited file back before it writes it, and refuse the
+      edit if anything but the named artifact would change.
+    ucas: [UCA-L-14]
+    hazards: [H-1, H-3]
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-6
+      timestamp: 2026-12-24T11:00:00Z
+
+  - id: CC-L-15
+    controller: CTRL-CLI
+    constraint: >
+      CLI must hold a lock on the project from before it reads the artifacts
+      until after it has written them, in every command that edits.
+    ucas: [UCA-L-15]
+    hazards: [H-1, H-3]
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-6
+      timestamp: 2026-12-24T16:00:00Z
+
+  - id: CC-L-16
+    controller: CTRL-CLI
+    constraint: >
+      CLI must undo a migration only in the files that the migration changed,
+      all of them, and must keep what the user added or changed since.
+    ucas: [UCA-L-16]
+    hazards: [H-1, H-3]
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-6
+      timestamp: 2026-12-24T19:00:00Z

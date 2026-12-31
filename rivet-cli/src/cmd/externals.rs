@@ -36,7 +36,9 @@ pub(crate) fn cmd_sync(cli: &Cli, local_only: bool, force: bool, locked: bool) -
         eprintln!("Using --local: preferring path externals, skipping git fetch/clone");
     }
     if force {
-        eprintln!("Using --force: will discard uncommitted changes in git external checkouts");
+        eprintln!(
+            "Using --force: discards uncommitted changes in git external checkouts, listed below if any"
+        );
     }
 
     // Ensure .rivet/ is gitignored

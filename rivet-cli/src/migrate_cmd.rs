@@ -43,6 +43,7 @@ use rivet_core::migrate::{
     self, ActionClass, ChangeKind, MigrationLayout, MigrationManifest, MigrationRecipeFile,
     MigrationState, PlannedChange, RecipeEntry, ResolutionStatus, RewriteMap, list_recipes,
 };
+use rivet_core::own_files::{self, check_inside};
 
 /// Resolve a recipe by `target_preset` against (in order):
 ///   1. `<schemas_dir>/migrations/<source>-to-<target>.yaml` on disk
@@ -195,6 +196,16 @@ pub fn cmd_plan(
     source_preset: &str,
     target_preset: &str,
 ) -> Result<bool> {
+    // The name comes from rivet.yaml and becomes part of the name of a folder.
+    let dir_name = timestamp_dir(source_preset, target_preset);
+    own_files::check_name(&dir_name)?;
+    if dir_name.contains('/') {
+        anyhow::bail!(
+            "'{source_preset}' (the first schema in rivet.yaml) or '{target_preset}' has a `/` in it, \
+             so no folder for the migration can be named after them. Nothing was changed"
+        );
+    }
+
     // 1. Resolve recipe.
     let recipe_file = resolve_recipe(schemas_dir, source_preset, target_preset)?;
     let recipe = &recipe_file.migration;
@@ -221,10 +232,9 @@ pub fn cmd_plan(
     let rewrite = migrate::diff_artifacts(recipe, &artifacts, Some(&target_schema));
 
     // 5. Persist to .rivet/migrations/<ts>/.
-    let dir_name = timestamp_dir(source_preset, target_preset);
     let layout = MigrationLayout::new(project_root, &dir_name);
-    std::fs::create_dir_all(&layout.root)
-        .with_context(|| format!("creating {}", layout.root.display()))?;
+    refuse_links(project_root, &layout)?;
+    own_files::make_folder(project_root, &layout.root)?;
 
     write_plan(&layout, &rewrite)?;
     write_manifest(&layout, recipe, &rewrite, MigrationState::Planned)?;
@@ -267,12 +277,12 @@ pub fn cmd_apply(
     target_preset: &str,
 ) -> Result<bool> {
     // 1. Resolve the latest planned migration. If none, plan first.
-    let layout = match migrate::find_latest_migration(project_root) {
+    let layout = match latest_migration(project_root)? {
         Some(l) if matches!(l.read_state().ok(), Some(MigrationState::Planned)) => l,
         _ => {
             println!("No PLANNED migration found — running plan first.");
             cmd_plan(project_root, schemas_dir, source_preset, target_preset)?;
-            migrate::find_latest_migration(project_root)
+            latest_migration(project_root)?
                 .ok_or_else(|| anyhow::anyhow!("plan failed to write a migration directory"))?
         }
     };
@@ -281,28 +291,62 @@ pub fn cmd_apply(
     let rewrite = read_plan(&layout)?;
 
     // 3. Mark IN_PROGRESS, snapshot the current state.
-    layout.write_state(MigrationState::InProgress)?;
-    snapshot_project(project_root, &layout.snapshot_dir())?;
+    let by_file = rewrite.by_file();
+    let files = by_file
+        .keys()
+        .map(|file| {
+            path_in_project(project_root, file).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{file} is outside of the project, where --abort could not bring it back. \
+                     Nothing was changed. Migrate the project it belongs to instead"
+                )
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
 
-    // 4. Resolve recipe again (we need the live recipe object for apply).
+    // 4. Resolve recipe again (we need the live recipe object for apply), and
+    //    work out every file before the first one is written.
     let recipe_file = resolve_recipe(schemas_dir, source_preset, target_preset)?;
     let recipe = &recipe_file.migration;
-
-    // 5. Apply mechanical/decidable per-file (skip conflict-class entries).
-    let by_file = rewrite.by_file();
-    let mut rewrites_applied = 0usize;
-    for (file_path, changes) in &by_file {
-        let path = resolve_artifact_path(project_root, file_path);
+    let mut rewritten = Vec::new();
+    for ((file_path, changes), sub) in by_file.iter().zip(&files) {
+        check_inside(project_root, sub)?;
+        let path = project_file(project_root, file_path)?;
         let original = std::fs::read_to_string(&path)
             .with_context(|| format!("reading {}", path.display()))?;
-        let new_content = migrate::apply_to_file_partial(&original, changes, recipe)
-            .with_context(|| format!("rewriting {}", path.display()))?;
-        if new_content != original {
-            std::fs::write(&path, &new_content)
-                .with_context(|| format!("writing {}", path.display()))?;
-            rewrites_applied += 1;
+        let refused = || format!("{}, nothing was changed", path.display());
+        let new =
+            migrate::apply_to_file_partial(&original, changes, recipe).with_context(refused)?;
+        for conflict in changes.iter().filter(|c| c.action == ActionClass::Conflict) {
+            if matches!(conflict.change, ChangeKind::FieldValueConflict { .. }) {
+                let id = &conflict.artifact_id;
+                migrate::write_conflict_markers(&new, id, conflict, source_preset, target_preset)
+                    .with_context(|| {
+                    let line = migrate::line_of(&original, id);
+                    format!("{} line {line}, nothing was changed", path.display())
+                })?;
+            }
+        }
+        if new != original {
+            rewritten.push((path, new));
         }
     }
+    let snapshot = layout.snapshot_dir();
+    if snapshot.symlink_metadata().is_ok() {
+        anyhow::bail!(
+            "{} is there although nothing was applied yet. Look into it, delete it and run this \
+             again. Nothing was changed",
+            snapshot.display()
+        );
+    }
+    snapshot_project(project_root, &snapshot, &files)?;
+    layout.write_state(MigrationState::InProgress)?;
+
+    // 5. Apply mechanical/decidable per-file (skip conflict-class entries).
+    for (path, new) in &rewritten {
+        std::fs::write(path, new).with_context(|| format!("writing {}", path.display()))?;
+    }
+    let rewrites_applied = rewritten.len();
 
     // 6. Pause at the first unresolved conflict, if any.
     if let Some(conflict) = next_unresolved_conflict(&layout, &rewrite)? {
@@ -360,7 +404,7 @@ pub fn cmd_apply(
 
 /// `rivet schema migrate <target> --continue`.
 pub fn cmd_continue(project_root: &Path, schemas_dir: &Path) -> Result<bool> {
-    let layout = migrate::find_latest_migration(project_root)
+    let layout = latest_migration(project_root)?
         .ok_or_else(|| anyhow::anyhow!("no migration directory found"))?;
     let state = layout.read_state()?;
     if state != MigrationState::Conflict {
@@ -380,7 +424,7 @@ pub fn cmd_continue(project_root: &Path, schemas_dir: &Path) -> Result<bool> {
         .source_file
         .clone()
         .ok_or_else(|| anyhow::anyhow!("conflict has no source_file"))?;
-    let path = resolve_artifact_path(project_root, &file_rel);
+    let path = project_file(project_root, &file_rel)?;
     let content =
         std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     let hits = migrate::scan_conflict_markers(&content);
@@ -436,8 +480,8 @@ pub fn cmd_continue(project_root: &Path, schemas_dir: &Path) -> Result<bool> {
 }
 
 /// `rivet schema migrate <target> --skip`.
-pub fn cmd_skip(project_root: &Path, schemas_dir: &Path) -> Result<bool> {
-    let layout = migrate::find_latest_migration(project_root)
+pub fn cmd_skip(project_root: &Path) -> Result<bool> {
+    let layout = latest_migration(project_root)?
         .ok_or_else(|| anyhow::anyhow!("no migration directory found"))?;
     let state = layout.read_state()?;
     if state != MigrationState::Conflict {
@@ -459,49 +503,9 @@ pub fn cmd_skip(project_root: &Path, schemas_dir: &Path) -> Result<bool> {
         .ok_or_else(|| anyhow::anyhow!("conflict has no source_file"))?;
 
     // The snapshot stores files relative to project root.
-    let relative_for_snapshot: PathBuf = {
-        let p = PathBuf::from(&file_rel);
-        if p.is_absolute() {
-            p.strip_prefix(project_root).map(PathBuf::from).unwrap_or(p)
-        } else {
-            p
-        }
-    };
-
-    // The project file currently has conflict markers, so it isn't
-    // parseable YAML. Rebuild it from the snapshot by re-applying the
-    // mechanical/decidable changes for *all other* artifacts in the
-    // file, then swap in the snapshot's pristine copy of the
-    // conflicted artifact.
-    let manifest = read_manifest(&layout)?;
-    let recipe_file = resolve_recipe(
-        schemas_dir,
-        &manifest.source_preset,
-        &manifest.target_preset,
-    )?;
-    let recipe = &recipe_file.migration;
-
-    let snap_file_path = layout.snapshot_dir().join(&relative_for_snapshot);
-    let snap_text = std::fs::read_to_string(&snap_file_path)
-        .with_context(|| format!("reading {}", snap_file_path.display()))?;
-    let rewrite = read_plan(&layout)?;
-    // All changes for this file, sans the conflicts on the artifact
-    // we're skipping (so the rest still gets the mechanical pass).
-    let changes_for_file: Vec<&PlannedChange> = rewrite
-        .changes
-        .iter()
-        .filter(|c| {
-            c.source_file
-                .as_deref()
-                .is_some_and(|f| f == file_rel.as_str())
-        })
-        .filter(|c| !(c.artifact_id == current && c.action == ActionClass::Conflict))
-        .collect();
-    let rebuilt = migrate::apply_to_file_partial(&snap_text, &changes_for_file, recipe)
-        .with_context(|| format!("rebuilding {}", snap_file_path.display()))?;
-    let abs_proj_path = resolve_artifact_path(project_root, &file_rel);
-    std::fs::write(&abs_proj_path, rebuilt)
-        .with_context(|| format!("writing {}", abs_proj_path.display()))?;
+    let relative_for_snapshot = path_in_project(project_root, &file_rel)
+        .ok_or_else(|| anyhow::anyhow!("{file_rel} is outside of the project"))?;
+    check_inside(project_root, &relative_for_snapshot)?;
 
     // Now swap the conflicted artifact back to its pre-migration form.
     migrate::restore_artifact_from_snapshot(
@@ -544,7 +548,7 @@ pub fn cmd_skip(project_root: &Path, schemas_dir: &Path) -> Result<bool> {
 
 /// `rivet schema migrate <target> --edit <ID>`.
 pub fn cmd_edit(project_root: &Path, artifact_id: &str) -> Result<bool> {
-    let layout = migrate::find_latest_migration(project_root)
+    let layout = latest_migration(project_root)?
         .ok_or_else(|| anyhow::anyhow!("no migration directory found"))?;
     let rewrite = read_plan(&layout)?;
     let conflict = migrate::first_conflict_for_artifact(&rewrite, artifact_id)
@@ -571,7 +575,7 @@ pub fn cmd_edit(project_root: &Path, artifact_id: &str) -> Result<bool> {
 
 /// `rivet schema migrate <target> --abort`.
 pub fn cmd_abort(project_root: &Path) -> Result<bool> {
-    let layout = migrate::find_latest_migration(project_root)
+    let layout = latest_migration(project_root)?
         .ok_or_else(|| anyhow::anyhow!("no migration directory found"))?;
     let snapshot = layout.snapshot_dir();
     if !snapshot.exists() {
@@ -580,19 +584,28 @@ pub fn cmd_abort(project_root: &Path) -> Result<bool> {
             snapshot.display()
         );
     }
-    // Restore: the snapshot contains the project tree as it was before
-    // --apply. Walk the snapshot and copy each file back over its
-    // original location, then remove the migration directory.
-    restore_from_snapshot(&snapshot, project_root)?;
+    // Restore: the snapshot contains the files as they were before
+    // --apply. Copy each one back over its original location, then remove
+    // the migration directory.
+    let name = layout.root.file_name().unwrap_or_default();
+    let kept = restore_from_snapshot(&snapshot, project_root, name)?;
     migrate::remove_tree(&layout.root)?;
 
     println!("Aborted migration. Project restored to pre-migration state.");
+    if let Some(kept) = kept {
+        println!(
+            "  The files that were changed since --apply are kept in {}:",
+            kept.display()
+        );
+        println!("  look there if you worked in them, and delete that folder.");
+    }
+    println!("  Files that were added since are left as they are.");
     Ok(true)
 }
 
 /// `rivet schema migrate <target> --status`.
 pub fn cmd_status(project_root: &Path) -> Result<bool> {
-    match migrate::find_latest_migration(project_root) {
+    match latest_migration(project_root)? {
         None => {
             println!("No migration in flight.");
         }
@@ -656,7 +669,7 @@ pub fn cmd_status(project_root: &Path) -> Result<bool> {
 
 /// `rivet schema migrate <target> --finish`.
 pub fn cmd_finish(project_root: &Path) -> Result<bool> {
-    let layout = migrate::find_latest_migration(project_root)
+    let layout = latest_migration(project_root)?
         .ok_or_else(|| anyhow::anyhow!("no migration directory to finish"))?;
     let state = layout.read_state()?;
     if state != MigrationState::Complete {
@@ -780,6 +793,14 @@ fn next_unresolved_conflict(
     Ok(None)
 }
 
+/// `name` for a command in a message. The name comes from the project and the
+/// user copies the command, so one that a shell could read otherwise is left out.
+fn in_a_command<'a>(name: &'a str, instead: &'a str) -> &'a str {
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':');
+    let good = name.starts_with(|c: char| c.is_ascii_alphanumeric()) && name.chars().all(plain);
+    if good { name } else { instead }
+}
+
 /// Stamp conflict markers on the artifact YAML pointed at by the
 /// PlannedChange. Currently supports FieldValueConflict; other conflict
 /// kinds (e.g. unmapped-fields-strict) bail with a clear message
@@ -801,7 +822,7 @@ fn write_markers_for_conflict(
         .and_then(|p| p.parent())
         .and_then(|p| p.parent())
         .ok_or_else(|| anyhow::anyhow!("cannot derive project root from migration layout"))?;
-    let path = resolve_artifact_path(project_root, file_rel);
+    let path = project_file(project_root, file_rel)?;
     let original =
         std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
 
@@ -814,7 +835,18 @@ fn write_markers_for_conflict(
                 source_preset,
                 target_preset,
             )
-            .with_context(|| format!("writing markers into {}", path.display()))?;
+            .with_context(|| {
+                let line = migrate::line_of(&original, &conflict.artifact_id);
+                let id = in_a_command(&conflict.artifact_id, "<ID>");
+                let command = in_a_command(target_preset, "<target>");
+                let command = format!("rivet schema migrate {command}");
+                format!(
+                    "the conflict at {} line {line} was not opened. Take away what is in the way, \
+                     then run `{command} --edit {id}` (not --continue), or `{command} --abort` \
+                     to bring every file back. In the way",
+                    path.display()
+                )
+            })?;
             std::fs::write(&path, new_content)
                 .with_context(|| format!("writing {}", path.display()))?;
             Ok(())
@@ -836,16 +868,66 @@ fn current_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Snapshot the source-controlled portions of the project (`artifacts/`
-/// and `rivet.yaml`). Skip `.rivet/`, `target/`, `.git/`. We keep it
-/// minimal because a Phase 1 migration only touches artifact YAML.
-fn snapshot_project(project_root: &Path, snapshot_root: &Path) -> Result<()> {
+/// A file that the plan names. The plan may have come with the project.
+fn project_file(project_root: &Path, raw: &str) -> Result<PathBuf> {
+    let sub = path_in_project(project_root, raw)
+        .ok_or_else(|| anyhow::anyhow!("{raw} is outside of the project. Nothing was changed"))?;
+    check_inside(project_root, &sub)?;
+    Ok(project_root.join(sub))
+}
+
+/// The newest migration of the project, if its folder is rivet's own.
+fn latest_migration(project_root: &Path) -> Result<Option<MigrationLayout>> {
+    let layout = migrate::find_latest_migration(project_root);
+    if let Some(layout) = &layout {
+        refuse_links(project_root, layout)?;
+    }
+    Ok(layout)
+}
+
+/// rivet writes to the folder of a migration and deletes it, so neither that
+/// folder nor what is in it may be a link.
+fn refuse_links(project_root: &Path, layout: &MigrationLayout) -> Result<()> {
+    let above = [".rivet", ".rivet/migrations"].map(|sub| project_root.join(sub));
+    let mut paths = Vec::from(above);
+    paths.push(layout.root.clone());
+    if let Ok(entries) = std::fs::read_dir(&layout.root) {
+        paths.extend(entries.flatten().map(|entry| entry.path()));
+    }
+    for path in paths {
+        if path.symlink_metadata().is_ok_and(|meta| meta.is_symlink()) {
+            anyhow::bail!("{} is a link. Nothing was changed", path.display());
+        }
+    }
+    Ok(())
+}
+
+/// The path of an artifact file below the project root, `None` if it is not
+/// in the project.
+fn path_in_project(project_root: &Path, raw: &str) -> Option<PathBuf> {
+    let file = resolve_artifact_path(project_root, raw);
+    let inside = match file.strip_prefix(project_root) {
+        Ok(path) => path.to_path_buf(),
+        Err(_) => {
+            let root = project_root.canonicalize().ok()?;
+            file.canonicalize()
+                .ok()?
+                .strip_prefix(root)
+                .ok()?
+                .to_path_buf()
+        }
+    };
+    let up = |part| matches!(part, std::path::Component::ParentDir);
+    (!inside.components().any(up)).then_some(inside)
+}
+
+/// Snapshot `artifacts/`, `rivet.yaml` and the files that the migration
+/// rewrites: a source may be in any folder of the project.
+fn snapshot_project(project_root: &Path, snapshot_root: &Path, files: &[PathBuf]) -> Result<()> {
     std::fs::create_dir_all(snapshot_root)
         .with_context(|| format!("creating {}", snapshot_root.display()))?;
-    // We always snapshot `artifacts/` because that's what gets
-    // rewritten. `rivet.yaml` we copy too so a future user can know
-    // what the project looked like.
-    for sub in &["artifacts", "rivet.yaml"] {
+    let whole = [PathBuf::from("artifacts"), PathBuf::from("rivet.yaml")];
+    for sub in whole.iter().chain(files) {
         let from = project_root.join(sub);
         let to = snapshot_root.join(sub);
         if from.exists() {
@@ -856,27 +938,56 @@ fn snapshot_project(project_root: &Path, snapshot_root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Mirror of `snapshot_project` — restore the snapshotted subtrees
-/// over the project. We blow away `artifacts/` first to clear
-/// migration-applied content (otherwise stale rewritten files linger).
-fn restore_from_snapshot(snapshot_root: &Path, project_root: &Path) -> Result<()> {
-    for sub in &["artifacts", "rivet.yaml"] {
-        let from = snapshot_root.join(sub);
-        let to = project_root.join(sub);
-        if !from.exists() {
-            continue;
-        }
-        if from.is_dir() {
-            // Wipe target dir to ensure byte-identical restoration —
-            // any file added by the migration must not survive.
-            if to.exists() {
-                migrate::remove_tree(&to)?;
+/// Bring back every file of the snapshot. Other files stay: the migration
+/// makes none, so they are the user's. A file that differs is kept first, as
+/// it may hold more than the migration wrote. Returns the folder with these.
+fn restore_from_snapshot(
+    snapshot_root: &Path,
+    project_root: &Path,
+    name: &std::ffi::OsStr,
+) -> Result<Option<PathBuf>> {
+    let aborted = project_root.join(".rivet/aborted");
+    let kept = (1..)
+        .map(|n| aborted.join(format!("{}-{n}", name.to_string_lossy())))
+        .find(|path| !path.exists())
+        .context("no free name")?;
+    let mut files = Vec::new();
+    let mut folders = vec![snapshot_root.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        let entries =
+            std::fs::read_dir(&folder).with_context(|| format!("reading {}", folder.display()))?;
+        for entry in entries {
+            let entry = entry?;
+            let (from, kind) = (entry.path(), entry.file_type()?);
+            if kind.is_dir() {
+                folders.push(from);
+                continue;
             }
-            migrate::copy_tree(&from, &to)
-                .with_context(|| format!("restoring {}", to.display()))?;
-        } else {
-            std::fs::copy(&from, &to).with_context(|| format!("restoring {}", to.display()))?;
+            if !kind.is_file() {
+                // rivet copies what a link leads to.
+                anyhow::bail!("{} is not a file. Nothing was changed", from.display());
+            }
+            files.push(from.strip_prefix(snapshot_root)?.to_path_buf());
         }
     }
-    Ok(())
+    for sub in &files {
+        check_inside(project_root, sub)?;
+    }
+    check_inside(project_root, Path::new(".rivet/aborted"))?;
+    let mut any = false;
+    for sub in &files {
+        let (from, to) = (snapshot_root.join(sub), project_root.join(sub));
+        let old = std::fs::read(&from).with_context(|| format!("reading {}", from.display()))?;
+        let now = std::fs::read(&to).ok();
+        if now.as_ref() == Some(&old) {
+            continue;
+        }
+        if now.is_some() {
+            migrate::copy_tree(&to, &kept.join(sub))
+                .with_context(|| format!("keeping {}", to.display()))?;
+            any = true;
+        }
+        migrate::copy_tree(&from, &to).with_context(|| format!("restoring {}", to.display()))?;
+    }
+    Ok(any.then_some(kept))
 }

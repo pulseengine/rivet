@@ -855,6 +855,203 @@ loss-scenarios:
       created-by: ai-assisted
       timestamp: 2026-04-07T03:40:26Z
 
+  - id: LS-L-6
+    title: A new artifact written at a fixed column makes its file unreadable
+    uca: UCA-L-8
+    type: control-path
+    hazards: [H-24, H-1]
+    scenario: >
+      A file under a source path holds its artifacts in a list that is not
+      indented, or it holds `artifacts: []`. A developer or an agent runs
+      `rivet add` or `rivet batch`. The command writes the new entry at
+      column 2, prints its id and exits 0. In most layouts the file no longer
+      parses, and the next command loads none of its artifacts. In a list at
+      column 0 rivet still reads the file and `rivet validate` passes, but it
+      is not valid YAML, so other tools and later versions refuse it.
+      Whoever ran the command goes on, because it reported success.
+    causal-factors:
+      - The entry's column was fixed, not taken from the list
+      - The command did not read its result back before writing it
+      - The tests used only lists indented by two spaces
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-6
+      timestamp: 2026-12-23T11:30:00Z
+
+  - id: LS-L-7
+    title: Sync looks up a ref in its own cache instead of at the remote
+    uca: UCA-L-9
+    type: inadequate-process-model
+    hazards: [H-1, H-3]
+    scenario: >
+      An external names a branch, and its cache was cloned for one branch.
+      The branch gets new commits, or `ref:` or `git:` in rivet.yaml changes
+      to another branch or repository. `rivet sync` finds the name, or the
+      nearest thing to it, in the cache, checks that out and reports success.
+      Cross-repository links are then validated against artifacts from an old
+      commit or from the wrong repository.
+    process-model-flaw: >
+      Sync takes the cache's branches and its stored address for the state
+      of the remote. It has no record of which remote state they came from.
+    causal-factors:
+      - The first clone fetches one branch, and later fetches only that one
+      - A local branch of the same name hides the remote's branch
+      - The address in the cache was never compared with rivet.yaml
+      - No test moved a branch between two syncs
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-6
+      timestamp: 2026-12-23T11:30:00Z
+
+  - id: LS-L-8
+    title: A new hazard is written into the list that comes last
+    uca: UCA-L-11
+    type: control-path
+    hazards: [H-1, H-3]
+    scenario: >
+      `rivet add` and `rivet batch` append to the end of the file. In a file
+      with more than one list, the new entry belongs to the last one. The
+      section name decides the type on loading, so a hazard below
+      `sub-hazards:` is a sub-hazard. The command prints the id and exits 0.
+      `rivet validate` may report that the entry has no parent hazard or has a
+      field that its type does not declare. It does not say that the type is
+      not the one asked for.
+    causal-factors:
+      - The place in the file was chosen without the artifact's type
+      - The command did not check the type under which the entry is read
+      - The tests used only files with one list
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-6
+      timestamp: 2026-12-23T12:15:00Z
+
+  - id: LS-L-9
+    title: Sync takes a clone with a developer's commits for a disposable cache
+    uca: UCA-L-12
+    type: inadequate-process-model
+    hazards: [H-26]
+    scenario: >
+      `rivet sync` refuses to change a clone that has uncommitted edits, and
+      its message recommends `path:` for work in both repositories. The
+      developer commits, changes `git:` to `path:` and runs sync again. Sync
+      deletes the clone to make room for the link and exits 0. The commits
+      were never pushed. The same happens when a pinned sync in between has
+      recorded the developer's commit as its own checkout.
+    process-model-flaw: >
+      Sync believes that everything in the clone came from the remote, or that
+      a commit it once checked out must have come from there.
+    causal-factors:
+      - The clone was deleted without asking git what only it holds
+      - The record of rivet's own checkout does not say where the commit is from
+      - The refusal message recommends the step that deletes the work
+      - No test had work of its own in the clone
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-6
+      timestamp: 2026-12-23T13:30:00Z
+
+  - id: LS-L-10
+    title: Sync works on the project because the clone is damaged
+    uca: UCA-L-13
+    type: inadequate-process-model
+    hazards: [H-26]
+    scenario: >
+      A run of `rivet sync --local` is stopped while it deletes a clone. The
+      folder still has a `.git`, but not a whole one. The next sync runs git
+      there, git finds the repository of the project around it, and the
+      project is moved to the external's commit. The refusal over uncommitted
+      changes recommends `--force`, which then overwrites them.
+    process-model-flaw: >
+      Sync believes that a folder with a `.git` is the repository git uses.
+    causal-factors:
+      - Only the presence of `.git` was checked
+      - Git searches the folders above
+      - A clone was deleted in place
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-6
+      timestamp: 2026-12-24T11:00:00Z
+
+  - id: LS-L-11
+    title: Two agents edit one file and one change is gone
+    uca: UCA-L-15
+    type: inadequate-process-model
+    hazards: [H-1, H-3]
+    scenario: >
+      Two agents run `rivet modify` on artifacts of the same file. Both read
+      the file, then both write it. The second write puts back the old text
+      of the first artifact. Both commands say that they modified theirs.
+    process-model-flaw: >
+      CLI believes that the file is still as it read it.
+    causal-factors:
+      - Whole files are written back
+      - Nothing marks a project as being edited
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-6
+      timestamp: 2026-12-24T16:00:00Z
+
+  - id: LS-L-12
+    title: The hash of a changed source goes to another requirement
+    uca: UCA-L-14
+    type: control-path
+    hazards: [H-1, H-3]
+    scenario: >
+      A cited document changed, and a reviewer accepts that for REQ-1 with
+      `rivet supplier pull --accept-drift`. The file has REQ-10 before REQ-1.
+      The command takes the first entry whose id starts with `REQ-1`, writes
+      the hash there and exits 0. REQ-10 now has a hash of a document that it
+      does not cite, and REQ-1 still has the old one.
+    causal-factors:
+      - The id was compared by its beginning
+      - The file was not read back
+      - The tests used files with one artifact
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-6
+      timestamp: 2026-12-24T19:00:00Z
+
+  - id: LS-L-13
+    title: Aborting a migration deletes new work
+    uca: UCA-L-16
+    type: inadequate-process-model
+    hazards: [H-1, H-3]
+    scenario: >
+      A user runs `rivet schema migrate --apply`, adds an artifact file, sees
+      a problem and runs `--abort`. The command empties `artifacts/` and
+      copies its snapshot back. The new file is gone. A migrated file in
+      another source folder was never in the snapshot and stays migrated. The
+      message says that the project is as it was before.
+    process-model-flaw: >
+      CLI believes that all artifacts are in `artifacts/`, and that nobody
+      worked there since `--apply`.
+    causal-factors:
+      - The snapshot did not follow the sources in rivet.yaml
+      - The folder was emptied instead of single files put back
+      - No test added a file between the two commands
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-6
+      timestamp: 2026-12-24T19:00:00Z
+
+  - id: LS-L-14
+    title: Splitting a file drops its comments and the original
+    uca: UCA-L-10
+    type: control-path
+    hazards: [H-25, H-1]
+    scenario: >
+      `rivet shard` writes each artifact from its values and deletes the
+      original. The comment that says why a limit was chosen is gone, and the
+      version 1.10 is now 1.1. The command compares the ids and exits 0.
+    causal-factors:
+      - Comments and the way a number is written are no part of the values
+      - The check compared ids only
+      - The original was deleted without saying what is not in the new files
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-6
+      timestamp: 2026-12-24T19:00:00Z
+
   # =========================================================================
   # MCP Server scenarios
   # =========================================================================

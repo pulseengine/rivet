@@ -115,6 +115,53 @@ core-ucas:
         created-by: ai-assisted
         timestamp: 2026-04-07T03:40:26Z
 
+    - id: UCA-C-28
+      description: >
+        Core loads a value that lacks part of the text the file holds, and
+        reports no error.
+      context: >
+        A YAML file holds a form the parser does not handle, such as text
+        after a closing quote on the same line.
+      hazards: [H-25]
+      rationale: >
+        The lost text can be the word that reverses a statement, and nobody
+        is told that it is missing.
+      provenance:
+        created-by: ai-assisted
+        model: claude-opus-5-6
+        timestamp: 2026-12-22T22:00:00Z
+
+    - id: UCA-C-29
+      description: >
+        Core reports validation as passing for a file of artifacts whose
+        `artifacts:` key is missing.
+      context: >
+        The key was lost in an edit or a merge, so the file is a plain list
+        of artifacts and none of them is loaded.
+      hazards: [H-25, H-3]
+      rationale: >
+        The whole file leaves the project, and the result still says PASS.
+      provenance:
+        created-by: ai-assisted
+        model: claude-opus-5-6
+        timestamp: 2026-12-22T22:00:00Z
+
+    - id: UCA-C-30
+      description: >
+        Core skips a list in an STPA file whose name it does not know, and
+        reports validation as passing.
+      context: >
+        The file is under a source with `format: stpa-yaml` and holds, for
+        example, `security-losses:`.
+      hazards: [H-25, H-3]
+      rationale: >
+        A whole part of the hazard analysis is missing from the project, and
+        its authors take it for checked.
+      provenance:
+        created-by: ai-assisted
+        model: claude-opus-5-6
+        timestamp: 2026-12-22T23:31:00Z
+
   too-early-too-late:
     - id: UCA-C-7
       description: >
@@ -509,6 +556,38 @@ cli-ucas:
       provenance:
         created-by: ai-assisted
         timestamp: 2026-04-07T03:40:26Z
+
+    - id: UCA-L-8
+      description: >
+        CLI writes an artifact file that can no longer be read and reports
+        the change as done.
+      context: >
+        `rivet link` adds a link to an artifact whose existing links are
+        indented in another way than the one the command writes.
+      hazards: [H-24, H-1]
+      rationale: >
+        Every artifact in the file is lost to the next command, and the
+        developer was told that the link was added.
+      provenance:
+        created-by: ai-assisted
+        model: claude-opus-5-6
+        timestamp: 2026-12-22T22:00:00Z
+
+    - id: UCA-L-11
+      description: >
+        CLI writes a new artifact where it is read as another type, and
+        reports the artifact as added.
+      context: >
+        An STPA file holds `hazards:` and then `sub-hazards:`, and the
+        developer runs `rivet add --type hazard`.
+      hazards: [H-1, H-3]
+      rationale: >
+        Rules and coverage count the artifact as the other type. The hazard
+        that was analysed is missing from the analysis, and no finding names that as the reason.
+      provenance:
+        created-by: ai-assisted
+        model: claude-opus-5-6
+        timestamp: 2026-12-23T12:15:00Z
 
   too-early-too-late:
     - id: UCA-L-5
@@ -1076,7 +1155,118 @@ external-sync-ucas:
         created-by: ai-assisted
         timestamp: 2026-04-07T03:40:26Z
 
-  too-early-too-late: []
+    - id: UCA-L-9
+      description: >
+        CLI leaves an external repository on an old commit and reports the
+        sync as done.
+      context: >
+        The external names a branch, and the remote has moved it since the
+        last sync.
+      hazards: [H-1, H-3]
+      rationale: >
+        Links are checked against artifacts that the other repository has
+        already changed or removed.
+      provenance:
+        created-by: ai-assisted
+        model: claude-opus-5-6
+        timestamp: 2026-12-22T22:00:00Z
+
+    - id: UCA-L-10
+      description: >
+        CLI replaces an artifact file with a new one that lacks part of the
+        text the old one held, and reports the change as done.
+      context: >
+        `rivet shard`, `rivet consolidate` and `rivet schema migrate --apply`
+        write what the parser read, and the parser read less than the file
+        holds.
+      hazards: [H-25, H-1]
+      rationale: >
+        Reading wrong leaves the file as it is; writing it back removes the
+        text for good unless somebody compares the versions.
+      provenance:
+        created-by: ai-assisted
+        model: claude-opus-5-6
+        timestamp: 2026-12-22T23:31:00Z
+
+    - id: UCA-L-12
+      description: >
+        CLI deletes the clone of an external repository while it holds work
+        that is on no remote, and reports the sync as done.
+      context: >
+        A developer committed in `.rivet/repos/<prefix>`. Then `rivet sync
+        --local` runs, or `path:` replaces `git:` in rivet.yaml.
+      hazards: [H-26]
+      rationale: >
+        The clone is replaced by a link. The commits, stashes and files in it
+        cannot be brought back.
+      provenance:
+        created-by: ai-assisted
+        model: claude-opus-5-6
+        timestamp: 2026-12-23T13:30:00Z
+
+    - id: UCA-L-13
+      description: >
+        CLI runs git for an external's clone in the user's own project, and
+        checks out another repository's commit there.
+      context: >
+        The clone's `.git` is damaged, or rivet runs in a git hook that names
+        the project's repository in the environment.
+      hazards: [H-26]
+      rationale: >
+        Git looks for a repository further up. With `--force`, uncommitted
+        work in the project is overwritten.
+      provenance:
+        created-by: ai-assisted
+        model: claude-opus-5-6
+        timestamp: 2026-12-24T11:00:00Z
+
+    - id: UCA-L-14
+      description: >
+        CLI edits one artifact and changes or drops another one in the same
+        file, and reports success.
+      context: >
+        The file has a layout that the line editor does not know, such as a
+        comment at the left margin or an example entry inside a text.
+      hazards: [H-1, H-3]
+      rationale: >
+        The other artifact was not named by anybody, so nobody looks at it.
+      provenance:
+        created-by: ai-assisted
+        model: claude-opus-5-6
+        timestamp: 2026-12-24T11:00:00Z
+
+    - id: UCA-L-16
+      description: >
+        CLI undoes a migration and deletes or undoes work that did not come
+        from the migration, or leaves migrated files, and reports the project
+        as restored.
+      context: >
+        The user added or changed files after `rivet schema migrate --apply`,
+        resolved a conflict by hand, or has artifacts outside `artifacts/`.
+      hazards: [H-1, H-3]
+      rationale: >
+        The migration's folder is deleted afterwards, so nothing is left to
+        compare with.
+      provenance:
+        created-by: ai-assisted
+        model: claude-opus-5-6
+        timestamp: 2026-12-24T19:00:00Z
+
+  too-early-too-late:
+    - id: UCA-L-15
+      description: >
+        CLI writes a file back while another command that has read the same
+        file has not written yet, so one of the two changes is lost.
+      context: >
+        Two agents, or an agent and a hook, edit artifacts of one project at
+        the same time.
+      hazards: [H-1, H-3]
+      rationale: >
+        Both commands report success, so nobody looks for the lost change.
+      provenance:
+        created-by: ai-assisted
+        model: claude-opus-5-6
+        timestamp: 2026-12-24T16:00:00Z
   stopped-too-soon: []
 
 # =============================================================================

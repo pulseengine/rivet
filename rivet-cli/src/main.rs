@@ -57,6 +57,7 @@ use rivet_core::impact;
 use rivet_core::links::LinkGraph;
 use rivet_core::matrix::{self, Direction};
 use rivet_core::model::ProjectConfig;
+use rivet_core::own_files;
 use rivet_core::results::{self, ResultStore};
 use rivet_core::schema::Severity;
 use rivet_core::store::Store;
@@ -66,6 +67,7 @@ mod check;
 mod close_gaps;
 mod cmd;
 mod docs;
+mod edit_lock;
 mod manifest_cmd;
 #[cfg(feature = "mcp")]
 mod mcp;
@@ -609,6 +611,8 @@ enum Command {
     /// evidence: an incoming `verifies` link from an artifact that is itself
     /// verified (or released/accepted), OR a `// rivet: verifies <ID>` source
     /// marker. A link from an unverified artifact is listed but not counted.
+    /// For an artifact that verifies others (a test or verification record),
+    /// the marker on the test it describes is the evidence.
     /// No auto-advance: this is the opt-in, auditable command.
     Verify {
         /// Requirement (or other artifact) ID to advance to `verified`.
@@ -968,7 +972,8 @@ enum Command {
         #[arg(long)]
         local: bool,
         /// Discard uncommitted changes in a git external's cached checkout
-        /// (`.rivet/repos/<prefix>`) instead of refusing to sync over them
+        /// (`.rivet/repos/<prefix>`) instead of refusing to sync over them,
+        /// and print their names
         #[arg(long)]
         force: bool,
         /// Check out the exact commits recorded in rivet.lock instead of each
@@ -1281,7 +1286,8 @@ enum Command {
         #[arg(long, value_delimiter = ',')]
         tags: Vec<String>,
 
-        /// Field values as key=value pairs
+        /// Field values as key=value pairs. A list takes YAML flow syntax:
+        /// --field "code-files=[a.rs, b.rs]"
         #[arg(long = "field", value_parser = parse_key_val_mutation)]
         fields: Vec<(String, String)>,
 
@@ -1386,7 +1392,7 @@ enum Command {
         dry_run: bool,
 
         /// Set the lifecycle status
-        #[arg(long)]
+        #[arg(long, visible_alias = "status")]
         set_status: Option<String>,
 
         /// Set the release scope (e.g. v0.21.0) — first-class release-planning
@@ -2693,12 +2699,7 @@ fn qualification_refusal(cmd: &Command) -> Option<&'static str> {
             }
         }
         Command::Sql { query, .. } => {
-            let head = query
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .to_ascii_uppercase();
-            if matches!(head.as_str(), "SELECT" | "WITH") {
+            if sql_reads(query) {
                 None
             } else {
                 Some("a SQL write modifies the project; only SELECT/WITH run in this mode")
@@ -2792,6 +2793,14 @@ fn run(cli: Cli) -> Result<bool> {
             );
         }
     }
+
+    // REQ-446: commands that edit take turns, from before they read the
+    // project until this function returns.
+    let _edit_lock = if edit_lock::writes_artifacts(&cli.command) {
+        edit_lock::acquire(&cli.project)?
+    } else {
+        None
+    };
 
     // Commands that don't need a loaded project.
     if let Command::Init {
@@ -3043,6 +3052,7 @@ fn run(cli: Cli) -> Result<bool> {
                     baseline.as_deref(),
                     variant.as_deref(),
                     *strict_empty,
+                    scan_paths,
                 )
             }
         }
@@ -3595,6 +3605,7 @@ fn cmd_stpa(
             if path.extension().is_some_and(|ext| ext == "yaml") {
                 let content = std::fs::read_to_string(&path)
                     .with_context(|| format!("reading {}", path.display()))?;
+                rivet_core::refuse_alias(&content, &path)?;
                 let parsed =
                     rivet_core::yaml_hir::extract_schema_driven(&content, &schema, Some(&path));
                 for sa in parsed.artifacts {
@@ -3898,6 +3909,88 @@ struct ValidateOptions<'a> {
     structural_only: bool,
 }
 
+/// Every file that both sides of a `sources` overlap cover, by resolved path
+/// (what `Artifact.source_file` carries): a duplicate id inside one comes from
+/// the config, not from the artifacts (#746).
+fn overlapped_source_files(
+    project: &std::path::Path,
+    overlaps: &[rivet_core::SourceOverlap],
+) -> std::collections::HashSet<std::path::PathBuf> {
+    use std::collections::HashSet;
+    let mut set: HashSet<std::path::PathBuf> = HashSet::new();
+    for overlap in overlaps {
+        for path_str in [overlap.outer_path.as_str(), overlap.inner_path.as_str()] {
+            let resolved = project.join(path_str);
+            let canon = resolved.canonicalize().unwrap_or(resolved);
+            if canon.is_dir() {
+                // Walk every YAML file under the directory. Reuses
+                // rivet-core's recursive YAML collector so the file
+                // filter matches what the loaders actually consume.
+                let mut files = Vec::new();
+                if rivet_core::collect_yaml_files(&canon, &mut files).is_ok() {
+                    for (p, _content) in files {
+                        let pb = std::path::PathBuf::from(&p);
+                        let cp = pb.canonicalize().unwrap_or(pb);
+                        set.insert(cp);
+                    }
+                }
+            } else {
+                set.insert(canon);
+            }
+        }
+    }
+    set
+}
+
+/// The Error for an id that two artifacts claim. `validate` and the dashboard
+/// both report it (#956).
+fn duplicate_id_diagnostic(dup: &rivet_core::DuplicateId) -> validate::Diagnostic {
+    let first = dup
+        .first_file
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "<unknown source>".to_string());
+    let second = dup
+        .second_file
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "<unknown source>".to_string());
+    let mut diag = validate::Diagnostic::new(
+        Severity::Error,
+        Some(dup.id.clone()),
+        "duplicate-artifact-id",
+        format!(
+            "artifact id '{}' is declared more than once: {} and {} \
+             — the second definition silently overwrites the first",
+            dup.id, first, second
+        ),
+    );
+    diag.source_file = dup.second_file.clone();
+    diag
+}
+
+/// [`duplicate_id_diagnostic`] for every duplicate in the project's sources.
+/// The store keeps one artifact per id, so this reads the sources again.
+#[cfg(feature = "serve")]
+fn duplicate_id_diagnostics(
+    config: &rivet_core::model::ProjectConfig,
+    project: &std::path::Path,
+    schema: &rivet_core::schema::Schema,
+) -> Vec<validate::Diagnostic> {
+    let loaded: Vec<_> = config
+        .sources
+        .iter()
+        .filter_map(|s| rivet_core::load_artifacts_with_report_quiet(s, project, schema).ok())
+        .flat_map(|r| r.artifacts)
+        .collect();
+    let overlaps = rivet_core::detect_source_overlaps(config, project);
+    let overlapped = overlapped_source_files(project, &overlaps);
+    rivet_core::detect_duplicate_ids_excluding_overlaps(&loaded, &overlapped)
+        .iter()
+        .map(duplicate_id_diagnostic)
+        .collect()
+}
+
 /// The compute step of `rivet validate` (REQ-400): load, validate and apply
 /// every diagnostic source and option, print nothing to stdout.
 fn run_validation(cli: &Cli, opts: &ValidateOptions<'_>) -> Result<ValidationRun> {
@@ -4030,38 +4123,7 @@ fn run_validation(cli: &Cli, opts: &ValidateOptions<'_>) -> Result<ValidationRun
     // to fix `rivet.yaml`, not to hunt through the artifacts.
     let source_overlaps = rivet_core::detect_source_overlaps(&config, &cli.project);
 
-    // Enumerate every file covered by BOTH sides of any overlap, so the
-    // duplicate-id scan below can distinguish an overlap-induced
-    // self-collision (silence) from an in-file duplicate (surface).
-    // Walk the outer path if it's a directory; add the inner path
-    // directly. Canonicalize so the set is keyed by resolved path,
-    // matching what `Artifact.source_file` carries.
-    let overlapped_files: std::collections::HashSet<std::path::PathBuf> = {
-        use std::collections::HashSet;
-        let mut set: HashSet<std::path::PathBuf> = HashSet::new();
-        for overlap in &source_overlaps {
-            for path_str in [overlap.outer_path.as_str(), overlap.inner_path.as_str()] {
-                let resolved = cli.project.join(path_str);
-                let canon = resolved.canonicalize().unwrap_or(resolved);
-                if canon.is_dir() {
-                    // Walk every YAML file under the directory. Reuses
-                    // rivet-core's recursive YAML collector so the file
-                    // filter matches what the loaders actually consume.
-                    let mut files = Vec::new();
-                    if rivet_core::collect_yaml_files(&canon, &mut files).is_ok() {
-                        for (p, _content) in files {
-                            let pb = std::path::PathBuf::from(&p);
-                            let cp = pb.canonicalize().unwrap_or(pb);
-                            set.insert(cp);
-                        }
-                    }
-                } else {
-                    set.insert(canon);
-                }
-            }
-        }
-        set
-    };
+    let overlapped_files = overlapped_source_files(&cli.project, &source_overlaps);
 
     // Detect duplicate IDs across the union of all sources. The per-source
     // reports above only see one source each; a project-wide pass catches
@@ -4464,6 +4526,21 @@ fn run_validation(cli: &Cli, opts: &ValidateOptions<'_>) -> Result<ValidationRun
         diagnostics.push(diag);
     }
 
+    // REQ-442: a list in a section file that no section of the schema covers.
+    for source in &config.sources {
+        for (path, list) in rivet_core::unread_lists(source, &cli.project, &schema)? {
+            let mut diag = validate::Diagnostic::new(
+                Severity::Error,
+                None,
+                "unread-list",
+                format!("{}:{}: {list}", path.display(), list.line),
+            );
+            diag.line = u32::try_from(list.line - 1).ok();
+            diag.source_file = Some(path);
+            diagnostics.push(diag);
+        }
+    }
+
     // #746: config-level warning for overlapping `sources` entries in
     // `rivet.yaml`. One Warning per pair, pointing at the config, so the
     // user sees "your rivet.yaml has an overlap" rather than N per-file
@@ -4667,30 +4744,7 @@ fn run_validation(cli: &Cli, opts: &ValidateOptions<'_>) -> Result<ValidationRun
     // ever sees the survivor. Detection happened at load time above; emit
     // one Error diagnostic per collision naming both source files and the
     // colliding ID.
-    for dup in &duplicate_ids {
-        let first = dup
-            .first_file
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "<unknown source>".to_string());
-        let second = dup
-            .second_file
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "<unknown source>".to_string());
-        let mut diag = validate::Diagnostic::new(
-            Severity::Error,
-            Some(dup.id.clone()),
-            "duplicate-artifact-id",
-            format!(
-                "artifact id '{}' is declared more than once: {} and {} \
-                 — the second definition silently overwrites the first",
-                dup.id, first, second
-            ),
-        );
-        diag.source_file = dup.second_file.clone();
-        diagnostics.push(diag);
-    }
+    diagnostics.extend(duplicate_ids.iter().map(duplicate_id_diagnostic));
 
     // REQ-076: surface orphan artifacts (no inbound and no outbound links,
     // disconnected from the traceability graph) through the `validate`
@@ -5334,6 +5388,7 @@ fn cmd_validate(
         let report = tracker.record_run(&diagnostics);
 
         // Save updated state.
+        rivet_core::own_files::check_inside(&cli.project, Path::new(".rivet/convergence.json"))?;
         std::fs::create_dir_all(&convergence_dir).context("failed to create .rivet directory")?;
         let json = tracker
             .to_json()
@@ -5583,7 +5638,11 @@ fn run_salsa_validation(cli: &Cli, config: &ProjectConfig) -> Result<Vec<validat
 /// each is satisfied (and via which link), its incoming/outgoing links, and
 /// its own diagnostics with remediation. Answers "why is <ID> (un)covered?".
 fn cmd_explain(cli: &Cli, id: &str) -> Result<bool> {
-    let ctx = ProjectContext::load_with_docs(cli)?;
+    let mut ctx = ProjectContext::load_with_docs(cli)?;
+    // The evidence `coverage` and `validate` count (REQ-389, #1284).
+    ctx.graph = ctx
+        .graph
+        .with_marker_evidence(marker_verified_ids(&cli.project));
     let Some(artifact) = ctx.store.get(id) else {
         eprintln!("error: artifact '{id}' not found");
         return Ok(false);
@@ -5732,6 +5791,12 @@ fn explain_rule(
                     ),
                 );
             }
+        }
+        if req == "verifies" && graph.has_marker_evidence(id) {
+            return (
+                true,
+                "satisfied by a `rivet: verifies` source marker".to_string(),
+            );
         }
         // #350 / REQ-178: the rule may list source types that cannot actually
         // form this backlink to *this* artifact's type — e.g. aspice sw-req
@@ -6011,9 +6076,10 @@ fn cmd_bundle(cli: &Cli, id: &str, depth: usize, format: &str, incoming: bool) -
 
 /// REQ-235 / #490 (DD-070): split a single-file artifact source into one
 /// `<ID>.yaml` per artifact, so parallel adds never share a file. Reversible —
-/// writes the per-id files, verifies they hold the same artifact id set, backs
-/// up the original to `<file>.bak`, reloads the whole project to confirm nothing
+/// writes the per-id files, verifies they hold the same artifacts, moves the
+/// original to a free `<file>.bak`, reloads the whole project to confirm nothing
 /// was lost, and only then removes the backup. Aborts + restores on any mismatch.
+/// The backup stays if the original holds what is in none of the new files.
 fn cmd_shard(cli: &Cli, file: &std::path::Path) -> Result<bool> {
     use std::collections::BTreeSet;
     let path = if file.is_absolute() {
@@ -6024,6 +6090,7 @@ fn cmd_shard(cli: &Cli, file: &std::path::Path) -> Result<bool> {
     if !path.is_file() {
         anyhow::bail!("not a file: {}", path.display());
     }
+    own_files::check_file(&cli.project, &path)?;
     let content =
         std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     let doc: rivet_yaml::Value =
@@ -6047,6 +6114,8 @@ fn cmd_shard(cli: &Cli, file: &std::path::Path) -> Result<bool> {
         if !ids.insert(id.to_string()) {
             anyhow::bail!("duplicate id '{id}' in {}", path.display());
         }
+        // The id becomes the name of a file.
+        rivet_core::own_files::check_name(id)?;
         entries.push((id.to_string(), el.clone()));
     }
 
@@ -6060,17 +6129,40 @@ fn cmd_shard(cli: &Cli, file: &std::path::Path) -> Result<bool> {
     }
     std::fs::create_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
 
-    // Write one `<ID>.yaml` per artifact, preserving every field (Value round-trip).
-    for (id, el) in &entries {
-        let mut map = rivet_yaml::Mapping::new();
-        map.insert(
-            rivet_yaml::Value::String("artifacts".into()),
-            rivet_yaml::Value::Sequence(vec![el.clone()]),
-        );
-        let body = rivet_yaml::to_string(&rivet_yaml::Value::Mapping(map))
-            .with_context(|| format!("serializing {id}"))?;
-        std::fs::write(dir.join(format!("{id}.yaml")), body)
+    // Write one `<ID>.yaml` per artifact: its own lines, with their comments,
+    // if they read as the artifact does.
+    let split = rivet_core::yaml_edit::split_artifacts(&content)
+        .filter(|split| split.entries.len() == entries.len());
+    let mut left = split
+        .as_ref()
+        .map_or(Vec::new(), |split| split.left.clone());
+    let mut rewritten = 0_usize;
+    let mut bodies = Vec::new();
+    for (n, (id, el)) in entries.iter().enumerate() {
+        let lines = split.as_ref().and_then(|split| split.entries.get(n));
+        let body = lines
+            .map(|lines| rivet_core::yaml_edit::join_artifacts(&[lines]))
+            .filter(|body| reads_as_artifacts(body, std::slice::from_ref(el)));
+        let body = match body {
+            Some(body) => body,
+            None => {
+                rewritten += 1;
+                artifacts_from_values(vec![el.clone()])
+                    .with_context(|| format!("serializing {id}"))?
+            }
+        };
+        std::fs::write(dir.join(format!("{id}.yaml")), &body)
             .with_context(|| format!("writing {id}.yaml"))?;
+        bodies.push(body);
+    }
+    // Before the original goes, compare the lines without the parser (REQ-443).
+    let bodies: Vec<&str> = bodies.iter().map(String::as_str).collect();
+    if rewritten == 0 && !rivet_core::entry_lines::same_lines(&[&content], &bodies) {
+        let _ = std::fs::remove_dir_all(&dir);
+        anyhow::bail!(
+            "the new files would not hold the lines of {} as they are — nothing was changed",
+            path.display()
+        );
     }
 
     // Verify the new files parse and hold exactly the same id set.
@@ -6098,12 +6190,7 @@ fn cmd_shard(cli: &Cli, file: &std::path::Path) -> Result<bool> {
     // Back up the original (reversible), then confirm the WHOLE project still
     // loads every original id — catches a rivet.yaml source that points at the
     // file itself rather than its directory.
-    let bak = path.with_file_name(format!(
-        "{}.bak",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("source")
-    ));
+    let bak = free_backup(&path);
     std::fs::rename(&path, &bak).with_context(|| format!("backing up {}", path.display()))?;
 
     let loaded_ok = match ProjectContext::load(cli) {
@@ -6124,17 +6211,70 @@ fn cmd_shard(cli: &Cli, file: &std::path::Path) -> Result<bool> {
         );
     }
 
-    std::fs::remove_file(&bak).ok();
+    let whole = left.is_empty() && rewritten == 0;
+    if whole {
+        std::fs::remove_file(&bak).ok();
+    }
     println!(
-        "sharded {} → {} per-id file(s) in {}/ (original removed)",
+        "sharded {} → {} per-id file(s) in {}/ (original {})",
         path.display(),
         entries.len(),
-        dir.display()
+        dir.display(),
+        if whole { "removed" } else { "kept" }
     );
+    if !whole {
+        println!("  the original is now {}:", bak.display());
+    }
+    if rewritten > 0 {
+        println!(
+            "  {rewritten} artifact(s) could not be cut out by lines and were written again: \
+             comments are gone and a number such as 1.10 is 1.1 there"
+        );
+    }
+    if !left.is_empty() {
+        let more = left.len() > 5;
+        left.truncate(5);
+        let lines: Vec<_> = left.iter().map(|line| line.to_string()).collect();
+        println!(
+            "  its line(s) {}{} are in none of the new files",
+            lines.join(", "),
+            if more { " and more" } else { "" }
+        );
+    }
     println!(
         "  next: set `layout: per-id` on this source in rivet.yaml so new adds write per-id too."
     );
     Ok(true)
+}
+
+/// Whether `text` is a file with just these artifacts.
+fn reads_as_artifacts(text: &str, artifacts: &[rivet_yaml::Value]) -> bool {
+    let doc: Option<rivet_yaml::Value> = rivet_yaml::from_str(text).ok();
+    let list = doc.as_ref().and_then(|doc| doc.get("artifacts"));
+    list.and_then(|list| list.as_sequence())
+        .is_some_and(|list| list.iter().eq(artifacts))
+}
+
+/// A file with these artifacts, written from their values.
+fn artifacts_from_values(artifacts: Vec<rivet_yaml::Value>) -> Result<String> {
+    let mut map = rivet_yaml::Mapping::new();
+    map.insert(
+        rivet_yaml::Value::String("artifacts".into()),
+        rivet_yaml::Value::Sequence(artifacts),
+    );
+    Ok(rivet_yaml::to_string(&rivet_yaml::Value::Mapping(map))?)
+}
+
+/// `<file>.bak`, or the first name after it that nothing has.
+fn free_backup(file: &std::path::Path) -> std::path::PathBuf {
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let mut bak = file.with_file_name(format!("{name}.bak"));
+    let mut n = 1_usize;
+    while bak.symlink_metadata().is_ok() {
+        n += 1;
+        bak = file.with_file_name(format!("{name}.bak{n}"));
+    }
+    bak
 }
 
 /// REQ-334 / #334: pack a shipped release's per-id files into one file — the
@@ -6165,6 +6305,7 @@ fn cmd_consolidate(cli: &Cli, dir: &std::path::Path, release: &str, dry_run: boo
     if !path.is_dir() {
         anyhow::bail!("not a directory: {}", path.display());
     }
+    own_files::check_file(&cli.project, &path.join(format!("{release}.yaml")))?;
 
     // Collect the per-id files whose artifact carries this release.
     let mut packing: Vec<(std::path::PathBuf, rivet_yaml::Value)> = Vec::new();
@@ -6248,14 +6389,58 @@ fn cmd_consolidate(cli: &Cli, dir: &std::path::Path, release: &str, dry_run: boo
         return Ok(true);
     }
 
-    // Write the pack, preserving every field (Value round-trip, as `shard`).
-    let mut map = rivet_yaml::Mapping::new();
-    map.insert(
-        rivet_yaml::Value::String("artifacts".into()),
-        rivet_yaml::Value::Sequence(packing.iter().map(|(_, el)| el.clone()).collect()),
-    );
-    let body = rivet_yaml::to_string(&rivet_yaml::Value::Mapping(map))
-        .context("serializing the consolidated file")?;
+    // Write the pack from the lines of the files, as `shard` does.
+    let mut files: Vec<&std::path::PathBuf> = packing.iter().map(|(f, _)| f).collect();
+    files.dedup();
+    let mut keep: BTreeSet<std::path::PathBuf> = BTreeSet::new();
+    let mut texts = Vec::new();
+    for f in &files {
+        let own: Vec<_> = packing.iter().filter(|(of, _)| of == *f).collect();
+        let own: Vec<_> = own.into_iter().map(|(_, el)| el.clone()).collect();
+        let old = std::fs::read_to_string(f)?;
+        let split = rivet_core::yaml_edit::split_artifacts(&old);
+        let lines = split.as_ref().map(|split| {
+            let entries: Vec<&str> = split.entries.iter().map(String::as_str).collect();
+            rivet_core::yaml_edit::join_artifacts(&entries)
+        });
+        if split.is_none_or(|split| !split.left.is_empty()) {
+            keep.insert(f.to_path_buf());
+        }
+        texts.push(match lines.filter(|text| reads_as_artifacts(text, &own)) {
+            Some(text) => {
+                // The file goes, so compare its lines without the parser (REQ-443).
+                if !rivet_core::entry_lines::same_lines(&[&old], &[&text]) {
+                    anyhow::bail!(
+                        "the pack would not hold the lines of {} as they are — nothing was changed",
+                        f.display()
+                    );
+                }
+                text
+            }
+            None => {
+                keep.insert(f.to_path_buf());
+                let text = artifacts_from_values(own)?;
+                let entries = rivet_core::yaml_edit::split_artifacts(&text)
+                    .map(|split| split.entries)
+                    .unwrap_or_default();
+                let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
+                rivet_core::yaml_edit::join_artifacts(&entries)
+            }
+        });
+    }
+    let all: Vec<_> = packing.iter().map(|(_, el)| el.clone()).collect();
+    let lists = texts.iter().filter_map(|t| t.strip_prefix("artifacts:\n"));
+    let mut body = format!("artifacts:\n{}", lists.collect::<Vec<_>>().join("\n"));
+    if !reads_as_artifacts(&body, &all) {
+        // Such as one anchor name in two files.
+        body = artifacts_from_values(all).context("serializing the consolidated file")?;
+        keep.extend(files.iter().map(|f| f.to_path_buf()));
+    } else {
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        if !rivet_core::entry_lines::same_lines(&texts, &[&body]) {
+            anyhow::bail!("the pack would not hold every line in its place — nothing was changed");
+        }
+    }
     std::fs::write(&target, body).with_context(|| format!("writing {}", target.display()))?;
 
     // Move the per-id files aside rather than deleting them, so the whole
@@ -6263,7 +6448,7 @@ fn cmd_consolidate(cli: &Cli, dir: &std::path::Path, release: &str, dry_run: boo
     let sources: BTreeSet<std::path::PathBuf> = packing.iter().map(|(f, _)| f.clone()).collect();
     let mut moved: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
     for f in &sources {
-        let bak = f.with_extension("yaml.bak");
+        let bak = free_backup(f);
         std::fs::rename(f, &bak).with_context(|| format!("moving {} aside", f.display()))?;
         moved.push((f.clone(), bak));
     }
@@ -6302,8 +6487,10 @@ fn cmd_consolidate(cli: &Cli, dir: &std::path::Path, release: &str, dry_run: boo
         );
     }
 
-    for (_, bak) in &moved {
-        std::fs::remove_file(bak).ok();
+    for (f, bak) in &moved {
+        if !keep.contains(f) {
+            std::fs::remove_file(bak).ok();
+        }
     }
 
     println!(
@@ -6312,6 +6499,13 @@ fn cmd_consolidate(cli: &Cli, dir: &std::path::Path, release: &str, dry_run: boo
         target.display(),
         moved.len()
     );
+    if !keep.is_empty() {
+        println!(
+            "  {} of them are kept as .bak: they hold lines that are not in the pack, or a comment \
+             or number that is written another way there",
+            keep.len()
+        );
+    }
     println!(
         "  {} per-id file(s) left loose — the open release stays where writes happen",
         loose_after
@@ -6803,15 +6997,40 @@ fn cmd_stats_qualification(cli: &Cli) -> Result<bool> {
 /// Scanning takes seconds on a large tree, so only commands that compute
 /// coverage or verification call this, not every project load.
 fn marker_verified_ids(project: &std::path::Path) -> std::collections::BTreeSet<String> {
+    marker_verified_ids_in(project, &default_marker_scan_paths(project))
+}
+
+fn marker_verified_ids_in(
+    project: &std::path::Path,
+    paths: &[PathBuf],
+) -> std::collections::BTreeSet<String> {
     rivet_core::test_scanner::scan_source_files_in_project(
         project,
-        &default_marker_scan_paths(project),
+        paths,
         &rivet_core::test_scanner::default_patterns(),
     )
     .into_iter()
     .filter(|m| m.link_type == "verifies")
     .map(|m| m.target_id)
     .collect()
+}
+
+/// The `--scan-paths` of a coverage command, relative to the project, or the
+/// default ones. A path that does not exist is a usage error (#1332): it was
+/// scanned as "no markers".
+fn marker_scan_paths(project: &std::path::Path, given: &[PathBuf]) -> Vec<PathBuf> {
+    if given.is_empty() {
+        return default_marker_scan_paths(project);
+    }
+    let paths: Vec<PathBuf> = given.iter().map(|p| project.join(p)).collect();
+    if let Some(missing) = paths.iter().find(|p| !p.exists()) {
+        eprintln!(
+            "error: --scan-paths: '{}' does not exist",
+            missing.display()
+        );
+        std::process::exit(2);
+    }
+    paths
 }
 
 fn default_marker_scan_paths(project: &std::path::Path) -> Vec<std::path::PathBuf> {
@@ -8010,6 +8229,7 @@ fn cmd_docs_export(dir: &std::path::Path) -> Result<bool> {
             let generated = std::fs::read_to_string(&path)
                 .is_ok_and(|c| c.starts_with(docs::REFERENCE_EXPORT_BANNER));
             if generated && !wanted.contains(&path) {
+                own_files::make_way(dir, &path)?;
                 std::fs::remove_file(&path)
                     .with_context(|| format!("removing stale {}", path.display()))?;
                 removed += 1;
@@ -8018,11 +8238,7 @@ fn cmd_docs_export(dir: &std::path::Path) -> Result<bool> {
     }
     for (rel, content) in &files {
         let path = dir.join(rel);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
-        }
-        std::fs::write(&path, content).with_context(|| format!("writing {}", path.display()))?;
+        own_files::write(dir, &path, content)?;
     }
     println!(
         "exported {} topic file(s) to {}{}",
@@ -8699,7 +8915,7 @@ fn cmd_schema(cli: &Cli, action: &SchemaAction) -> Result<bool> {
             } else if *continue_ {
                 migrate_cmd::cmd_continue(&project_root, &schemas_dir)
             } else if *skip {
-                migrate_cmd::cmd_skip(&project_root, &schemas_dir)
+                migrate_cmd::cmd_skip(&project_root)
             } else if let Some(id) = edit {
                 migrate_cmd::cmd_edit(&project_root, id)
             } else if *apply {
@@ -9281,6 +9497,7 @@ fn cmd_context(cli: &Cli, stdout: bool, brief: bool) -> Result<bool> {
     }
 
     let rivet_dir = cli.project.join(".rivet");
+    rivet_core::own_files::check_inside(&cli.project, Path::new(".rivet/agent-context.md"))?;
     std::fs::create_dir_all(&rivet_dir)
         .with_context(|| format!("creating {}", rivet_dir.display()))?;
     let context_path = rivet_dir.join("agent-context.md");
@@ -9436,9 +9653,13 @@ fn cmd_commit_msg_check(cli: &Cli, file: &std::path::Path) -> Result<bool> {
 
     // Validate each referenced artifact ID
     let known_ids: HashSet<String> = store.iter().map(|a| a.id.clone()).collect();
+    let is_word = |id: &String| rivet_core::commits::is_prose_word(id, &known_ids);
+    // Words next to an id are prose. With nothing but words, they are what the
+    // author meant as ids.
+    let only_words = all_ids.iter().all(is_word);
     let mut unknown = Vec::new();
     for id in &all_ids {
-        if !known_ids.contains(id) {
+        if !known_ids.contains(id) && (only_words || !is_word(id)) {
             unknown.push(id.clone());
         }
     }
@@ -10232,12 +10453,8 @@ fn resolve_schemas_dir(cli: &Cli) -> PathBuf {
             }
         }
 
-        // Fallback: look in known locations
-        let cwd_schemas = PathBuf::from("schemas");
-        if cwd_schemas.exists() {
-            return cwd_schemas;
-        }
-
+        // Not the caller's own `./schemas`: with `--project`, the verdict
+        // then depended on the directory rivet was started from (#1167).
         project_schemas
     }
 }
@@ -10285,9 +10502,11 @@ fn cmd_snapshot_capture(
     let snap_name = name.unwrap_or(&git_ctx.commit_short);
     let out_path = match output {
         Some(p) => p.to_path_buf(),
-        None => project_path
-            .join("snapshots")
-            .join(format!("{snap_name}.json")),
+        None => {
+            let sub = Path::new("snapshots").join(format!("{snap_name}.json"));
+            rivet_core::own_files::check_inside(&project_path, &sub)?;
+            project_path.join(sub)
+        }
     };
 
     rivet_core::snapshot::write_to_file(&snap, &out_path).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -10445,8 +10664,7 @@ fn cmd_variant_init(name: &str, dir: &std::path::Path, force: bool) -> Result<bo
 
     std::fs::create_dir_all(&target).with_context(|| format!("creating {}", target.display()))?;
     let bindings_dir = target.join("bindings");
-    std::fs::create_dir_all(&bindings_dir)
-        .with_context(|| format!("creating {}", bindings_dir.display()))?;
+    own_files::make_folder(&target, &bindings_dir)?;
 
     let fm_path = target.join("feature-model.yaml");
     let binding_path = bindings_dir.join(format!("{name}.yaml"));
@@ -10518,9 +10736,8 @@ bindings:
 "#
     );
 
-    std::fs::write(&fm_path, fm_yaml).with_context(|| format!("writing {}", fm_path.display()))?;
-    std::fs::write(&binding_path, binding_yaml)
-        .with_context(|| format!("writing {}", binding_path.display()))?;
+    own_files::write(&target, &fm_path, fm_yaml)?;
+    own_files::write(&target, &binding_path, binding_yaml)?;
 
     println!("  wrote {}", fm_path.display());
     println!("  wrote {}", binding_path.display());
@@ -11854,6 +12071,9 @@ fn cmd_check_gaps_json(cli: &Cli, baseline_name: Option<&str>, format: &str) -> 
     validate_format(format, &["json", "text"])?;
     let ctx = ProjectContext::load(cli)?;
 
+    // `coverage` and `validate` count source markers as evidence (REQ-389);
+    // without them this listed gaps that those report closed (#1284).
+    let markers = marker_verified_ids(&cli.project);
     let (store, graph) = if let Some(bl) = baseline_name {
         if let Some(ref baselines) = ctx.config.baselines {
             let scoped = ctx.store.scoped(bl, baselines);
@@ -11867,6 +12087,7 @@ fn cmd_check_gaps_json(cli: &Cli, baseline_name: Option<&str>, format: &str) -> 
         (ctx.store, ctx.graph)
     };
 
+    let graph = graph.with_marker_evidence(markers);
     let report = check::gaps_json::compute(&store, &ctx.schema, &graph);
 
     if format == "text" {
@@ -11915,7 +12136,7 @@ fn cmd_check_sources(
 
     if update {
         let interactive = !apply;
-        let applied = check::sources::apply_updates(&report, interactive)?;
+        let applied = check::sources::apply_updates(&cli.project, &report, interactive)?;
         if format != "json" {
             println!();
             println!("Updated {applied} artifact(s).");
@@ -12073,6 +12294,12 @@ impl ProjectContext {
     }
 
     fn warn_parse_error_skips(&self, cli: &Cli) {
+        for source in &self.config.sources {
+            let lists = rivet_core::unread_lists(source, &cli.project, &self.schema);
+            for (path, list) in lists.unwrap_or_default() {
+                eprintln!("warning: {}:{}: {list}", path.display(), list.line);
+            }
+        }
         let skips = self.parse_error_skips(cli);
         if skips.is_empty() {
             return;
@@ -12479,6 +12706,10 @@ fn cmd_import_results(
     if environment.is_some() && format != "junit" {
         anyhow::bail!("--environment applies to test results, which only the junit format imports");
     }
+    if output == Path::new("results") {
+        // The folder that nobody named.
+        own_files::check_inside(Path::new("."), output)?;
+    }
     match format {
         "junit" => cmd_import_results_junit(cli, file, output, environment),
         "needs-json" => cmd_import_results_needs_json(file, output),
@@ -12509,8 +12740,7 @@ fn cmd_import_results_reqif(file: &std::path::Path, output: &std::path::Path) ->
         return Ok(true);
     }
 
-    std::fs::create_dir_all(output)
-        .with_context(|| format!("failed to create output directory {}", output.display()))?;
+    own_files::make_folder(output, output)?;
 
     let adapter = rivet_core::formats::generic::GenericYamlAdapter::new();
     let yaml = rivet_core::adapter::Adapter::export(
@@ -12521,8 +12751,7 @@ fn cmd_import_results_reqif(file: &std::path::Path, output: &std::path::Path) ->
     .context("failed to serialize artifacts to generic YAML")?;
 
     let out_path = output.join("reqif-import.yaml");
-    std::fs::write(&out_path, &yaml)
-        .with_context(|| format!("failed to write {}", out_path.display()))?;
+    own_files::write(output, &out_path, &yaml)?;
 
     let link_count: usize = artifacts.iter().map(|a| a.links.len()).sum();
     println!(
@@ -12584,8 +12813,7 @@ fn cmd_import_results_junit(
         return Ok(true);
     }
 
-    std::fs::create_dir_all(output)
-        .with_context(|| format!("failed to create output directory {}", output.display()))?;
+    own_files::make_folder(output, output)?;
 
     for run in &runs {
         let filename = format!("{}.yaml", run.run.id);
@@ -12595,8 +12823,7 @@ fn cmd_import_results_junit(
             results: run.results.clone(),
         };
         let yaml = rivet_yaml::to_string(&run_file).context("failed to serialize run to YAML")?;
-        std::fs::write(&out_path, &yaml)
-            .with_context(|| format!("failed to write {}", out_path.display()))?;
+        own_files::write(output, &out_path, &yaml)?;
     }
 
     let summary = ImportSummary::from_runs(&runs);
@@ -12629,8 +12856,7 @@ fn cmd_import_results_needs_json(file: &std::path::Path, output: &std::path::Pat
         return Ok(true);
     }
 
-    std::fs::create_dir_all(output)
-        .with_context(|| format!("failed to create output directory {}", output.display()))?;
+    own_files::make_folder(output, output)?;
 
     // Export as generic YAML using the adapter's export function.
     let adapter = rivet_core::formats::generic::GenericYamlAdapter::new();
@@ -12642,8 +12868,7 @@ fn cmd_import_results_needs_json(file: &std::path::Path, output: &std::path::Pat
     .context("failed to serialize artifacts to generic YAML")?;
 
     let out_path = output.join("needs-import.yaml");
-    std::fs::write(&out_path, &yaml)
-        .with_context(|| format!("failed to write {}", out_path.display()))?;
+    own_files::write(output, &out_path, &yaml)?;
 
     println!(
         "Imported {} artifacts from sphinx-needs → {}",
@@ -12918,6 +13143,12 @@ fn cmd_mcp(cli: &Cli, list_tools: bool, probe: bool, format: &str) -> Result<boo
     Ok(true)
 }
 
+/// A `rivet sql` statement that only reads. Everything else is a write.
+fn sql_reads(query: &str) -> bool {
+    let head = query.split_whitespace().next().unwrap_or("");
+    head.eq_ignore_ascii_case("SELECT") || head.eq_ignore_ascii_case("WITH")
+}
+
 /// `rivet query --sexpr "..."` — run an s-expression filter from the CLI.
 ///
 /// Thin adapter over `rivet_core::query::execute_sexpr`, the same entry
@@ -12941,13 +13172,8 @@ fn cmd_sql(cli: &Cli, query: &str, format: &str) -> Result<bool> {
 
     // Write verbs route through the validated mutate path (REQ-230); everything
     // else is a read.
-    let head = query
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_ascii_uppercase();
-    if !matches!(head.as_str(), "SELECT" | "WITH") {
-        return cmd_sql_write(&project, query);
+    if !sql_reads(query) {
+        return cmd_sql_write(&cli.project, &project, query);
     }
 
     let result =
@@ -13057,7 +13283,7 @@ fn csv_escape(s: &str) -> String {
 /// `ModifyParams` and apply them through the indentation-safe
 /// `modify_artifact_in_file` editor. All changes are validated BEFORE any file
 /// is written — an invalid value aborts the whole statement, nothing partial.
-fn cmd_sql_write(project: &rivet_core::LoadedProject, query: &str) -> Result<bool> {
+fn cmd_sql_write(root: &Path, project: &rivet_core::LoadedProject, query: &str) -> Result<bool> {
     let planned =
         rivet_core::sql::plan_write(&project.store, query).map_err(|e| anyhow::anyhow!("{e}"))?;
 
@@ -13071,6 +13297,9 @@ fn cmd_sql_write(project: &rivet_core::LoadedProject, query: &str) -> Result<boo
     for pw in &planned {
         rivet_core::mutate::validate_modify(&pw.id, &pw.params, &project.store, &project.schema)
             .map_err(|e| anyhow::anyhow!("rejected `{}`: {e}", pw.id))?;
+        if let Some(file) = rivet_core::mutate::find_source_file(&pw.id, &project.store) {
+            rivet_core::own_files::check_file(root, &file)?;
+        }
     }
 
     // Apply through the safe YAML editor (preserves sibling fields).

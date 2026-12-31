@@ -105,6 +105,7 @@ fn build(src: &str, lines: &Lines) -> Result<Option<Node>> {
     let builder = Builder {
         lines,
         anchors: std::cell::RefCell::new(std::collections::HashMap::new()),
+        anchors_seen: std::cell::Cell::new(0),
         expanded: std::cell::Cell::new(0),
         expanded_text: std::cell::Cell::new(0),
     };
@@ -125,11 +126,16 @@ fn build(src: &str, lines: &Lines) -> Result<Option<Node>> {
     Ok(has_content.then_some(node))
 }
 
+/// An anchor's place in the document and, once built, its node and height.
+type AnchorSlot = (usize, Option<(Node, usize)>);
+
 struct Builder<'a> {
     lines: &'a Lines,
-    /// Nodes named by an anchor so far, in document order, each with its
-    /// height: the collections on its deepest path once expanded.
-    anchors: std::cell::RefCell<std::collections::HashMap<String, (Node, usize)>>,
+    /// The last anchor of each name so far: its place among all anchors, and
+    /// its node with that node's height (the collections on its deepest path
+    /// once expanded). No node yet while the builder is inside it.
+    anchors: std::cell::RefCell<std::collections::HashMap<String, AnchorSlot>>,
+    anchors_seen: std::cell::Cell<usize>,
     /// Nodes copied by alias expansion so far.
     expanded: std::cell::Cell<usize>,
     /// Bytes of scalar text copied by alias expansion so far.
@@ -188,22 +194,50 @@ impl Builder<'_> {
     /// The value held by `container`: a `Root`, `Value`, `Key` or
     /// `SequenceItem` node.
     fn content(&self, container: &SyntaxNode, depth: usize) -> Result<Node> {
+        // In front of the node; past its first token, `&x` is text.
         let anchor = container
             .children_with_tokens()
-            .filter_map(|el| el.into_token())
-            .find(|t| t.kind() == SyntaxKind::Anchor);
+            .find(|el| {
+                !matches!(
+                    el.kind(),
+                    SyntaxKind::Whitespace
+                        | SyntaxKind::Newline
+                        | SyntaxKind::Comment
+                        | SyntaxKind::Dash
+                        | SyntaxKind::DirectiveMarker
+                )
+            })
+            .and_then(|el| el.into_token())
+            .filter(|t| t.kind() == SyntaxKind::Anchor);
+        let place = anchor.as_ref().map(|a| self.open_anchor(a.text()));
         let node = self.content_unanchored(container, depth)?;
-        if let Some(anchor) = anchor {
-            self.define(anchor.text(), &node);
+        if let (Some(anchor), Some(place)) = (anchor, place) {
+            self.define(anchor.text(), place, &node);
         }
         Ok(node)
     }
 
-    fn define(&self, anchor_text: &str, node: &Node) {
-        let name = anchor_text.trim_start_matches('&').to_string();
-        self.anchors
-            .borrow_mut()
-            .insert(name, (node.clone(), node.height()));
+    /// At an anchor, before its node is built. Returns its place.
+    fn open_anchor(&self, anchor_text: &str) -> usize {
+        let place = self.anchors_seen.get();
+        self.anchors_seen.set(place.saturating_add(1));
+        let name = anchor_text
+            .strip_prefix('&')
+            .unwrap_or(anchor_text)
+            .to_string();
+        self.anchors.borrow_mut().insert(name, (place, None));
+        place
+    }
+
+    /// Records the node of the anchor at `place`, unless a node inside it
+    /// took the name since: an alias means the last anchor before it.
+    fn define(&self, anchor_text: &str, place: usize, node: &Node) {
+        let name = anchor_text.strip_prefix('&').unwrap_or(anchor_text);
+        if let Some((last, slot)) = self.anchors.borrow_mut().get_mut(name) {
+            if *last == place {
+                *slot = Some((node.clone(), node.height()));
+            }
+        }
     }
 
     /// The node an alias (`*name`) stands for, copied. `depth` counts the
@@ -211,12 +245,19 @@ impl Builder<'_> {
     /// `RECURSION_LIMIT`, or chained anchors that are each shallow would
     /// build a tree deep enough to overflow the stack (#1392).
     fn alias(&self, alias_text: &str, offset: usize, depth: usize) -> Result<Node> {
-        let name = alias_text.trim_start_matches('*');
+        let name = alias_text.strip_prefix('*').unwrap_or(alias_text);
         let anchors = self.anchors.borrow();
-        let Some((node, height)) = anchors.get(name) else {
+        let Some((_, slot)) = anchors.get(name) else {
             return Err(syntax_error(
                 self.lines,
                 format!("unknown anchor `{name}`"),
+                offset,
+            ));
+        };
+        let Some((node, height)) = slot else {
+            return Err(syntax_error(
+                self.lines,
+                format!("alias `{name}` is inside the node it names, which would never end"),
                 offset,
             ));
         };
@@ -343,6 +384,42 @@ impl Builder<'_> {
                 offset,
             ));
         }
+        // A `#` with no space before it is not a comment, and as an indicator
+        // it starts no plain scalar (`[a,#c`). `%` starts a directive.
+        if text.starts_with('#') {
+            return Err(syntax_error(
+                self.lines,
+                "'#' cannot start a plain scalar, and a comment needs a space before it",
+                offset,
+            ));
+        }
+        if text.starts_with('%') {
+            return Err(syntax_error(
+                self.lines,
+                "'%' starts a directive, which is not supported, and cannot start a plain \
+                 scalar; quote the value",
+                offset,
+            ));
+        }
+        // Two files joined: the second one's mark would become part of a key.
+        if text.starts_with('\u{feff}') {
+            return Err(syntax_error(
+                self.lines,
+                "a byte order mark may only start the document (YAML 1.2 §5.2)",
+                offset,
+            ));
+        }
+        // `*` and `&` with no name after them: `glob: *` is a common slip.
+        if let Some(c) = text.chars().next().filter(|c| matches!(c, '*' | '&')) {
+            return Err(syntax_error(
+                self.lines,
+                format!(
+                    "'{c}' starts an alias or anchor, needs a name after it, and cannot start \
+                     a plain scalar; quote the value"
+                ),
+                offset,
+            ));
+        }
         // `@` and `` ` `` are reserved indicators (YAML 1.2 §5.3, c-reserved):
         // no plain scalar may start with one, so `[@x]` is an error, not the
         // text `@x` (#1258). Quote such a value. Inside a scalar (`x@y`) they
@@ -361,7 +438,10 @@ impl Builder<'_> {
         // §6.9.2 c-mapping-key), never text. Explicit keys are refused in
         // block context; in a flow collection `{? a}` used to read as the key
         // `"? a"` (#1254). `?x` is ordinary text.
-        if text == "?" || text.starts_with("? ") || text.starts_with("?\t") {
+        if text
+            .strip_prefix('?')
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(cst_text::BLANKS))
+        {
             return Err(syntax_error(
                 self.lines,
                 "explicit keys (`? key`) are not supported; write `key: value`",
@@ -470,11 +550,11 @@ impl Builder<'_> {
         // its own space, so `[a\n  b]` read as "a  b" (#1252).
         let mut breaks = 0usize;
         // An anchor names the item that follows it: (anchor text, that item's
-        // index once pushed).
-        let mut pending_anchor: Option<(String, usize)> = None;
+        // index once pushed, the anchor's place).
+        let mut pending_anchor: Option<(String, usize, usize)> = None;
         let flush = |plain: &mut String, plain_at: &mut Option<usize>, items: &mut Vec<Node>| {
             if let Some(offset) = plain_at.take() {
-                let text = plain.trim().to_string();
+                let text = plain.trim_matches(cst_text::BLANKS).to_string();
                 plain.clear();
                 self.refuse_unsupported(&text, offset)?;
                 items.push(Node {
@@ -485,9 +565,9 @@ impl Builder<'_> {
             Ok::<(), Error>(())
         };
         for el in seq.children_with_tokens() {
-            if let Some((anchor, index)) = &pending_anchor {
+            if let Some((anchor, index, place)) = &pending_anchor {
                 if let Some(item) = items.get(*index) {
-                    self.define(anchor, item);
+                    self.define(anchor, *place, item);
                     pending_anchor = None;
                 }
             }
@@ -522,7 +602,8 @@ impl Builder<'_> {
                     }
                     SyntaxKind::Anchor => {
                         flush(&mut plain, &mut plain_at, &mut items)?;
-                        pending_anchor = Some((t.text().to_string(), items.len()));
+                        let place = self.open_anchor(t.text());
+                        pending_anchor = Some((t.text().to_string(), items.len(), place));
                         continue;
                     }
                     SyntaxKind::Alias => {
@@ -553,9 +634,9 @@ impl Builder<'_> {
             }
         }
         flush(&mut plain, &mut plain_at, &mut items)?;
-        if let Some((anchor, index)) = &pending_anchor {
+        if let Some((anchor, index, place)) = &pending_anchor {
             if let Some(item) = items.get(*index) {
-                self.define(anchor, item);
+                self.define(anchor, *place, item);
             }
         }
         Ok(Node {
@@ -1628,6 +1709,651 @@ mod tests {
         assert_eq!(v("{a: \"q\", b: 1}\n")["a"], Value::from("q"));
         assert_eq!(v("[a, b\n  c, d]\n")[1], Value::from("b c"));
         assert!(err("{t: a\n  b: 1}\n").starts_with("expected ',' or '}'"));
+    }
+
+    // The next tests hold the differences a comparison with two other parsers
+    // found (saphyr-parser 0.4.1, YAML 1.2, and libyaml): 2038 YAML files of
+    // the org read the same, generated input did not. Expected values are the
+    // ones both parsers give, or the refusal both give.
+
+    /// Only spaces and tabs are white space in YAML (§5.5). A no-break space
+    /// at the end of a value was trimmed with them, so `42` plus one read as a
+    /// number and text lost its last character.
+    // rivet: verifies REQ-346
+    #[test]
+    fn unicode_spaces_are_content_of_a_plain_scalar() {
+        let v = |src: &str| from_str::<Value>(src).unwrap();
+        for c in ['\u{a0}', '\u{3000}', '\u{85}', '\u{2028}'] {
+            let text = Value::from(format!("42{c}"));
+            assert_eq!(v(&format!("id: 42{c}\n"))["id"], text, "{c:?}");
+            assert_eq!(v(&format!("- 42{c}  \n"))[0], text, "{c:?}");
+            assert_eq!(v(&format!("[42{c}, b]\n"))[0], text, "{c:?}");
+            assert_eq!(v(&format!("{{a: 42{c}}}\n"))["a"], text, "{c:?}");
+            assert_eq!(
+                v(&format!("k: a{c}\n  b\n"))["k"],
+                Value::from(format!("a{c} b")),
+                "{c:?}"
+            );
+            assert_eq!(v(&format!("k: {c}\n"))["k"], Value::from(c.to_string()));
+        }
+        assert_eq!(v("id: 42 \t\n")["id"], Value::from(42u64));
+    }
+
+    /// A `#` starts a comment only after white space (§6.6). Directly after a
+    /// bracket, comma or `>` on a wrapped line it was taken as one, and the
+    /// rest of the text was dropped.
+    // rivet: verifies REQ-346
+    #[test]
+    fn a_hash_without_space_before_it_is_not_a_comment() {
+        let v = |src: &str| from_str::<Value>(src).unwrap();
+        for (line, text) in [
+            ("[note]#3 for more", "see [note]#3 for more"),
+            ("}#tail", "see }#tail"),
+            (",b#c", "see ,b#c"),
+            (">#1", "see >#1"),
+            ("|#1", "see |#1"),
+            ("[note] #3 for more", "see [note]"),
+        ] {
+            assert_eq!(v(&format!("k: see\n  {line}\n"))["k"], Value::from(text));
+        }
+        // After a finished node it is neither comment nor text.
+        for src in ["k: 'a'#c\n", "k: [a]#c\n", "k: {a: 1}#c\n", "- [a]#c\n"] {
+            assert!(from_str::<Value>(src).is_err(), "{src:?}");
+        }
+        assert!(from_str::<Value>("{#c\na: 1}\n").is_err());
+        assert!(err("[a,#c\nb]\n").starts_with("'#' "));
+        assert_eq!(v("k: 'a' #c\n")["k"], Value::from("a"));
+        assert_eq!(v("[a, #c\n b]\n")[1], Value::from("b"));
+    }
+
+    /// Text after a block scalar header's indicators belongs on the next
+    /// line. `>- some text` read as an empty string; `> some text` was
+    /// already refused.
+    // rivet: verifies REQ-346
+    #[test]
+    fn text_on_a_block_scalar_header_line_is_refused() {
+        for src in [
+            "k: >- some text\n",
+            "k: |- some text\n",
+            "k: |+ a\n  b\n",
+            "k: |2- a\n  b\n",
+            "- >- some text\n",
+            "k: > some text\n",
+        ] {
+            assert!(
+                err(src).starts_with("invalid block scalar header"),
+                "{src:?}: {}",
+                err(src)
+            );
+        }
+        let v = |src: &str| from_str::<Value>(src).unwrap();
+        assert_eq!(v("k: >- # note\n  text\n")["k"], Value::from("text"));
+        assert_eq!(v("k: |2 # c\n   t\n")["k"], Value::from(" t\n"));
+        assert_eq!(v("k: >3- #c\n    t\nj: 1\n")["k"], Value::from(" t"));
+        assert_eq!(v("k: |1 # c\n   t\n")["k"], Value::from("  t\n"));
+    }
+
+    /// In a flow collection a value cannot start with a block indicator and
+    /// ends at any bracket. `{a: >b}` read as `b`, `{a: - b}` as `b` and
+    /// `{a: b{c}` as the text `b{c`.
+    // rivet: verifies REQ-346
+    #[test]
+    fn flow_collections_refuse_what_is_not_flow() {
+        for src in [
+            "{a: >b}\n",
+            "{a: |b}\n",
+            "{a: - b}\n",
+            "{a: : b}\n",
+            "{a: ]}\n",
+            "{a: b]}\n",
+            "{a: b{c}\n",
+            "{a{}\n",
+            "{a b{c: 1}\n",
+            "[n[]\n",
+            "[a: >b]\n",
+            "[a: - b]\n",
+            "[a: b}]\n",
+            "{,}\n",
+            "{, a: 1}\n",
+            "{a: 1,, b: 2}\n",
+        ] {
+            assert!(from_str::<Value>(src).is_err(), "{src:?} was read");
+        }
+        let v = |src: &str| from_str::<Value>(src).unwrap();
+        let m = v("{a: 1, b: x > y | z - w, c: [], d: {},}\n");
+        assert_eq!(m["b"], Value::from("x > y | z - w"));
+        assert_eq!(m.as_mapping().unwrap().len(), 4);
+        assert_eq!(v("{}\n"), Value::Mapping(crate::Mapping::new()));
+        // Outside flow collections brackets stay text.
+        assert_eq!(v("a{b: c\n")["a{b"], Value::from("c"));
+        assert_eq!(v("k: a[b{c\n")["k"], Value::from("a[b{c"));
+    }
+
+    /// An alias is a whole node; text after it was dropped.
+    // rivet: verifies REQ-346
+    #[test]
+    fn text_after_an_alias_is_refused() {
+        for src in [
+            "q: &x 1\nk: *x b\n",
+            "q: &x 1\nk: *x\n  b\n",
+            "q: &x 1\nk: {a: *x b}\n",
+            "q: &x 1\nk: [a: *x b]\n",
+            "- &x 1\n- *x b\n",
+        ] {
+            assert!(from_str::<Value>(src).is_err(), "{src:?} was read");
+        }
+        let v = |src: &str| from_str::<Value>(src).unwrap();
+        assert_eq!(v("q: &x 1\nk: *x # c\n")["k"], Value::from(1u64));
+        assert_eq!(
+            v("q: &x 1\nk: {a: *x , b: 2}\n")["k"]["a"],
+            Value::from(1u64)
+        );
+    }
+
+    /// A `- ` at a column where no open sequence has its dashes was taken as
+    /// an item of the outer one.
+    // rivet: verifies REQ-346
+    #[test]
+    fn a_dash_at_a_column_of_no_open_sequence_is_refused() {
+        for src in ["- - a\n - b\n", "- - a\n  - b\n - c\n", "k:\n- - a\n - b\n"] {
+            assert!(
+                err(src).starts_with("this `-` starts at column 1, but"),
+                "{src:?}: {}",
+                err(src)
+            );
+        }
+        let v = |src: &str| from_str::<Value>(src).unwrap();
+        assert_eq!(v("- - a\n  - b\n- c\n")[0][1], Value::from("b"));
+        assert_eq!(v("- a\n - b\n")[0], Value::from("a - b"));
+    }
+
+    /// An anchor before a block key on the same line names the key (§6.9.2),
+    /// not the mapping: `- &a b: 1` / `- *a` gave the mapping `{b: 1}`, and a
+    /// second key of such an item was refused.
+    // rivet: verifies REQ-346
+    #[test]
+    fn an_anchor_before_a_block_key_names_the_key() {
+        let v = |src: &str| from_str::<Value>(src).unwrap();
+        let b = Value::from("b");
+        assert_eq!(v("- &a b: 1\n- *a\n")[1], b);
+        let s = v("- &a b: 1\n  c: 2\n- *a\n");
+        assert_eq!((&s[0]["b"], &s[0]["c"]), (&1u64.into(), &2u64.into()));
+        assert_eq!(s[1], b);
+        assert_eq!(v("&a b: 1\nc: *a\n")["c"], b);
+        assert_eq!(v("x: 1\n&a b: 1\nc: *a\n")["c"], b);
+        assert_eq!(v("k:\n  &a b: 1\nc: *a\n")["c"], b);
+        assert_eq!(v("k:\n  &a \"b\" : 1\nc: *a\n")["c"], b);
+        // On its own line it names the mapping.
+        assert_eq!(v("- &a\n  b: 1\n- *a\n")[1]["b"], Value::from(1u64));
+        assert_eq!(v("k: &a\n  b: 1\nc: *a\n")["c"]["b"], Value::from(1u64));
+        // A key cannot follow a value's anchor on the value's line.
+        assert!(from_str::<Value>("k: &a b: 1\n").is_err());
+        // Two anchors on one node are one too many.
+        assert!(from_str::<Value>("k:\n  &a\n  &b c\n").is_err());
+    }
+
+    /// A node may start on the line after its `-`, and after an anchor on a
+    /// line of its own. Only mappings and sequences were read there.
+    // rivet: verifies REQ-346
+    #[test]
+    fn any_node_may_start_on_the_line_after_its_indicator() {
+        let v = |src: &str| from_str::<Value>(src).unwrap();
+        for (node, inline) in [
+            ("text\n    more", "text more"),
+            ("\"te xt\"", "'te xt'"),
+            ("{a: 1}", "{a: 1}"),
+            ("[1, 2]", "[1, 2]"),
+            ("a: 1\n  b: 2", "{a: 1, b: 2}"),
+            ("- 1\n  - 2", "[1, 2]"),
+            ("# c\n\n  text", "text"),
+            ("|\n  text\n", "\"text\\n\""),
+        ] {
+            let want = v(&format!("{inline}\n"));
+            assert_eq!(v(&format!("-\n  {node}\n- z\n"))[0], want, "- {node}");
+            assert_eq!(v(&format!("k:\n  {node}\nz: 1\n"))["k"], want, "k {node}");
+            let s = v(&format!("-\n  &n\n  {node}\n- *n\n"));
+            assert_eq!((&s[0], &s[1]), (&want, &want), "anchored - {node}");
+            let m = v(&format!("k:\n  &n\n  {node}\nz: *n\n"));
+            assert_eq!((&m["k"], &m["z"]), (&want, &want), "anchored k {node}");
+        }
+        assert_eq!(v("-\n  &a t\n- *a\n")[1], Value::from("t"));
+        assert_eq!(v("k:\n  &a t\nz: *a\n")["z"], Value::from("t"));
+        assert_eq!(v("q: &x 1\nk:\n  *x\n")["k"], Value::from(1u64));
+        assert_eq!(v("-\n- b\n")[0], Value::Null);
+    }
+
+    /// `%` starts a directive (§5.3) and no plain scalar. A byte order mark
+    /// inside a document (two files joined) became part of the next key.
+    // rivet: verifies REQ-346
+    #[test]
+    fn directives_and_inner_byte_order_marks_are_refused() {
+        for (src, at) in [
+            ("%a: 1\n", "line 1 column 1"),
+            ("k: %a\n", "line 1 column 4"),
+            ("[%a]\n", "line 1 column 2"),
+        ] {
+            let e = err(src);
+            assert!(e.starts_with("'%' ") && e.ends_with(at), "{src:?}: {e}");
+        }
+        assert!(err("a: 1\n\u{feff}b: 2\n").starts_with("a byte order mark"));
+        let v = |src: &str| from_str::<Value>(src).unwrap();
+        assert_eq!(v("k: 5%a\n")["k"], Value::from("5%a"));
+        assert_eq!(v("k: a\u{feff}b\n")["k"], Value::from("a\u{feff}b"));
+        assert_eq!(v("\u{feff}a: 1\n")["a"], Value::from(1u64));
+    }
+
+    /// Content after a leading `...` was read or dropped without a word, and a
+    /// document of one indented comment read as `{}`, not as empty.
+    // rivet: verifies REQ-346
+    #[test]
+    fn document_ends_and_comment_only_documents() {
+        for src in ["...\n- x\n", "...\nx\n", "---\n...\nx\n"] {
+            assert!(err(src).contains("after the document's value"), "{src:?}");
+        }
+        for src in [
+            " # c",
+            "  # c\n",
+            "\t# c\n",
+            "...\n",
+            "  # c\n---\n",
+            " # c\n...",
+        ] {
+            assert_eq!(from_str::<Value>(src).unwrap(), Value::Null, "{src:?}");
+        }
+        let v: Value = from_str("  # c\n---\na: 1\n").unwrap();
+        assert_eq!(v["a"], Value::from(1u64));
+    }
+
+    /// A bracket in a block scalar's text is not an open flow collection: the
+    /// lexer counted it, and keys below holding `,` or `}` were refused.
+    // rivet: verifies REQ-346
+    #[test]
+    fn a_bracket_in_block_scalar_text_opens_nothing() {
+        for head in [
+            "k: |\n  [open\n",
+            "k: >-\n  {a\n  [b\n",
+            "- k: |\n    [open\n  ",
+        ] {
+            let v: Value = from_str(&format!("{head}x,y{{z}}: 1\n")).unwrap();
+            let m = if v.is_sequence() { &v[0] } else { &v };
+            assert_eq!(m["x,y{z}"], Value::from(1u64), "{head:?}");
+        }
+        let v: Value = from_str("- |\n  [open\n- a,b\n").unwrap();
+        assert_eq!(v[1], Value::from("a,b"));
+        // A header on its own line belongs to the key or dash above it; the
+        // comparison found the next key's `[n]` taken for text.
+        for src in [
+            "o:\n  r: 1\n  s:\n   >\n  g: [n, m]\n",
+            "o:\n  s: # c\n\n   # c\n   |\n  g: [n, m]\n",
+            "o:\n  s:\n   &a\n   |\n  g: [n, m]\n",
+            "o:\n  s: |\n  g: [n, m]\n",
+        ] {
+            let v: Value = from_str(src).unwrap();
+            assert_eq!(v["o"]["s"], Value::from(""), "{src:?}");
+            assert_eq!(v["o"]["g"][1], Value::from("m"), "{src:?}");
+        }
+        for src in ["- -\n   >\n  - [n, m]\n", "- - |\n  - [n, m]\n"] {
+            let v: Value = from_str(src).unwrap();
+            assert_eq!(v[0][1][1], Value::from("m"), "{src:?}");
+        }
+        let v: Value = from_str("- a: |\n    [x\n  b: [n, m]\n").unwrap();
+        assert_eq!(v[0]["b"][1], Value::from("m"));
+        // Real flow collections after one still count.
+        let v: Value = from_str("k: |\n  ]}\nm: {a: b, c: [d, e]}\n").unwrap();
+        assert_eq!(v["m"]["c"][1], Value::from("e"));
+    }
+
+    /// Continuation lines are indented with spaces (§6.1); a tab alone is not
+    /// indentation, a tab after the spaces is separation.
+    // rivet: verifies REQ-346
+    #[test]
+    fn a_tab_does_not_indent_a_continuation_line() {
+        assert!(from_str::<Value>("a: b\n\tc\n").is_err());
+        assert!(from_str::<Value>("- a\n\tb\n").is_err());
+        let v = |src: &str| from_str::<Value>(src).unwrap();
+        assert_eq!(v("a: b\n \tc\n")["a"], Value::from("b c"));
+        assert_eq!(v("a\n\tb\n"), Value::from("a b"));
+    }
+
+    /// An indented comment below a root value ended the read with an error.
+    // rivet: verifies REQ-346
+    #[test]
+    fn a_comment_may_follow_the_root_value() {
+        for (src, want) in [
+            ("1\n  # c\n", "1"),
+            ("[1]\n  # c\n\n # d\n", "[1]"),
+            ("\"a\"\n # c", "a"),
+            ("a: 1\n  # c\n...\n  # d\n", "{a: 1}"),
+        ] {
+            let got: Value = from_str(src).unwrap();
+            assert_eq!(got, from_str::<Value>(want).unwrap(), "{src:?}");
+        }
+    }
+
+    /// The root node may carry an anchor on a line before it, and an anchor
+    /// with no node after it names an empty one: `&x` read as `{}`.
+    // rivet: verifies REQ-346
+    #[test]
+    fn an_anchor_before_the_root_node() {
+        let v = |src: &str| from_str::<Value>(src).unwrap();
+        assert_eq!(v("&x\n"), Value::Null);
+        assert_eq!(v("--- &x # c\n...\n"), Value::Null);
+        assert_eq!(v("--- &x\na: 1\nb: 2\n"), v("{a: 1, b: 2}\n"));
+        assert_eq!(v("&x\n- 1\n- 2\n"), v("[1, 2]\n"));
+        assert_eq!(v("&x\ntext\nmore\n"), Value::from("text more"));
+        assert_eq!(v("&x\n[1]\n"), v("[1]\n"));
+        assert_eq!(v("&x\n|\n t\n"), Value::from("t\n"));
+        assert!(from_str::<Value>("&x\n a: 1\nb: 2\n").is_err());
+    }
+
+    /// `[e, &x]` lost its second item, and of two anchors on one node the
+    /// second was dropped.
+    // rivet: verifies REQ-346
+    #[test]
+    fn anchors_with_nothing_to_name_are_refused() {
+        for src in ["[e, &x]\n", "[&x]\n", "[e, &x , f]\n"] {
+            assert!(err(src).contains("anchor"), "{src:?}: {}", err(src));
+        }
+        for src in [
+            "k: &o\n  &p 2\n",
+            "- &o\n  &p 2\n",
+            "&o\n&p 2\n",
+            "k: &o &p 2\n",
+        ] {
+            assert!(from_str::<Value>(src).is_err(), "{src:?} was read");
+        }
+        // The second one names the key.
+        let v = |src: &str| from_str::<Value>(src).unwrap();
+        assert_eq!(v("k: &o\n  &p a: 2\nz: *p\n")["z"], Value::from("a"));
+        assert_eq!(v("k: &o\n  &p a: 2\nz: *o\n")["z"], v("{a: 2}\n"));
+    }
+
+    /// A quote inside a plain scalar is text, so ` #` after one starts a
+    /// comment. On a wrapped line rivet kept it as if quoted, where every
+    /// other parser cuts the value: refused, since neither can be meant.
+    // rivet: verifies REQ-346
+    #[test]
+    fn a_quote_does_not_hide_a_comment_on_a_wrapped_line() {
+        for src in [
+            "k: see\n  \"issue #3\" now\n",
+            "- see\n  'issue #3'\n",
+            "see\n\"issue\t#3\"\n",
+        ] {
+            assert!(
+                err(src).starts_with("a quote inside a plain scalar"),
+                "{src:?}: {}",
+                err(src)
+            );
+        }
+        let v = |src: &str| from_str::<Value>(src).unwrap();
+        assert_eq!(
+            v("k: see\n  \"issue#3\" now\n")["k"],
+            Value::from("see \"issue#3\" now")
+        );
+        assert_eq!(v("k: a\n  \"x\n  y\" z\n")["k"], Value::from("a \"x y\" z"));
+        assert_eq!(v("k: a\n  'x\n\n   y'\n")["k"], Value::from("a 'x\ny'"));
+    }
+
+    /// Indicators that start no plain scalar, alone or before white space.
+    // rivet: verifies REQ-346
+    #[test]
+    fn lone_indicators_are_no_text() {
+        for src in [
+            "k: *\n", "k: &\n", "k: & b\n", "- * b\n", "[*]\n", "* a: 1\n",
+        ] {
+            assert!(err(src).contains("cannot start a plain scalar"), "{src:?}");
+        }
+        for src in ["?\n\n- a\n", "k: ?\n  b\n", "?\n\nb\n"] {
+            assert!(
+                err(src).starts_with("explicit keys"),
+                "{src:?}: {}",
+                err(src)
+            );
+        }
+        for src in ["k: | -\n  t\n", "k: > -\n  t\n", "k: |\t2\n  t\n"] {
+            assert!(
+                err(src).starts_with("invalid block scalar header"),
+                "{src:?}"
+            );
+        }
+        let v = |src: &str| from_str::<Value>(src).unwrap();
+        assert_eq!(v("k: 2 * 3 & 4 ? 5\n")["k"], Value::from("2 * 3 & 4 ? 5"));
+        assert_eq!(v("k: a\n  * b\n  & c\n")["k"], Value::from("a * b & c"));
+        assert_eq!(v("k: |-  # c\n  t\n")["k"], Value::from("t"));
+    }
+
+    /// White space around flow entries: a comment ends a plain scalar, a key
+    /// without a value may be followed by a line break.
+    // rivet: verifies REQ-346
+    #[test]
+    fn flow_entries_and_line_breaks() {
+        for src in ["[a # c\n b]\n", "[w\n#\n2]\n"] {
+            assert!(
+                err(src).starts_with("a comment ends a plain scalar"),
+                "{src:?}: {}",
+                err(src)
+            );
+        }
+        let v = |src: &str| from_str::<Value>(src).unwrap();
+        assert_eq!(v("{a\n, b: 1}\n"), v("{a: null, b: 1}\n"));
+        assert_eq!(v("{a # c\n}\n"), v("{a: null}\n"));
+        assert_eq!(v("[a # c\n , b]\n"), v("[a, b]\n"));
+        assert!(from_str::<Value>("{a\n b: 1}\n").is_err());
+    }
+
+    /// Tabs separate, they do not indent (§6.1, §6.2). `k:` then a tab was
+    /// refused; a node indented by a tab only was read.
+    // rivet: verifies REQ-346
+    #[test]
+    fn tabs_separate_and_do_not_indent() {
+        let v = |src: &str| from_str::<Value>(src).unwrap();
+        assert_eq!(v("k:\tb\nj:\t'c'\n"), v("{k: b, j: c}\n"));
+        assert_eq!(v("k:\t\n  a: 1\n")["k"], v("{a: 1}\n"));
+        assert_eq!(v("{k:\tb}\n")["k"], Value::from("b"));
+        assert_eq!(v("-\ta\n")[0], Value::from("a"));
+        assert_eq!(v("k:\n \ta\n")["k"], Value::from("a"));
+        assert!(from_str::<Value>("k: a:\tb\n").is_err());
+        for src in ["k:\n\ta\n", "-\n\ta\n", "k:\n\t[a]\n", "-\t- a\n"] {
+            assert!(err(src).starts_with("a tab in indentation"), "{src:?}");
+        }
+    }
+
+    // The next five hold what an independent check of the comparison found.
+
+    /// A bracket at the start of a wrapped line is text. The lexer took it
+    /// for an open flow collection and read the rest of the file as inside
+    /// one: quotes hid a ` #`, and keys holding brackets were refused.
+    // rivet: verifies REQ-346
+    #[test]
+    fn a_bracket_in_wrapped_text_opens_nothing() {
+        let v = |src: &str| from_str::<Value>(src).unwrap();
+        for (src, want) in [
+            ("k: a\n  [b\nj: c['d #e']\n", "c['d"),
+            ("k: see\n  [note\nj: a, 'b #3'\n", "a, 'b"),
+            ("k:\n  see\n  {note\nj: a, 'b #3'\n", "a, 'b"),
+            ("k: a\n  - [b\nj: a, 'b #3'\n", "a, 'b"),
+            ("k: a\n\n  [b\nj: a, 'b #3'\n", "a, 'b"),
+        ] {
+            assert_eq!(v(src)["j"], Value::from(want), "{src:?}");
+        }
+        assert_eq!(
+            v("- # c\n  |\n  [x\n- a, 'b #3'\n")[1],
+            Value::from("a, 'b")
+        );
+        assert_eq!(v("- a\n  [b\n- c, 'd #e'\n")[1], Value::from("c, 'd"));
+        assert_eq!(v("a\n[b\nc, 'd #e'\n"), Value::from("a [b c, 'd"));
+        assert_eq!(v("k: a\n  [b\nc{d: 1\n")["c{d"], Value::from(1u64));
+        assert_eq!(
+            v("t: in\n  [0, 1) x\nrun: a[\"b\":c]\n")["run"],
+            Value::from("a[\"b\":c]")
+        );
+        assert_eq!(v("- &z |\n  [a\n- b,c: 1\n")[1]["b,c"], Value::from(1u64));
+        // Real collections right after a plain value still open.
+        for src in [
+            "a: x\nb: [1, 2]\n",
+            "b:\n  - x\n  - 2\na: 1\n",
+            "- a: x\n  b: [1, 2]\n",
+            "- x\n- b: [1, 2]\n",
+            "k:\n- x\n- b: [1, 2]\n",
+            "- - x\n  - b: [1, 2]\n",
+        ] {
+            let text = format!("{:?}", v(src));
+            assert!(text.contains("Number(2)"), "{src:?}: {text}");
+        }
+    }
+
+    /// An alias names the last anchor of that name before it (§7.1). An outer
+    /// node was recorded after the nodes inside it and won over them; inside
+    /// the node it names, an alias has no finite value.
+    // rivet: verifies REQ-346
+    #[test]
+    fn a_reused_anchor_name_means_the_last_one_before_the_alias() {
+        let v = |src: &str| from_str::<Value>(src).unwrap();
+        assert_eq!(v("a: &n\n  b: &n x\nc: *n\n")["c"], Value::from("x"));
+        assert_eq!(v("a: &n [1, &n x]\nc: *n\n")["c"], Value::from("x"));
+        assert_eq!(v("[&n [&n x], *n]\n")[1], Value::from("x"));
+        assert_eq!(v("a: &n 1\nb: &n 2\nc: *n\n")["c"], Value::from(2u64));
+        for src in [
+            "a: &m x\nb: &m\n  c: *m\n",
+            "b: &m\n  c: *m\n",
+            "[&m x, &m [*m]]\n",
+            "- &m [*m]\n",
+        ] {
+            assert!(
+                err(src).contains("inside the node"),
+                "{src:?}: {}",
+                err(src)
+            );
+        }
+    }
+
+    /// An escape names a Unicode character; a surrogate half or a number past
+    /// U+10FFFF names none, and was kept as its letters.
+    // rivet: verifies REQ-346
+    #[test]
+    fn escapes_that_name_no_character_are_refused() {
+        for src in [
+            "a: \"\\ud83d\\ude00\"\n",
+            "a: \"\\ud800\"\n",
+            "a: \"\\U00110000\"\n",
+        ] {
+            let e = err(src);
+            assert!(e.contains("names no Unicode character"), "{src:?}: {e}");
+            assert!(e.ends_with("line 1 column 5"), "{src:?}: {e}");
+        }
+        let v: Value = from_str("a: \"\\U0001F600\\ue000\"\n").unwrap();
+        assert_eq!(v["a"], Value::from("\u{1f600}\u{e000}"));
+    }
+
+    /// A carriage return with no line feed is a line break in YAML (§5.4).
+    /// Block scalars did not see it and lost their text, so it is refused.
+    // rivet: verifies REQ-346
+    #[test]
+    fn a_lone_carriage_return_is_refused() {
+        for src in [
+            "a: |\r  x\r",
+            "a: |\r  t\r\n  u\n",
+            "- a\r- b\r",
+            "# c\ra: 1\n",
+            "a: \"x\ry\"\n",
+            "a: 1\r",
+        ] {
+            assert!(err(src).starts_with("a carriage return"), "{src:?}");
+        }
+        let v: Value = from_str("a: |\r\n  x\r\nb: \"p\r\n  q\"\r\n").unwrap();
+        assert_eq!(v["a"], Value::from("x\n"));
+        assert_eq!(v["b"], Value::from("p q"));
+    }
+
+    // The next five hold what a second independent check found.
+
+    /// `&name` names a node only in front of it (§6.9.2). Inside wrapped text
+    /// it is text, but it was recorded as an anchor, so a later alias read
+    /// the text around it.
+    // rivet: verifies REQ-346
+    #[test]
+    fn an_ampersand_inside_wrapped_text_names_nothing() {
+        let v = |src: &str| from_str::<Value>(src).unwrap();
+        assert_eq!(v("a: &b 1\nk: x\n  &b c\nj: *b\n")["j"], Value::from(1u64));
+        assert_eq!(
+            v("a: &b 1\nk: x\n  &b c\nj: *b\n")["k"],
+            Value::from("x &b c")
+        );
+        assert_eq!(
+            v("a: &x\n  k: foo\n    &x bar\nb: *x\n")["b"]["k"],
+            Value::from("foo &x bar")
+        );
+        assert_eq!(v("- &b 1\n- x\n  &b c\n- *b\n")[2], Value::from(1u64));
+        assert_eq!(v("a:\n  &b\n  x\nj: *b\n")["j"], Value::from("x"));
+        assert_eq!(v("- &b\n  - 1\n- *b\n")[1][0], Value::from(1u64));
+        for src in ["k: x\n  &b c\nj: *b\n", "- x\n  &b c\n- *b\n"] {
+            assert!(err(src).contains("unknown anchor"), "{src:?}: {}", err(src));
+        }
+        // In a flow collection a wrapped line cannot start with one here.
+        for src in ["[x\n &b c, *b]\n", "{k: x\n &b c, j: *b}\n"] {
+            assert!(from_str::<Value>(src).is_err(), "{src:?}");
+        }
+    }
+
+    /// An anchor's name may itself hold `&` and `*` (§6.9.2): only the first
+    /// one is the indicator.
+    // rivet: verifies REQ-346
+    #[test]
+    fn an_anchor_name_keeps_its_own_indicators() {
+        let v: Value = from_str("- &a 1\n- &&a 2\n- *a\n- *&a\n- &*b 3\n- **b\n").unwrap();
+        assert_eq!(v[2], Value::from(1u64));
+        assert_eq!(v[3], Value::from(2u64));
+        assert_eq!(v[5], Value::from(3u64));
+    }
+
+    /// The text of a top-level block scalar may start at column 0 (§8.1.1.1).
+    /// Such text is refused; a line starting with `#` was taken for a comment
+    /// and dropped.
+    // rivet: verifies REQ-346
+    #[test]
+    fn top_level_block_text_at_column_0_is_never_dropped() {
+        for src in [
+            "--- |\n# title\n",
+            "--- >\n\n# title\n",
+            "|\n# title\n",
+            "--- |\n# title\nabc\n",
+            "--- |\nabc\n",
+        ] {
+            assert!(from_str::<Value>(src).is_err(), "{src:?}");
+        }
+        let v = |src: &str| from_str::<Value>(src).unwrap();
+        assert_eq!(v("--- |\n  a\n# c\n"), Value::from("a\n"));
+        assert_eq!(v("k: |\n# c\nj: 1\n")["k"], Value::from(""));
+        assert_eq!(v("--- |\n"), Value::from(""));
+    }
+
+    /// The lines of a quoted scalar are indented deeper than the key or `-`
+    /// it belongs to (§7.3.1), not deeper than its own first line.
+    // rivet: verifies REQ-346
+    #[test]
+    fn a_quoted_value_on_its_own_line_continues_at_its_column() {
+        let v = |src: &str| from_str::<Value>(src).unwrap();
+        assert_eq!(v("k:\n  \"b\n  c\"\nj: 1\n")["k"], Value::from("b c"));
+        assert_eq!(v("k:\n  'b\n\n  c'\nj: 1\n")["k"], Value::from("b\nc"));
+        assert_eq!(v("k:\n    \"b\n  c\"\n")["k"], Value::from("b c"));
+        assert_eq!(v("-\n  \"b\n  c\"\n- 1\n")[0], Value::from("b c"));
+        assert_eq!(
+            v("a:\n  k: # c\n    \"b\n    c\"\n")["a"]["k"],
+            Value::from("b c")
+        );
+        // Not deeper than the key: still open.
+        for src in [
+            "a:\n  k:\n    \"b\n  c\"\n",
+            "k:\n  \"b\nc\"\n",
+            "\"a\nb\"\n",
+        ] {
+            assert!(from_str::<Value>(src).is_err(), "{src:?}");
+        }
+        // Quotes in block text and in wrapped text are text.
+        assert_eq!(
+            v("k: |\n  \"b\n  c\nj: \"d\"\n")["k"],
+            Value::from("\"b\nc\n")
+        );
     }
 
     /// An anchor and its aliases hold one node. Each of up to 128 nested

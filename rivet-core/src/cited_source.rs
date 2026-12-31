@@ -643,22 +643,14 @@ pub fn validate_cited_sources(
     diagnostics
 }
 
-/// Update an artifact's `cited-source.sha256` and `last-checked` fields
-/// in place by re-writing the YAML file at `file_path`. Returns `Ok(true)`
-/// if the file was modified, `Ok(false)` if no change was needed.
+/// Update an artifact's `cited-source.sha256` and `last-checked` fields in the
+/// YAML file at `file_path`. Returns `Ok(true)` if the file was modified,
+/// `Ok(false)` if no change was needed. Everything else in the file stays as it
+/// is, see [`crate::yaml_edit::set_cited_source_yaml`].
 ///
-/// Uses a line-oriented edit to preserve comments and ordering. The
-/// strategy is:
-///
-/// 1. Find the artifact block by `- id: <id>`.
-/// 2. Within that block, find `cited-source:` (under `fields:`).
-/// 3. Walk the nested mapping until we find `sha256:` and `last-checked:`,
-///    replacing or inserting them.
-///
-/// Limitations:
-/// - The `cited-source:` block must already be a YAML mapping (not a flow
-///   `{}` form). Phase 1 ships only the canonical block form.
-/// - Comments inside the cited-source block are preserved verbatim.
+/// # Errors
+/// If the file cannot be read or written, or if the update is refused; then
+/// the file is unchanged.
 pub fn update_cited_source_in_file(
     file_path: &Path,
     artifact_id: &str,
@@ -666,166 +658,18 @@ pub fn update_cited_source_in_file(
     new_last_checked: &str,
 ) -> Result<bool, std::io::Error> {
     let content = std::fs::read_to_string(file_path)?;
-    let lines: Vec<String> = content.lines().map(str::to_string).collect();
-
-    // Locate the artifact block
-    let id_marker_a = format!("- id: {artifact_id}");
-    let id_marker_b = format!("- id: \"{artifact_id}\"");
-    let id_marker_c = format!("- id: '{artifact_id}'");
-    let block_start = lines.iter().position(|l| {
-        let t = l.trim_start();
-        t.starts_with(&id_marker_a) || t.starts_with(&id_marker_b) || t.starts_with(&id_marker_c)
-    });
-
-    let Some(block_start) = block_start else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!(
-                "artifact '{artifact_id}' not found in {}",
-                file_path.display()
-            ),
-        ));
-    };
-
-    // Determine the indent of fields in this block (the `id:` line indent)
-    let field_indent = lines[block_start].find('-').map(|d| d + 2).unwrap_or(2);
-
-    // Find next `- id:` (or EOF) — that's the block end
-    let block_end = lines
-        .iter()
-        .enumerate()
-        .skip(block_start + 1)
-        .find(|(_, l)| {
-            let t = l.trim_start();
-            t.starts_with("- id:") || t.starts_with("- id ")
-        })
-        .map(|(i, _)| i)
-        .unwrap_or(lines.len());
-
-    // Locate `fields:` line within the block
-    let fields_line = (block_start + 1..block_end).find(|&i| {
-        let line = &lines[i];
-        let trimmed = line.trim();
-        let indent = line.len() - line.trim_start().len();
-        indent == field_indent && trimmed.starts_with("fields:")
-    });
-
-    let Some(fields_line) = fields_line else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("artifact '{artifact_id}' has no `fields:` section to host cited-source"),
-        ));
-    };
-
-    let sub_indent = field_indent + 2;
-
-    // Locate the `cited-source:` line under `fields:`
-    let cited_source_line = (fields_line + 1..block_end).find(|&i| {
-        let line = &lines[i];
-        let trimmed = line.trim();
-        let indent = line.len() - line.trim_start().len();
-        indent == sub_indent && trimmed.starts_with("cited-source:")
-    });
-
-    let Some(cited_source_line) = cited_source_line else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("artifact '{artifact_id}' has no cited-source: under fields:"),
-        ));
-    };
-
-    // The cited-source block's interior fields should be at indent +2 from cited-source
-    let inner_indent = sub_indent + 2;
-
-    // Find the end of the cited-source block — first line at indent <= sub_indent
-    let cs_block_end = (cited_source_line + 1..block_end)
-        .find(|&i| {
-            let line = &lines[i];
-            if line.trim().is_empty() {
-                return false;
-            }
-            let indent = line.len() - line.trim_start().len();
-            indent <= sub_indent
-        })
-        .unwrap_or(block_end);
-
-    // Find existing sha256 / last-checked lines.
-    let mut sha256_line: Option<usize> = None;
-    let mut last_checked_line: Option<usize> = None;
-    for (i, line) in lines
-        .iter()
-        .enumerate()
-        .take(cs_block_end)
-        .skip(cited_source_line + 1)
-    {
-        let trimmed = line.trim();
-        let indent = line.len() - line.trim_start().len();
-        if indent != inner_indent {
-            continue;
-        }
-        if trimmed.starts_with("sha256:") {
-            sha256_line = Some(i);
-        } else if trimmed.starts_with("last-checked:") {
-            last_checked_line = Some(i);
-        }
+    let out = crate::yaml_edit::set_cited_source_yaml(
+        &content,
+        artifact_id,
+        new_sha256,
+        new_last_checked,
+    )
+    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    if out == content {
+        return Ok(false);
     }
-
-    let mut new_lines = lines.clone();
-    let pad = " ".repeat(inner_indent);
-
-    let new_sha_line = format!("{pad}sha256: {new_sha256}");
-    let new_lc_line = format!("{pad}last-checked: {new_last_checked}");
-
-    let mut changed = false;
-
-    match sha256_line {
-        Some(i) => {
-            if new_lines[i] != new_sha_line {
-                new_lines[i] = new_sha_line;
-                changed = true;
-            }
-        }
-        None => {
-            new_lines.insert(cs_block_end, new_sha_line);
-            changed = true;
-        }
-    }
-
-    // Recompute end after possible insertion above
-    let cs_block_end_after_sha = if sha256_line.is_none() {
-        cs_block_end + 1
-    } else {
-        cs_block_end
-    };
-
-    let last_checked_line = if sha256_line.is_none() {
-        last_checked_line.map(|i| if i >= cs_block_end { i + 1 } else { i })
-    } else {
-        last_checked_line
-    };
-
-    match last_checked_line {
-        Some(i) => {
-            if new_lines[i] != new_lc_line {
-                new_lines[i] = new_lc_line;
-                changed = true;
-            }
-        }
-        None => {
-            new_lines.insert(cs_block_end_after_sha, new_lc_line);
-            changed = true;
-        }
-    }
-
-    if changed {
-        let mut out = new_lines.join("\n");
-        if content.ends_with('\n') && !out.ends_with('\n') {
-            out.push('\n');
-        }
-        std::fs::write(file_path, out)?;
-    }
-
-    Ok(changed)
+    std::fs::write(file_path, out)?;
+    Ok(true)
 }
 
 #[cfg(test)]

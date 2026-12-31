@@ -314,8 +314,6 @@ pub fn parse(source: &str) -> (rowan::GreenNode, Vec<ParseError>) {
         }
         p.parse_expr();
     }
-    // Consume any trailing trivia.
-    p.eat_remaining_trivia();
     p.builder.finish_node();
 
     (p.builder.finish(), p.errors)
@@ -367,13 +365,6 @@ impl<'src> Parser<'src> {
             } else {
                 break;
             }
-        }
-    }
-
-    /// Consume all remaining tokens (trivia at end of input).
-    fn eat_remaining_trivia(&mut self) {
-        while !self.at_end() {
-            self.bump();
         }
     }
 
@@ -440,6 +431,21 @@ mod tests {
     fn parse_text(source: &str) -> String {
         let (green, _) = parse(source);
         SyntaxNode::new_root(green).text().to_string()
+    }
+
+    /// #1009: the offset is counted from the start of the source, and what
+    /// follows the error still ends up in the tree.
+    // rivet: verifies REQ-041
+    #[test]
+    fn a_stray_paren_is_reported_where_it_stands() {
+        let source = "(a) ) b ; end";
+        let (green, errors) = parse(source);
+        let found: Vec<_> = errors
+            .iter()
+            .map(|e| (e.offset, e.message.as_str()))
+            .collect();
+        assert_eq!(found, [(4, "unexpected ')'")]);
+        assert_eq!(green.to_string(), source);
     }
 
     #[test]

@@ -18,6 +18,7 @@ pub(crate) fn cmd_experiment_freeze(cli: &Cli, id: &str, tag: &str, format: &str
         .get(id)
         .and_then(|a| a.source_file.clone())
         .ok_or_else(|| anyhow::anyhow!("no artifact `{id}` with a source file in this project"))?;
+    rivet_core::own_files::check_file(&cli.project, &file)?;
     let out = experiment::freeze_card_in_file(
         id,
         tag,

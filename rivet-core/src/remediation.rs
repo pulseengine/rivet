@@ -351,12 +351,16 @@ fn unknown_field(diag: &Diagnostic, schema: &Schema, store: &Store) -> Option<Re
     let artifact = store.get(source_id)?;
     let type_def = schema.artifact_type(&artifact.artifact_type)?;
 
-    let known: std::collections::HashSet<&str> =
-        type_def.fields.iter().map(|f| f.name.as_str()).collect();
-    let unknown = artifact
-        .fields
-        .keys()
-        .find(|k| !known.contains(k.as_str()))?;
+    // The diagnostic names one field. An artifact can hold several unknown
+    // ones, and the help has to be about this one (#1166).
+    let unknown = artifact.fields.keys().find(|k| {
+        diag.message.starts_with(&format!("field '{k}' "))
+            && !type_def
+                .fields
+                .iter()
+                .chain(schema.base_fields.iter())
+                .any(|f| f.name == **k)
+    })?;
 
     let mut declared: Vec<String> = type_def.fields.iter().map(|f| f.name.clone()).collect();
     declared.sort();
@@ -949,10 +953,30 @@ mod tests {
             vec![("rationale", "x"), ("frobnitz", "?")],
             vec![],
         ));
-        let rem = remediation_for(&diag("unknown-field"), &schema, &store).unwrap();
+        let mut d = diag("unknown-field");
+        d.message = "field 'frobnitz' is not defined in schema for type 'widget'".into();
+        let rem = remediation_for(&d, &schema, &store).unwrap();
         assert_eq!(rem.doc_topic, "diagnostics/unknown-field");
         assert_eq!(rem.fix_options[1].kind, FixKind::AdjustSchema);
         assert_eq!(rem.fix_options[1].targets, vec!["frobnitz".to_string()]);
+    }
+
+    // rivet: verifies REQ-124
+    #[test]
+    fn unknown_field_help_names_the_diagnosed_field() {
+        let schema = schema_rich();
+        let mut store = Store::new();
+        store.upsert(widget_with(
+            vec![("rationale", "x"), ("alpha", "1"), ("beta", "2")],
+            vec![],
+        ));
+        let graph = crate::links::LinkGraph::build(&store, &schema);
+        let named: Vec<_> = crate::validate::validate(&store, &schema, &graph)
+            .iter()
+            .filter(|d| d.rule == "unknown-field")
+            .map(|d| remediation_for(d, &schema, &store).unwrap().fix_options[1].targets[0].clone())
+            .collect();
+        assert_eq!(named, ["alpha", "beta"]);
     }
 
     // rivet: verifies REQ-124

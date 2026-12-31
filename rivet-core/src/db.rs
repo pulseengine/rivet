@@ -214,7 +214,8 @@ pub fn collect_parse_errors(
     errors
 }
 
-/// Collect parse errors from all source files using the rowan YAML parser.
+/// Collect parse errors from all source files using the rowan YAML parser,
+/// and an error for each file with an alias that cannot be resolved.
 ///
 /// Unlike `collect_parse_errors`, this does not assume any particular document
 /// structure — it only reports actual YAML syntax errors detected by the
@@ -232,7 +233,7 @@ pub fn collect_rowan_parse_errors(
         let path = source.path(db);
         let source_path = std::path::Path::new(&path);
 
-        let (_green, parse_errors) = crate::yaml_cst::parse(content);
+        let (green, parse_errors) = crate::yaml_cst::parse(content);
         for pe in &parse_errors {
             // Convert byte offset to line/column
             let (line, col) = byte_offset_to_line_col(content, pe.offset);
@@ -241,6 +242,20 @@ pub fn collect_rowan_parse_errors(
                 None,
                 "yaml-parse-error",
                 format!("{}: {}", source_path.display(), pe.message),
+            );
+            diag.source_file = Some(source_path.to_path_buf());
+            diag.line = Some(line);
+            diag.column = Some(col);
+            errors.push(diag);
+        }
+        let root = crate::yaml_cst::SyntaxNode::new_root(green);
+        if let Some((offset, message)) = yaml_hir::alias_error(content, &root) {
+            let (line, col) = byte_offset_to_line_col(content, offset);
+            let mut diag = Diagnostic::new(
+                crate::schema::Severity::Error,
+                None,
+                "yaml-alias",
+                format!("{}:{}: {message}", source_path.display(), line + 1),
             );
             diag.source_file = Some(source_path.to_path_buf());
             diag.line = Some(line);

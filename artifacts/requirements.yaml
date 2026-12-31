@@ -531,6 +531,8 @@ artifacts:
       baseline: v0.2.0-dev
 
     links:
+      - type: constraint-satisfies
+        target: CC-L-9
       - type: satisfies
         target: SC-10
       - type: satisfies
@@ -808,6 +810,10 @@ artifacts:
         target: SC-2
       - type: constraint-satisfies
         target: SC-2
+      - type: constraint-satisfies
+        target: CC-L-11
+      - type: constraint-satisfies
+        target: CC-L-14
     fields:
       priority: must
       category: functional
@@ -8445,6 +8451,10 @@ artifacts:
       corrective: true
     release: v0.45.0
     links:
+      - type: constraint-satisfies
+        target: SC-24
+      - type: constraint-satisfies
+        target: CC-L-8
       - type: traces-to
         target: REQ-287
     provenance:
@@ -9214,6 +9224,10 @@ artifacts:
       corrective: true
     tags: [yaml, dependencies, supply-chain, architecture]
     links:
+      - type: constraint-satisfies
+        target: SC-25
+      - type: constraint-satisfies
+        target: CC-C-28
       - type: traces-to
         target: REQ-348
     provenance:
@@ -10740,6 +10754,8 @@ artifacts:
       priority: must
     links:
       - type: traces-to
+        target: FEAT-144
+      - type: traces-to
         target: REQ-381
       - type: traces-to
         target: REQ-413
@@ -10747,6 +10763,7 @@ artifacts:
       created-by: ai-assisted
       model: claude-opus-5-5
       timestamp: 2026-11-25T00:00:00Z
+    release: v0.45.0
   - id: REQ-426
     type: requirement
     title: "rivet reports which link types and fields no rule governs, explains per link which rule governs it, and the shipped schemas constrain verifies and depends-on endpoints"
@@ -10896,3 +10913,53 @@ artifacts:
       model: claude-opus-5-5
       timestamp: 2026-12-18T00:00:00Z
     release: v0.44.1
+
+  - id: REQ-442
+    type: requirement
+    title: "An STPA file with a list rivet does not load is an error, not a silent skip"
+    status: verified
+    description: |-
+      A `format: stpa-yaml` source loads only the top-level names its schema gives (`losses`, `hazards`, ..., names ending in `-ucas`) and `artifacts`. A list under any other name, for example `security-losses:`, is skipped, and neither `rivet list` nor `rivet validate` says so.
+
+      ACCEPTANCE: `rivet validate` fails on such a list and names the file, the list and the form that works (`artifacts:` with a `type:`). A file with only known names is unchanged. A list of plain values, or of entries without an `id`, is not an error.
+    tags: [stpa, silent-failure]
+    fields:
+      category: functional
+      priority: must
+      effect: behaviour
+      verification-criteria: "A CLI test validates a stpa-yaml source with a `security-losses:` list and expects a failure that names it; it passes silently on 0.44.0."
+    links:
+      - type: traces-to
+        target: FEAT-142
+      - type: constraint-satisfies
+        target: CC-C-30
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-6
+      timestamp: 2026-12-22T23:31:00Z
+    release: v0.44.2
+
+  - id: REQ-443
+    type: requirement
+    title: "A command that rewrites an artifact file checks that no value was lost"
+    status: verified
+    description: |-
+      `rivet shard`, `rivet consolidate` and `rivet schema migrate --apply` write new files from what the parser read. When the parser reads a value wrong, the wrong text replaces the right one.
+
+      ACCEPTANCE: before the old file is replaced or removed, the command shows by a second way of reading, not by the same parser result, that every value of the old file is in the new one; otherwise it changes nothing and names the artifact and the field. The second way goes by the lines of the file and compares the place and the order of each text, so that a word in the wrong entry is found too. A comment is such a text: each one is in the new file, or the migration is refused. `shard` and `consolidate` compare the lines of each entry, or keep the original as `.bak` if they had to write from values.
+    tags: [stpa, silent-failure]
+    fields:
+      category: functional
+      priority: must
+      effect: behaviour
+      verification-criteria: "Unit tests plant a lost, a changed and a misplaced text in the new lines, and the comparison finds each one. CLI tests migrate, split and pack files with comments and numbers such as 1.10 and find them unchanged; a migration that cannot do one file changes none. 960 entries with a comment at each place are migrated with it or refused, and the test counts both."
+    links:
+      - type: traces-to
+        target: FEAT-142
+      - type: constraint-satisfies
+        target: CC-L-10
+    provenance:
+      created-by: ai-assisted
+      model: claude-opus-5-6
+      timestamp: 2026-12-22T23:31:00Z
+    release: v0.44.2

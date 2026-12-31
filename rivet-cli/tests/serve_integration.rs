@@ -50,15 +50,6 @@ fn project_root() -> std::path::PathBuf {
         .to_path_buf()
 }
 
-/// Find a free TCP port.
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("bind to free port")
-        .local_addr()
-        .expect("local addr")
-        .port()
-}
-
 /// Start the rivet server and return (child, port).
 fn start_server() -> (Child, u16) {
     start_server_in(&project_root())
@@ -66,14 +57,29 @@ fn start_server() -> (Child, u16) {
 
 /// `rivet serve` over an arbitrary project directory (a fixture).
 fn start_server_in(dir: &std::path::Path) -> (Child, u16) {
-    let port = free_port();
+    // The server picks the port and says which. A port picked here would be
+    // open in this process for a moment, and on macOS the server of a test that
+    // starts just then can inherit it and hold it: this server then cannot bind,
+    // and the poll below connects to a socket that never answers.
     let mut child = Command::new(rivet_bin())
-        .args(["serve", "--port", &port.to_string()])
+        .args(["serve", "--port", "0"])
         .current_dir(dir)
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("failed to start rivet serve");
+    let stderr = child.stderr.take().expect("stderr of rivet serve");
+    let (lines, said) = std::sync::mpsc::channel();
+    // Reads for as long as the server lives, so that it can always write.
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(stderr)
+            .lines()
+            .map_while(Result::ok)
+        {
+            let _ = lines.send(line);
+        }
+    });
 
     // Wait for server to be ready. TCP accept alone is insufficient — the
     // socket binds before the artifact store finishes loading, so `fetch()`
@@ -91,8 +97,27 @@ fn start_server_in(dir: &std::path::Path) -> (Child, u16) {
     // past 30s for 136 of 145 serve tests in one run. The wait is a
     // readiness poll, not a timing assertion — a slower fleet must not
     // redden an unrelated PR.
+    let started = std::time::Instant::now();
+    let budget = Duration::from_secs(90);
+    let mut output = String::new();
+    let port: u16 = loop {
+        match said.recv_timeout(budget.saturating_sub(started.elapsed())) {
+            Ok(line) => {
+                if let Some((_, port)) = line.split_once("listening on http://127.0.0.1:") {
+                    break port.trim().parse().expect("port of rivet serve");
+                }
+                output += &format!("{line}\n");
+            }
+            // The server ended, or said nothing for the whole budget.
+            Err(e) => {
+                let _ = child.kill();
+                let status = child.wait();
+                panic!("server did not start listening ({e}, {status:?}): {output}");
+            }
+        }
+    };
     let addr = format!("127.0.0.1:{port}");
-    for _ in 0..900 {
+    while started.elapsed() < budget {
         if let Ok(mut stream) = std::net::TcpStream::connect(&addr) {
             use std::io::{Read, Write};
             let req = format!(
@@ -103,6 +128,9 @@ fn start_server_in(dir: &std::path::Path) -> (Child, u16) {
                 let mut buf = [0u8; 32];
                 if let Ok(n) = stream.read(&mut buf) {
                     if n >= 12 && &buf[..12] == b"HTTP/1.1 200" {
+                        // Shown with --nocapture and for every failing test, so
+                        // a slow start is a number, not only a timeout (#1121).
+                        println!("serve was ready after {:?}", started.elapsed());
                         return (child, port);
                     }
                 }
@@ -2095,4 +2123,62 @@ fn coverage_on_an_empty_scope_agrees_across_api_and_dashboard() {
 
     child.kill().ok();
     child.wait().ok();
+}
+
+/// #956: `rivet validate` failed on an id in two files and the dashboard
+/// showed no error, because the store it reads keeps one artifact per id.
+// rivet: verifies REQ-075
+#[test]
+fn a_duplicate_id_is_an_error_in_the_dashboard_too() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("artifacts")).unwrap();
+    std::fs::write(
+        dir.path().join("rivet.yaml"),
+        "project:\n  name: t\n  version: \"0.1.0\"\n  schemas: [common, dev]\nsources:\n  - path: artifacts\n    format: generic-yaml\n",
+    )
+    .unwrap();
+    let artifact =
+        "artifacts:\n  - id: REQ-001\n    type: requirement\n    title: t\n    status: draft\n";
+    std::fs::write(dir.path().join("artifacts/a.yaml"), artifact).unwrap();
+    std::fs::write(dir.path().join("artifacts/b.yaml"), artifact).unwrap();
+    let (mut child, port) = start_server_in(dir.path());
+    let errors = || {
+        let (_, body, _) = fetch(port, "/api/v1/diagnostics?severity=error", false);
+        body.matches("duplicate-artifact-id").count()
+    };
+    let at_start = errors();
+    std::fs::remove_file(dir.path().join("artifacts/b.yaml")).unwrap();
+    post_reload_response(port, None);
+    let fixed = errors();
+    std::fs::write(dir.path().join("artifacts/b.yaml"), artifact).unwrap();
+    post_reload_response(port, None);
+    let again = errors();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!((at_start, fixed, again), (1, 0, 1));
+}
+
+/// #1121: the readiness poll tolerates a loaded runner and so hides a slow
+/// start. One artifact loads in well under a second; 30 s is the bound.
+// rivet: verifies REQ-007
+#[test]
+fn serve_starts_within_30_seconds_on_a_small_project() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("artifacts")).unwrap();
+    std::fs::write(
+        dir.path().join("rivet.yaml"),
+        "project:\n  name: t\n  version: \"0.1.0\"\n  schemas: [common, dev]\nsources:\n  - path: artifacts\n    format: generic-yaml\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("artifacts/a.yaml"),
+        "artifacts:\n  - id: REQ-001\n    type: requirement\n    title: t\n    status: draft\n",
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    let (mut child, _) = start_server_in(dir.path());
+    let took = started.elapsed();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(took < Duration::from_secs(30), "serve took {took:?}");
 }

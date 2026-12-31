@@ -55,6 +55,17 @@
 #[derive(Debug, Clone)]
 pub struct YamlEditor {
     lines: Vec<String>,
+    /// The last line, if the text does not end in a line break.
+    open_end: Option<String>,
+}
+
+/// A list entry with the id of an artifact.
+struct Entry {
+    start: usize,
+    end: usize,
+    column: usize,
+    /// It is an entry of `artifacts:` itself.
+    direct: bool,
 }
 
 impl YamlEditor {
@@ -62,60 +73,106 @@ impl YamlEditor {
     /// including comments, blank lines, and trailing whitespace.
     pub fn parse(content: &str) -> Self {
         let lines: Vec<String> = content.lines().map(String::from).collect();
-        Self { lines }
+        let open_end = lines.last().filter(|_| !content.ends_with('\n')).cloned();
+        Self { lines, open_end }
     }
 
     /// Find the line range `[start, end)` for the artifact with the given ID.
     ///
     /// The artifact block starts at the `- id: <ID>` line and extends until
-    /// the next list item at the same (or lesser) indentation, or EOF.
+    /// the next list item at the same (or lesser) indentation, or EOF. If other
+    /// lists name the artifact too, this is the entry of `artifacts:`, or the
+    /// first one: see [`Self::is_ambiguous`].
     pub fn find_artifact_block(&self, id: &str) -> Option<(usize, usize)> {
-        let id_pattern = format!("- id: {id}");
+        let entries = self.entries(id, true);
+        let direct = entries.iter().find(|entry| entry.direct);
+        direct
+            .or(entries.first())
+            .map(|entry| (entry.start, entry.end))
+    }
 
-        let mut start = None;
-        let mut dash_indent = 0;
+    /// Whether the lines do not tell which entry with this id is the artifact.
+    /// An entry of `artifacts:` is, but in other lists it may be a mention.
+    fn is_ambiguous(&self, id: &str) -> bool {
+        let entries = self.entries(id, false);
+        match entries.iter().filter(|entry| entry.direct).count() {
+            0 => entries.len() > 1,
+            direct => direct > 1,
+        }
+    }
+
+    /// The list entries with this id, up to the first of `artifacts:` if that
+    /// is enough.
+    fn entries(&self, id: &str, first_direct: bool) -> Vec<Entry> {
+        let starts = [
+            format!("- id: {id}"),
+            format!("- id: \"{id}\""),
+            format!("- id: '{id}'"),
+        ];
+        let mut entries: Vec<Entry> = Vec::new();
+        let mut open: Vec<usize> = Vec::new();
+        // The key at the left margin, and the column of the list below it.
+        let mut in_artifacts = false;
+        let mut list = None;
+        // A comment does not end the block. The ones after its last line may
+        // belong to the next artifact.
+        let mut comment = None;
+        // The column of the key whose block text the lines belong to. The text
+        // may show an artifact as an example.
+        let mut text_of: Option<usize> = None;
 
         for (i, line) in self.lines.iter().enumerate() {
             let trimmed = line.trim();
-            if trimmed == id_pattern || trimmed == format!("{id_pattern} ") {
-                // Also accept trailing space (unlikely but defensive)
-                start = Some(i);
-                dash_indent = line.len() - line.trim_start().len();
+            if trimmed.is_empty() {
                 continue;
             }
-            // More robust: match allowing for quotes around the id
-            if start.is_none() {
-                // Check for `- id: "ID"` or `- id: 'ID'`
-                let quoted_double = format!("- id: \"{id}\"");
-                let quoted_single = format!("- id: '{id}'");
-                if trimmed == quoted_double || trimmed == quoted_single {
-                    start = Some(i);
-                    dash_indent = line.len() - line.trim_start().len();
-                    continue;
+            let this_indent = column_of(line);
+            if text_of.is_some_and(|key| this_indent > key) {
+                comment = None;
+                continue;
+            }
+            text_of = None;
+            if trimmed.starts_with('#') {
+                comment = comment.or(Some(i));
+                continue;
+            }
+            while let Some(entry) = open.last().and_then(|at| entries.get_mut(*at)) {
+                if this_indent > entry.column {
+                    break;
+                }
+                entry.end = comment.unwrap_or(i);
+                open.pop();
+                if first_direct && entry.direct {
+                    return entries;
                 }
             }
-
-            if let Some(s) = start {
-                if i == s {
-                    continue;
+            if trimmed.starts_with("- ") {
+                let column = *list.get_or_insert(this_indent);
+                let text = trimmed.split(" #").next().unwrap_or(trimmed).trim_end();
+                if starts.iter().any(|start| text == start) {
+                    open.push(entries.len());
+                    entries.push(Entry {
+                        start: i,
+                        end: 0,
+                        column: this_indent,
+                        direct: in_artifacts && column == this_indent,
+                    });
                 }
-                // An empty line does not end the block
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let this_indent = line.len() - line.trim_start().len();
-                // A new list item at the same or lesser indentation ends the block
-                if trimmed.starts_with("- ") && this_indent <= dash_indent {
-                    return Some((s, i));
-                }
-                // A top-level key (no leading dash) at lesser/equal indent ends the block
-                if this_indent <= dash_indent && !trimmed.starts_with('-') {
-                    return Some((s, i));
-                }
+            } else if this_indent == 0 {
+                let key = trimmed.trim_start_matches('\u{feff}').split(':').next();
+                in_artifacts = key.is_some_and(|k| k.trim_matches(['"', '\'']) == "artifacts");
+                list = None;
+            }
+            comment = None;
+            text_of = block_text_key(line);
+        }
+        let end = comment.unwrap_or(self.lines.len());
+        for at in open {
+            if let Some(entry) = entries.get_mut(at) {
+                entry.end = end;
             }
         }
-
-        start.map(|s| (s, self.lines.len()))
+        entries
     }
 
     /// Return the indentation of a field line within an artifact block.
@@ -128,7 +185,7 @@ impl YamlEditor {
         // But let's detect from actual content: look at the second line
         for line in self.lines.iter().skip(block_start + 1) {
             let trimmed = line.trim();
-            if trimmed.is_empty() {
+            if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
             // If the line is a continuation field (type:, title:, status:, etc.)
@@ -257,22 +314,22 @@ impl YamlEditor {
     /// block (the `--set-release`/`--set-field` regression on a trailing
     /// `provenance:`/`links:` block) nor orphan a replaced block-list's items
     /// (the `--add-tag`/`--remove-tag` corruption, #618).
-    /// The end of the field that starts at `start` and runs to `end`, with
-    /// its trailing blank lines left out. Those blank lines separate this
-    /// artifact from the next one, so a rewrite of the field keeps them
-    /// (#1358). `start` is the field's key line, so it is never blank.
-    fn end_before_trailing_blanks(&self, start: usize, end: usize) -> usize {
-        self.lines
-            .get(start..end)
-            .and_then(|range| range.iter().rposition(|l| !l.trim().is_empty()))
-            .map_or(end, |last| start.saturating_add(last).saturating_add(1))
-    }
-
     fn field_block_end(&self, field_line: usize, block_end: usize, field_indent: usize) -> usize {
         let mut end = field_line + 1;
+        let indent_of = |line: &str| line.len() - line.trim_start().len();
+        // Blank lines and comments of any column are between other lines.
+        let between = |line: &str| {
+            let text = line.trim();
+            text.is_empty() || (text.starts_with('#') && indent_of(line) <= field_indent)
+        };
+        // The items of a list may stand at the column of its key.
+        let item = |line: &str| {
+            let text = line.trim();
+            indent_of(line) == field_indent && (text == "-" || text.starts_with("- "))
+        };
         while end < block_end {
             let line = &self.lines[end];
-            if line.trim().is_empty() {
+            if between(line) {
                 // A blank line belongs to a block scalar (`>`/`|`) only when a
                 // deeper-indented line follows it. Peek past the run of blanks:
                 // if the next non-blank line is still inside the block, the
@@ -282,21 +339,19 @@ impl YamlEditor {
                 // corrupting the YAML (#613 — `--set-release` on an artifact
                 // with a folded `description:`).
                 let mut peek = end + 1;
-                while peek < block_end && self.lines[peek].trim().is_empty() {
+                while peek < block_end && between(&self.lines[peek]) {
                     peek += 1;
                 }
                 if peek < block_end {
                     let next = &self.lines[peek];
-                    let next_indent = next.len() - next.trim_start().len();
-                    if next_indent > field_indent {
+                    if indent_of(next) > field_indent || item(next) {
                         end = peek + 1;
                         continue;
                     }
                 }
                 break;
             }
-            let indent = line.len() - line.trim_start().len();
-            if indent > field_indent {
+            if indent_of(line) > field_indent || item(line) {
                 end += 1;
             } else {
                 break;
@@ -377,6 +432,20 @@ impl YamlEditor {
         let link_item_indent = " ".repeat(field_indent + 2);
 
         if let Some(links_line) = self.find_field_in_block(block_start, block_end, "links") {
+            // An empty flow list becomes a block list; `add_link_yaml` refuses
+            // one with entries, which this cannot extend.
+            if self.lines[links_line].trim_end().ends_with("links: []") {
+                self.lines[links_line] = format!("{indent_str}links:");
+            }
+            // Entries may stand at the column of `links:` itself or deeper
+            // than two spaces. An entry at another column than the others'
+            // made the whole file unreadable (#809).
+            let items_at = self.lines[links_line + 1..block_end]
+                .iter()
+                .find(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+                .filter(|l| l.trim_start().starts_with("- "))
+                .map_or(field_indent + 2, |l| l.len() - l.trim_start().len());
+            let link_item_indent = " ".repeat(items_at);
             // The new entry follows the last line of the links section (the
             // lines deeper than `links:`). Blank lines after it stay after
             // the new entry: inserting past them put the link below the
@@ -395,7 +464,8 @@ impl YamlEditor {
                     continue;
                 }
                 let this_indent = line.len() - line.trim_start().len();
-                if this_indent <= links_indent {
+                let entry = this_indent == items_at && trimmed.starts_with("- ");
+                if this_indent <= links_indent && !entry {
                     break;
                 }
                 insert_at = i + 1;
@@ -553,44 +623,22 @@ impl YamlEditor {
             .ok_or_else(|| format!("artifact '{id}' not found"))?;
 
         let field_indent = self.field_indent(block_start);
-        let indent_str = " ".repeat(field_indent);
-        let sub_indent = " ".repeat(field_indent + 2);
 
-        // Build the provenance lines
-        let mut prov_lines = Vec::new();
-        prov_lines.push(format!("{indent_str}provenance:"));
-        prov_lines.push(format!("{sub_indent}created-by: {created_by}"));
-        if let Some(m) = model {
-            prov_lines.push(format!("{sub_indent}model: {m}"));
-        }
-        if let Some(sid) = session_id {
-            prov_lines.push(format!("{sub_indent}session-id: {sid}"));
-        }
-        if let Some(ts) = timestamp {
-            prov_lines.push(format!("{sub_indent}timestamp: {ts}"));
-        }
-        if let Some(rb) = reviewed_by {
-            prov_lines.push(format!("{sub_indent}reviewed-by: {rb}"));
-        }
+        let prov_lines = provenance_lines(
+            field_indent,
+            field_indent + 2,
+            created_by,
+            [
+                ("model", model),
+                ("session-id", session_id),
+                ("timestamp", timestamp),
+                ("reviewed-by", reviewed_by),
+            ],
+        );
 
         // Check if provenance section already exists
         if let Some(prov_line) = self.find_field_in_block(block_start, block_end, "provenance") {
-            // Find the extent of the provenance block (all deeper-indented lines)
-            let mut prov_end = prov_line + 1;
-            while prov_end < block_end {
-                let line = &self.lines[prov_end];
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    prov_end += 1;
-                    continue;
-                }
-                let this_indent = line.len() - line.trim_start().len();
-                if this_indent <= field_indent {
-                    break;
-                }
-                prov_end += 1;
-            }
-            let prov_end = self.end_before_trailing_blanks(prov_line, prov_end);
+            let prov_end = self.field_block_end(prov_line, block_end, field_indent);
             // Replace the old provenance block
             self.lines.splice(prov_line..prov_end, prov_lines);
         } else {
@@ -650,150 +698,93 @@ impl YamlEditor {
             .ok_or_else(|| format!("artifact '{id}' not found"))?;
 
         let field_indent = self.field_indent(block_start);
-        let sub_indent = " ".repeat(field_indent.saturating_add(2));
 
-        // Read the existing block, if any, before mutating anything.
-        let existing = self.find_field_in_block(block_start, block_end, "provenance");
-        let mut old_scalars: std::collections::BTreeMap<String, String> =
-            std::collections::BTreeMap::new();
-        let mut carried: Vec<String> = Vec::new();
-
-        if let Some(prov_line) = existing {
-            let mut prov_end = prov_line.saturating_add(1);
-            while prov_end < block_end {
-                let line = &self.lines[prov_end];
-                if !line.trim().is_empty() {
-                    let this_indent = line.len().saturating_sub(line.trim_start().len());
-                    if this_indent <= field_indent {
-                        break;
-                    }
-                }
-                prov_end = prov_end.saturating_add(1);
-            }
-
-            // Flow style — `provenance: {created-by: x, model: y}` — keeps
-            // everything on the `provenance:` line itself, so the block-style
-            // walk below sees an empty body and would drop every sub-field.
-            // 18 artifacts in this repository are written this way (#912).
-            let head = self.lines[prov_line]
-                .trim()
-                .strip_prefix("provenance:")
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            if head.starts_with('{') {
-                let inner = head.strip_suffix('}').ok_or_else(|| {
-                    format!(
-                        "artifact '{id}': provenance is a multi-line flow mapping, which \
-                         cannot be merged without reformatting it. Rewrite it as a block \
-                         mapping, or use set_provenance to replace it deliberately."
-                    )
-                })?;
-                for pair in inner.trim_start_matches('{').split(',') {
-                    if let Some((k, v)) = pair.split_once(':') {
-                        old_scalars.insert(k.trim().to_string(), v.trim().to_string());
-                    }
-                }
-            }
-
-            // Segment the body: a line at exactly sub_indent opens a
-            // sub-field; deeper lines continue whichever one is open.
-            let known = [
-                "created-by",
-                "model",
-                "session-id",
-                "timestamp",
-                "reviewed-by",
-            ];
-            let mut carrying = false;
-            for line in &self.lines[prov_line.saturating_add(1)..prov_end] {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let this_indent = line.len().saturating_sub(line.trim_start().len());
-                if this_indent == sub_indent.len() {
-                    let key = trimmed.split(':').next().unwrap_or("").trim();
-                    if known.contains(&key) {
-                        carrying = false;
-                        let value = trimmed
-                            .split_once(':')
-                            .map(|(_, v)| v.trim())
-                            .unwrap_or("")
-                            .to_string();
-                        old_scalars.insert(key.to_string(), value);
-                    } else {
-                        // Unknown sub-field (e.g. `federation:`) — carry it
-                        // and everything nested beneath it.
-                        carrying = true;
-                        carried.push(line.clone());
-                    }
-                } else if carrying {
-                    carried.push(line.clone());
-                }
-            }
-        }
-
-        // Caller wins where supplied; the stored value survives where not.
-        let pick = |supplied: Option<&str>, key: &str| -> Option<String> {
-            supplied
-                .map(str::to_string)
-                .or_else(|| old_scalars.get(key).cloned())
-        };
-        // Create-only: an existing creation timestamp is never advanced.
-        let effective_timestamp = old_scalars
-            .get("timestamp")
-            .cloned()
-            .or_else(|| timestamp.map(str::to_string));
-
-        let created_by = pick(created_by, "created-by").unwrap_or_else(|| "ai-assisted".into());
-        let mut prov_lines = vec![
-            format!("{}provenance:", " ".repeat(field_indent)),
-            format!("{sub_indent}created-by: {created_by}"),
+        let created_or_default = created_by.or(Some("ai-assisted"));
+        let given = [
+            ("created-by", created_by),
+            ("model", model),
+            ("session-id", session_id),
+            ("timestamp", timestamp),
+            ("reviewed-by", reviewed_by),
         ];
-        if let Some(m) = pick(model, "model") {
-            prov_lines.push(format!("{sub_indent}model: {m}"));
-        }
-        if let Some(sid) = pick(session_id, "session-id") {
-            prov_lines.push(format!("{sub_indent}session-id: {sid}"));
-        }
-        if let Some(ts) = effective_timestamp {
-            prov_lines.push(format!("{sub_indent}timestamp: {ts}"));
-        }
-        if let Some(rb) = pick(reviewed_by, "reviewed-by") {
-            prov_lines.push(format!("{sub_indent}reviewed-by: {rb}"));
-        }
-        prov_lines.extend(carried);
-
-        if let Some(prov_line) = existing {
-            let mut prov_end = prov_line.saturating_add(1);
-            while prov_end < block_end {
-                let line = &self.lines[prov_end];
-                if !line.trim().is_empty() {
-                    let this_indent = line.len().saturating_sub(line.trim_start().len());
-                    if this_indent <= field_indent {
-                        break;
-                    }
-                }
-                prov_end = prov_end.saturating_add(1);
-            }
-            let prov_end = self.end_before_trailing_blanks(prov_line, prov_end);
-            self.lines.splice(prov_line..prov_end, prov_lines);
-        } else {
-            let mut insert_at = block_end;
-            while insert_at > block_start.saturating_add(1)
+        let Some(first) = self.find_field_in_block(block_start, block_end, "provenance") else {
+            let mut at = block_end;
+            while at > block_start.saturating_add(1)
                 && self
                     .lines
-                    .get(insert_at.saturating_sub(1))
+                    .get(at.saturating_sub(1))
                     .is_some_and(|l| l.trim().is_empty())
             {
-                insert_at = insert_at.saturating_sub(1);
+                at = at.saturating_sub(1);
             }
-            for (i, line) in prov_lines.into_iter().enumerate() {
-                self.lines.insert(insert_at.saturating_add(i), line);
+            let [_, others @ ..] = given;
+            let new = provenance_lines(
+                field_indent,
+                field_indent.saturating_add(2),
+                created_or_default.unwrap_or_default(),
+                others,
+            );
+            self.lines.splice(at..at, new);
+            return Ok(());
+        };
+        let range = first..self.field_block_end(first, block_end, field_indent);
+        let mut lines = self.lines.get(range.clone()).unwrap_or_default().to_vec();
+        let content = |line: &&String| {
+            let text = line.trim();
+            !text.is_empty() && !text.starts_with('#')
+        };
+        let inline = lines.first().and_then(|l| l.split_once(':'));
+        let inline = inline.map_or("", |(_, rest)| rest.trim());
+        let below = lines.iter().skip(1).find(content).cloned();
+        // An anchor or a tag may stand before a block.
+        let mut words = inline
+            .split_whitespace()
+            .take_while(|w| !w.starts_with('#'));
+        if !words.all(|word| word.starts_with(['&', '!']))
+            || below.as_ref().is_some_and(|l| l.trim().starts_with('{'))
+        {
+            lines = flow_provenance_as_lines(&lines, field_indent)
+                .map_err(|e| format!("artifact '{id}': cannot read its provenance: {e}"))?;
+        }
+        let sub = lines.iter().skip(1).find(content).map(|l| column_of(l));
+        let sub = sub.unwrap_or(field_indent.saturating_add(2));
+
+        // Only the lines of a value that changes are written.
+        let mut at = 1;
+        for (key, given) in given {
+            let old = provenance_entry(&lines, sub, key);
+            let empty = old.as_ref().is_none_or(|old| {
+                let value = lines.get(old.start).and_then(|l| l.split_once(':'));
+                let value = value.map_or("", |(_, v)| v.split(" #").next().unwrap_or(v).trim());
+                old.len() == 1 && matches!(value, "" | "~" | "null")
+            });
+            let value = old.as_ref().and_then(|old| lines.get(old.start));
+            let value = value
+                .and_then(|l| l.split_once(": "))
+                .map(|(_, v)| v.trim());
+            let is_there = |text: &&str| {
+                let value = value.map(|v| v.split(" #").next().unwrap_or(v).trim_end());
+                let one_line = old.as_ref().is_some_and(|old| old.len() == 1);
+                one_line && value == Some(yaml_quote_inline_scalar(text).as_str())
+            };
+            let new = match key {
+                "created-by" if empty => created_or_default,
+                // The time of creation is never advanced.
+                "timestamp" if !empty => None,
+                _ => given.filter(|text| !is_there(text)),
+            };
+            let new = new.map(|text| {
+                let text = yaml_quote_inline_scalar(text);
+                format!("{}{key}: {text}", " ".repeat(sub))
+            });
+            let place = old.unwrap_or(at..at);
+            at = place.end;
+            if let Some(new) = new {
+                at = place.start.saturating_add(1);
+                lines.splice(place, [new]);
             }
         }
-
+        self.lines.splice(range, lines);
         Ok(())
     }
 
@@ -807,15 +798,170 @@ impl YamlEditor {
         }
         // Join with newlines and add trailing newline (standard for YAML files)
         let mut out = self.lines.join("\n");
-        out.push('\n');
+        // One more line break would be part of a `|` text in the last line.
+        if self.open_end.is_none() || self.lines.last() != self.open_end.as_ref() {
+            out.push('\n');
+        }
         out
     }
+}
+
+const PROVENANCE_KEYS: [&str; 5] = [
+    "created-by",
+    "model",
+    "session-id",
+    "timestamp",
+    "reviewed-by",
+];
+
+pub(crate) fn column_of(line: &str) -> usize {
+    line.len().saturating_sub(line.trim_start().len())
+}
+
+/// The lines of the entry `key` in a `provenance:` block whose entries stand at
+/// column `sub`. Comments and blank lines after it are not part of it.
+fn provenance_entry(lines: &[String], sub: usize, key: &str) -> Option<std::ops::Range<usize>> {
+    let blank = |line: &String| line.trim().is_empty() || line.trim().starts_with('#');
+    let opens = |line: &String| {
+        !blank(line) && column_of(line) <= sub && !line.trim_start().starts_with("- ")
+    };
+    let is_key = |line: &String| {
+        let name = line.split(':').next().unwrap_or("").trim();
+        opens(line) && name.trim_matches(['"', '\'']) == key
+    };
+    let (start, _) = lines.iter().enumerate().skip(1).find(|(_, l)| is_key(l))?;
+    let mut last = start;
+    for (i, line) in lines.iter().enumerate().skip(start.saturating_add(1)) {
+        if opens(line) {
+            break;
+        }
+        if !blank(line) {
+            last = i;
+        }
+    }
+    Some(start..last.saturating_add(1))
+}
+
+/// The lines of a `provenance: {…}` with one entry per line.
+fn flow_provenance_as_lines(lines: &[String], field_indent: usize) -> Result<Vec<String>, String> {
+    use rivet_yaml::Value;
+    // Read as texts: a model `4.10` is not the number 4.1.
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "kebab-case")]
+    struct Texts {
+        created_by: Option<String>,
+        model: Option<String>,
+        session_id: Option<String>,
+        timestamp: Option<String>,
+        reviewed_by: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Block<T> {
+        provenance: Option<T>,
+    }
+    /// Whether each number reads as it is written: not a `1.10` or `0x1F`.
+    fn is_plain(value: &Value, words: &[&str]) -> bool {
+        match value {
+            Value::Number(n) => words.contains(&n.to_string().as_str()),
+            Value::Sequence(items) => items.iter().all(|v| is_plain(v, words)),
+            Value::Mapping(entries) => entries
+                .iter()
+                .all(|(k, v)| is_plain(k, words) && is_plain(v, words)),
+            _ => true,
+        }
+    }
+    let text: String = lines
+        .iter()
+        .map(|l| {
+            let cut = column_of(l).min(field_indent);
+            format!("{}\n", l.get(cut..).unwrap_or_default())
+        })
+        .collect();
+    let indent = " ".repeat(field_indent);
+    let mut out = vec![format!("{indent}provenance:")];
+    let texts: Block<Texts> = rivet_yaml::from_str(&text).map_err(|e| e.to_string())?;
+    let all: Block<rivet_yaml::Mapping> = rivet_yaml::from_str(&text).map_err(|e| e.to_string())?;
+    let (Some(texts), Some(mut all)) = (texts.provenance, all.provenance) else {
+        return Ok(out);
+    };
+    let texts = [
+        texts.created_by,
+        texts.model,
+        texts.session_id,
+        texts.timestamp,
+        texts.reviewed_by,
+    ];
+    for (key, text) in PROVENANCE_KEYS.into_iter().zip(texts) {
+        all.remove(key);
+        if let Some(text) = text {
+            let text = yaml_quote_inline_scalar(&text);
+            out.push(format!("{indent}  {key}: {text}"));
+        }
+    }
+    if !all.is_empty() {
+        let all = Value::Mapping(all);
+        let ends = |c: char| c.is_whitespace() || "{}[],:".contains(c);
+        let words: Vec<&str> = text.split(ends).collect();
+        if !is_plain(&all, &words) {
+            return Err("a number in it might change. Write it with one entry per line".into());
+        }
+        let text = rivet_yaml::to_string(&all).map_err(|e| e.to_string())?;
+        out.extend(text.lines().map(|l| format!("{indent}  {l}")));
+    }
+    Ok(out)
+}
+
+/// The column that the lines of a block text (`|` or `>`) opened on `line` are
+/// deeper than, if it opens one.
+fn block_text_key(line: &str) -> Option<usize> {
+    let header = line.split(" #").next().unwrap_or(line).trim_end();
+    let before = header
+        .trim_end_matches(|c: char| c.is_ascii_digit() || c == '+' || c == '-')
+        .strip_suffix(['|', '>'])?;
+    // An anchor or a tag may stand before the header.
+    let mut before = before.trim_end();
+    while let Some((rest, last)) = before.rsplit_once(' ') {
+        if !last.starts_with(['&', '!']) {
+            break;
+        }
+        before = rest.trim_end();
+    }
+    let mut column = line.len().saturating_sub(line.trim_start().len());
+    let mut rest = before.trim_start();
+    if !rest.ends_with(':') && rest != "-" && !rest.ends_with(" -") {
+        return None;
+    }
+    while let Some(item) = rest.strip_prefix("- ") {
+        let key = item.trim_start();
+        column = column.saturating_add(rest.len().saturating_sub(key.len()));
+        rest = key;
+    }
+    Some(column)
 }
 
 impl std::fmt::Display for YamlEditor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.render_impl())
     }
+}
+
+/// The lines of a `provenance:` block. A name such as `QA: Bob` is quoted; it
+/// made the whole file unreadable.
+fn provenance_lines(
+    field_indent: usize,
+    sub_indent: usize,
+    created_by: &str,
+    others: [(&str, Option<&str>); 4],
+) -> Vec<String> {
+    let mut lines = vec![format!("{}provenance:", " ".repeat(field_indent))];
+    let entries = others
+        .into_iter()
+        .filter_map(|(key, text)| Some((key, text?)));
+    for (key, text) in std::iter::once(("created-by", created_by)).chain(entries) {
+        let text = yaml_quote_inline_scalar(text);
+        lines.push(format!("{}{key}: {text}", " ".repeat(sub_indent)));
+    }
+    lines
 }
 
 // ── Mutation helpers that bridge YamlEditor into the existing mutate API ──
@@ -892,7 +1038,9 @@ fn yaml_plain_scalar_needs_quoting(s: &str) -> bool {
     if s.parse::<f64>().is_ok() {
         return true;
     }
-    false
+    // Whatever else rivet's own parser reads as something other than this text:
+    // `0x1F`, a byte-order mark.
+    !matches!(rivet_yaml::from_str(s), Ok(rivet_yaml::Value::String(read)) if read == s)
 }
 
 /// Emit a YAML scalar suitable for use inline on the same line as a key
@@ -907,9 +1055,347 @@ pub(crate) fn yaml_quote_inline_scalar(s: &str) -> String {
     }
 }
 
+/// A text as it stands in `[ ]` or `{ }`. A comma or a bracket ends an entry
+/// there, so a text that holds one is quoted.
+fn yaml_flow_scalar(text: &str) -> String {
+    match text.contains([',', '[', ']', '{', '}']) {
+        true => yaml_double_quote(text),
+        false => yaml_quote_inline_scalar(text),
+    }
+}
+
+/// Emit texts as a flow list.
+pub(crate) fn yaml_flow_list(texts: &[String]) -> String {
+    let texts: Vec<_> = texts.iter().map(|text| yaml_flow_scalar(text)).collect();
+    format!("[{}]", texts.join(", "))
+}
+
+/// The entries of the first `{…}` or `[…]` in the line, and where it closes.
+/// `None` if it does not close on the line.
+pub(crate) fn flow_entries(line: &str) -> Option<(Vec<std::ops::Range<usize>>, usize)> {
+    let mut entries: Vec<std::ops::Range<usize>> = Vec::new();
+    let (mut depth, mut start) = (0_usize, 0);
+    let (mut quote, mut escaped) = (None, false);
+    // A quote inside a word is a letter: `it's`.
+    let mut last = '{';
+    let mut end = None;
+    for (at, c) in line.char_indices() {
+        if let Some(open) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' && open == '"' {
+                escaped = true;
+            } else if c == open {
+                quote = None;
+            }
+            last = c;
+            continue;
+        }
+        match c {
+            '"' | '\'' if matches!(last, '{' | '[' | ',' | ':') => quote = Some(c),
+            // `'it''s'`
+            '\'' if last == '\'' => quote = Some(c),
+            '{' | '[' => {
+                depth = depth.saturating_add(1);
+                if depth == 1 {
+                    start = at.saturating_add(1);
+                }
+            }
+            '}' | ']' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    entries.push(start..at);
+                    end = Some(at);
+                    break;
+                }
+            }
+            ',' if depth == 1 => {
+                entries.push(start..at);
+                start = at.saturating_add(1);
+            }
+            _ => {}
+        }
+        if !c.is_whitespace() {
+            last = c;
+        }
+    }
+    Some((entries, end?))
+}
+
+/// The line `{a: 1, b: 2}  # why` with `key` set to `value` in it and all else
+/// as it was. `None` if the braces do not close on the line.
+fn set_in_flow_map(line: &str, key: &str, value: &str) -> Option<String> {
+    let (entries, end) = flow_entries(line)?;
+    let is_key = |entry: &std::ops::Range<usize>| {
+        let text = format!("{{{}}}", line.get(entry.clone()).unwrap_or_default());
+        let map: Option<rivet_yaml::Mapping> = rivet_yaml::from_str(&text).ok();
+        map.is_some_and(|map| map.keys().any(|k| is_text(k, key)))
+    };
+    let mut out = line.to_string();
+    if let Some(entry) = entries.iter().find(|entry| is_key(entry)) {
+        let text = line.get(entry.clone())?;
+        let from = entry.end.checked_sub(text.trim_start().len())?;
+        let to = entry.start.checked_add(text.trim_end().len())?;
+        out.replace_range(from..to, &format!("{key}: {value}"));
+        return Some(out);
+    }
+    let inside = line.get(..end)?;
+    let at = inside.trim_end().len();
+    let comma = match inside.trim_end().chars().last()? {
+        '{' => "",
+        ',' => " ",
+        _ => ", ",
+    };
+    out.insert_str(at, &format!("{comma}{key}: {value}"));
+    Some(out)
+}
+
+/// The key that a line of a block mapping starts with.
+fn key_of(line: &str) -> Option<&str> {
+    let (key, _) = line.trim_start().split_once(':')?;
+    Some(key.trim_end().trim_matches(['"', '\'']))
+}
+
+/// Write the hash of an artifact's `cited-source` and when it was looked at.
+///
+/// # Errors
+/// Returns [`Error::Validation`] if the artifact has no `cited-source`, or if
+/// anything else would change.
+pub fn set_cited_source_yaml(
+    content: &str,
+    id: &str,
+    sha256: &str,
+    last_checked: &str,
+) -> Result<String, Error> {
+    let refuse = |why: &str| {
+        Error::Validation(format!(
+            "cannot update the cited-source of '{id}', the file is unchanged: {why}"
+        ))
+    };
+    let new = [("sha256", sha256), ("last-checked", last_checked)];
+    let mut editor = YamlEditor::parse(content);
+    let (start, end) = editor
+        .find_artifact_block(id)
+        .ok_or_else(|| refuse("the artifact is not in it"))?;
+    let fields = editor
+        .find_field_in_block(start, end, "fields")
+        .ok_or_else(|| refuse("the artifact has no `fields:`"))?;
+    let blank = |line: &str| line.trim().is_empty() || line.trim_start().starts_with('#');
+    // The lines below `at` that are its children, and the column of these.
+    let below = |lines: &[String], at: usize| -> (Vec<usize>, usize) {
+        let parent = lines.get(at).map_or(0, |line| column_of(line));
+        let inside: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .take(end)
+            .skip(at.saturating_add(1))
+            .filter(|(_, line)| !blank(line))
+            .take_while(|(_, line)| column_of(line) > parent)
+            .map(|(i, _)| i)
+            .collect();
+        let first = inside.first().and_then(|i| lines.get(*i));
+        let column = first.map_or(0, |line| column_of(line));
+        (inside, column)
+    };
+    let child = |lines: &[String], (inside, column): &(Vec<usize>, usize), key: &str| {
+        inside.iter().copied().find(|i| {
+            let line = lines.get(*i);
+            line.is_some_and(|line| column_of(line) == *column && key_of(line) == Some(key))
+        })
+    };
+    let source = child(&editor.lines, &below(&editor.lines, fields), "cited-source")
+        .ok_or_else(|| refuse("it is not on a line of its own below `fields:`"))?;
+    let line = editor.lines.get(source).cloned().unwrap_or_default();
+    let value = line
+        .split_once(':')
+        .map_or("", |(_, value)| value)
+        .trim_start();
+    if value.starts_with('{') {
+        let mut flow = value.to_string();
+        for (key, value) in new {
+            flow = set_in_flow_map(&flow, key, &yaml_flow_scalar(value))
+                .ok_or_else(|| refuse("it stands in `{ }` over several lines"))?;
+        }
+        let head = line.len().saturating_sub(value.len());
+        editor.lines[source].replace_range(head.., &flow);
+    } else {
+        for (key, value) in new {
+            let children = below(&editor.lines, source);
+            let quoted = yaml_quote_inline_scalar(value);
+            let pad = " ".repeat(children.1);
+            if let Some(at) = child(&editor.lines, &children, key) {
+                let old = &editor.lines[at];
+                // Neither value holds a `#`.
+                let text = old.split_once(" #").map_or(old.as_str(), |(text, _)| text);
+                let note = old.get(text.trim_end().len()..).unwrap_or("").to_string();
+                editor.lines[at] = format!("{pad}{key}: {quoted}{note}");
+            } else {
+                let last = children
+                    .0
+                    .last()
+                    .ok_or_else(|| refuse("it has no `uri:` below it"))?;
+                let at = last.saturating_add(1);
+                editor.lines.insert(at, format!("{pad}{key}: {quoted}"));
+            }
+        }
+    }
+    let out = editor.to_string();
+    let (before, after) = check_one(content, &out, id, &["fields"])?;
+    // All of `fields:` but what was to be written, and that.
+    let split = |artifact: &rivet_yaml::Mapping| {
+        let mut fields = artifact.get("fields").and_then(|f| f.as_mapping()).cloned();
+        let source = fields.as_mut().and_then(|f| f.get_mut("cited-source"));
+        let source = source.and_then(|source| source.as_mapping_mut());
+        let mut written = Vec::new();
+        if let Some(source) = source {
+            for (key, _) in new {
+                let value = source.get(key).and_then(|v| v.as_str());
+                written.push(value.map(String::from));
+            }
+            source.retain(|k, _| !new.iter().any(|(key, _)| is_text(k, key)));
+        }
+        (
+            rivet_yaml::Value::Mapping(fields.unwrap_or_default()),
+            written,
+        )
+    };
+    let (rest_before, _) = split(&before);
+    let (rest_after, written) = split(&after);
+    let want: Vec<_> = new.iter().map(|(_, v)| Some(v.to_string())).collect();
+    if !same_value(&rest_before, &rest_after) || written != want {
+        return Err(refuse(
+            "it would not be read back as written. Change it by hand",
+        ));
+    }
+    Ok(out)
+}
+
+/// The entries of `artifacts:` as text, see [`split_artifacts`].
+pub struct SplitArtifacts {
+    /// Each with its `- ` at the left margin and the comments above it.
+    pub entries: Vec<String>,
+    /// The numbers of the lines that are in no entry.
+    pub left: Vec<usize>,
+}
+
+/// Where the entries of `artifacts:` stand, by line numbers.
+pub(crate) struct EntryScan {
+    /// The line of the key.
+    pub header: usize,
+    /// The column of the dashes.
+    pub dash: usize,
+    /// The line of each dash.
+    pub starts: Vec<usize>,
+    /// The line after the list.
+    pub end: usize,
+}
+
+/// `None` if the entries are not written below each other.
+pub(crate) fn scan_entries(lines: &[&str]) -> Option<EntryScan> {
+    let blank = |line: &str| line.trim().is_empty();
+    let comment = |line: &str| line.trim_start().starts_with('#');
+    let (mut header, mut dash) = (None, None);
+    let mut starts = Vec::new();
+    let mut end = lines.len();
+    let mut text_of: Option<usize> = None;
+    for (i, line) in lines.iter().enumerate() {
+        let column = column_of(line);
+        if blank(line) || text_of.is_some_and(|key| column > key) {
+            continue;
+        }
+        text_of = None;
+        if comment(line) {
+            continue;
+        }
+        let is_item = line.trim() == "-" || line.trim_start().starts_with("- ");
+        if column == 0 && !(is_item && header.is_some()) {
+            if header.is_some() {
+                end = i;
+                break;
+            }
+            if key_of(line) == Some("artifacts") {
+                let (_, value) = line.split_once(':')?;
+                if !blank(value) && !comment(value) {
+                    return None;
+                }
+                header = Some(i);
+            }
+        } else if header.is_some() && is_item && *dash.get_or_insert(column) == column {
+            starts.push(i);
+        }
+        text_of = block_text_key(line);
+    }
+    Some(EntryScan {
+        header: header?,
+        dash: dash?,
+        starts,
+        end,
+    })
+}
+
+/// Cut a file into the entries of its `artifacts:` list, line by line, so that
+/// comments and the way a number is written stay. `None` if the list is not
+/// written that way. Whether an entry reads as before is for the caller to
+/// check: an alias, for one, needs the entry with the anchor.
+pub fn split_artifacts(content: &str) -> Option<SplitArtifacts> {
+    let lines: Vec<&str> = content.lines().collect();
+    let blank = |line: &str| line.trim().is_empty();
+    let comment = |line: &str| line.trim_start().starts_with('#');
+    let EntryScan {
+        header,
+        dash,
+        starts,
+        end,
+    } = scan_entries(&lines)?;
+    // Comments below an entry's last line that are not deeper than its dash
+    // belong to the next one.
+    let mut cuts = vec![header.checked_add(1)?];
+    for start in starts.iter().skip(1) {
+        let above = lines.get(..*start)?.iter().rev();
+        let own = above.take_while(|l| blank(l) || (comment(l) && column_of(l) <= dash));
+        cuts.push(start.checked_sub(own.count())?);
+    }
+    cuts.push(end);
+    let entries = cuts
+        .windows(2)
+        .map(|cut| {
+            let part = lines.get(*cut.first()?..*cut.last()?)?;
+            let mut text = String::new();
+            for line in part {
+                text += line.get(column_of(line).min(dash)..).unwrap_or_default();
+                text.push('\n');
+            }
+            let text = text.trim_start_matches('\n').trim_end_matches('\n');
+            Some(format!("{text}\n"))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let left = lines.iter().enumerate().filter(|(i, line)| {
+        let outside = *i < header || *i >= end;
+        let marker = matches!(line.trim_end(), "---" | "...");
+        (outside && !blank(line) && !marker) || (*i == header && line.contains('#'))
+    });
+    Some(SplitArtifacts {
+        entries,
+        left: left.map(|(i, _)| i.saturating_add(1)).collect(),
+    })
+}
+
+/// A file with these entries of [`split_artifacts`].
+pub fn join_artifacts(entries: &[&str]) -> String {
+    let mut out = String::from("artifacts:\n");
+    for line in entries.iter().flat_map(|entry| entry.lines()) {
+        if !line.is_empty() {
+            out += "  ";
+            out += line;
+        }
+        out.push('\n');
+    }
+    out
+}
+
 /// Double-quote a YAML scalar, escaping backslash/double-quote/control chars
 /// using the YAML double-quoted style.
-fn yaml_double_quote(s: &str) -> String {
+pub(crate) fn yaml_double_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {
@@ -920,8 +1406,8 @@ fn yaml_double_quote(s: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             '\0' => out.push_str("\\0"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\x{:02X}", c as u32));
+            c if c.is_control() || c == '\u{feff}' => {
+                out.push_str(&format!("\\u{:04X}", c as u32));
             }
             c => out.push(c),
         }
@@ -941,6 +1427,13 @@ fn yaml_double_quote(s: &str) -> String {
 pub(crate) fn yaml_render_scalar_value(s: &str, field_indent: usize) -> String {
     if !s.contains('\n') {
         return yaml_quote_inline_scalar(s);
+    }
+    // A block text cannot start with an indented line, end in more than one
+    // line break (without `|+`) or hold a control character.
+    let indented = s.trim_start_matches('\n').starts_with([' ', '\t']);
+    let control = |c: char| c.is_control() && c != '\n' && c != '\t';
+    if indented || s.ends_with("\n\n") || s == "\n" || s.contains(control) {
+        return yaml_double_quote(s);
     }
     // Block-literal scalar preserves newlines exactly.
     let content_indent = " ".repeat(field_indent + 2);
@@ -1054,6 +1547,7 @@ pub fn modify_artifact_yaml(
     }
 
     // Handle tags
+    let mut want_tags: Option<Vec<String>> = None;
     if !params.add_tags.is_empty() || !params.remove_tags.is_empty() {
         let artifact = store
             .get(id)
@@ -1067,28 +1561,13 @@ pub fn modify_artifact_yaml(
                 current_tags.push(tag.clone());
             }
         }
+        want_tags = Some(current_tags.clone());
         if current_tags.is_empty() {
-            // Remove the tags line entirely
-            let (block_start, block_end) = editor.find_artifact_block(id).unwrap();
-            if let Some(tags_line) = editor.find_field_in_block(block_start, block_end, "tags") {
-                editor.lines.remove(tags_line);
-            }
+            editor.remove_field(id, "tags").map_err(Error::Validation)?;
         } else {
-            // Quote each tag before re-emitting the flow list. Without this, a
-            // tag carrying a YAML flow indicator (`: `, `,`, `[`, `]`, `#`, …) —
-            // e.g. a legitimately-quoted `"release: v1.0"` read back from the
-            // store — is re-emitted bare (`release: v1.0`), which turns the flow
-            // list into a map and makes the WHOLE FILE unparseable, silently
-            // dropping every artifact in it. Mirrors the hardened `add` path
-            // (mutate.rs) which quotes each tag via `yaml_quote_inline_scalar`.
-            let tags_value = format!(
-                "[{}]",
-                current_tags
-                    .iter()
-                    .map(|t| yaml_quote_inline_scalar(t))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
+            // Each tag is quoted as `add` does it: a bare `release: v1.0` or
+            // `a,b` would turn the list into something else.
+            let tags_value = yaml_flow_list(&current_tags);
             editor
                 .set_field(id, "tags", &tags_value)
                 .map_err(Error::Validation)?;
@@ -1096,6 +1575,7 @@ pub fn modify_artifact_yaml(
     }
 
     // Set custom fields
+    let mut want_fields = std::collections::BTreeMap::new();
     for (key, value) in &params.set_fields {
         // Custom fields live under the `fields:` mapping. We need to handle
         // these differently — they are nested one level deeper.
@@ -1116,48 +1596,33 @@ pub fn modify_artifact_yaml(
             None => None,
         };
         let quoted_value = typed.clone().unwrap_or(quoted_value);
+        let want = rivet_yaml::from_str::<rivet_yaml::Value>(&quoted_value)
+            .map_err(|e| Error::Validation(format!("value for '{key}' in '{id}': {e}")))?;
+        want_fields.insert(key.clone(), want);
 
         if let Some(fields_line) = editor.find_field_in_block(block_start, block_end, "fields") {
             let sub_indent = field_indent + 2;
 
-            // #573: if `fields:` is written in FLOW style (`fields: { a: 1 }`),
-            // appending a block child below it yields a block key under a flow
-            // mapping — invalid YAML. The file then fails to parse and EVERY
-            // artifact in it silently vanishes (data loss). Normalize the inline
-            // map to block style first: parse it with the real YAML parser,
-            // set/replace the key, and re-emit each entry as a block sub-field.
+            // #573: a block child below `fields: { a: 1 }` is invalid YAML, and
+            // then every artifact in the file is gone. The key goes into the
+            // braces. Written again as a block, the values read the same, but
+            // `1.10` became `1.1` and the comment behind them was lost.
             let after_colon = editor.lines[fields_line]
                 .split_once("fields:")
-                .map(|(_, rest)| rest.trim())
-                .unwrap_or("");
+                .map(|(_, rest)| rest.trim_start())
+                .unwrap_or("")
+                .to_string();
             if after_colon.starts_with('{') {
-                let mut map: rivet_yaml::Mapping =
-                    rivet_yaml::from_str(after_colon).map_err(|e| {
-                        Error::Validation(format!(
-                            "parsing flow-style `fields:` map for '{id}': {e}"
-                        ))
-                    })?;
-                let typed_value = match &typed {
-                    Some(s) => rivet_yaml::from_str::<rivet_yaml::Value>(s).map_err(|e| {
-                        Error::Validation(format!("typed value for '{key}' in '{id}': {e}"))
-                    })?,
-                    None => rivet_yaml::Value::String(value.clone()),
-                };
-                map.insert(rivet_yaml::Value::String(key.clone()), typed_value);
-                let block = rivet_yaml::to_string(&map).map_err(|e| {
-                    Error::Validation(format!("re-emitting `fields:` map for '{id}': {e}"))
+                let in_flow = typed.unwrap_or_else(|| yaml_flow_scalar(value));
+                let new = set_in_flow_map(&after_colon, key, &in_flow).ok_or_else(|| {
+                    Error::Validation(format!(
+                        "cannot set '{key}' of '{id}' here, the file is unchanged: its `fields:` \
+                         stand in `{{ }}` over several lines. Change it by hand"
+                    ))
                 })?;
-                let indent = " ".repeat(sub_indent);
-                editor.lines.remove(fields_line);
-                let mut at = fields_line;
-                editor
-                    .lines
-                    .insert(at, format!("{}fields:", " ".repeat(field_indent)));
-                at += 1;
-                for l in block.lines() {
-                    editor.lines.insert(at, format!("{indent}{l}"));
-                    at += 1;
-                }
+                let line = &mut editor.lines[fields_line];
+                let at = line.len() - after_colon.len();
+                line.replace_range(at.., &new);
                 continue;
             }
 
@@ -1243,22 +1708,458 @@ pub fn modify_artifact_yaml(
 
     let out = editor.to_string();
 
-    // #979: post-write parse gate. The primary block-scalar corruption class
-    // (#573/#613/#618/#625/#806) is caught inside `field_block_end` and the
-    // sibling extent helpers, but the reporter's second ask was that `modify`
-    // never report success on a file it corrupted. A round-trip through
-    // `serde_yaml` before we hand `out` back is the "re-parse the file it
-    // wrote" check: any future regression that produces syntactically invalid
-    // YAML fails here with the caller's id and the parser's own diagnostic,
-    // rather than being written to disk and blamed on the next `rivet
-    // validate` on a file the tool itself just wrote.
-    rivet_yaml::from_str::<rivet_yaml::Value>(&out).map_err(|e| {
-        Error::Validation(format!(
-            "modify produced invalid YAML for '{id}' (post-write parse check): {e}"
-        ))
-    })?;
+    let mut keys = Vec::new();
+    let texts = [
+        ("title", &params.set_title),
+        ("status", &params.set_status),
+        ("release", &params.set_release),
+        ("description", &params.set_description),
+    ];
+    keys.extend(texts.iter().filter(|(_, v)| v.is_some()).map(|(k, _)| *k));
+    if want_tags.is_some() {
+        keys.push("tags");
+    }
+    if !params.set_fields.is_empty() {
+        keys.push("fields");
+    }
+    if keys.is_empty() {
+        // Nothing may change. No keys at all stand for a removal.
+        keys.push("");
+    }
+    let (before, after) = check_one(content, &out, id, &keys)?;
+    let wrong = |what: &str| {
+        Err(Error::Validation(format!(
+            "cannot change '{what}' of '{id}' here, the file is unchanged: it would not be read \
+             back as given. Change it by hand"
+        )))
+    };
+    let lf = |s: &str| s.replace("\r\n", "\n");
+    for (key, want) in texts {
+        let Some(want) = want else { continue };
+        let read = after.get(key).and_then(|v| v.as_str()).unwrap_or("");
+        if lf(read) != lf(want) {
+            return wrong(key);
+        }
+    }
+    // The reader of the section `loss-scenarios:` prefers this key.
+    if params.set_description.is_some()
+        && !after.contains_key("type")
+        && after.contains_key("scenario")
+    {
+        return Err(Error::Validation(format!(
+            "cannot change the description of '{id}' here, the file is unchanged: its text \
+             stands in `scenario:`. Change it by hand"
+        )));
+    }
+    if let Some(want) = want_tags {
+        let read = after.get("tags").and_then(|v| v.as_sequence());
+        let read: Vec<_> = read.into_iter().flatten().map(|t| t.as_str()).collect();
+        if read != want.iter().map(|t| Some(t.as_str())).collect::<Vec<_>>() {
+            return wrong("tags");
+        }
+    }
+    if !params.set_fields.is_empty() {
+        // Every field that was not named is as before.
+        let fields = |a: &rivet_yaml::Mapping| {
+            let mut fields = a.get("fields").and_then(|v| v.as_mapping()).cloned();
+            if let Some(f) = &mut fields {
+                f.retain(|k, _| !params.set_fields.iter().any(|(key, _)| is_text(k, key)));
+            }
+            fields.unwrap_or_default()
+        };
+        if !same_value(
+            &rivet_yaml::Value::Mapping(fields(&before)),
+            &rivet_yaml::Value::Mapping(fields(&after)),
+        ) {
+            return wrong("fields");
+        }
+        for (key, _) in &params.set_fields {
+            let fields = after.get("fields").and_then(|f| f.as_mapping());
+            let read = fields.and_then(|f| f.iter().find(|(k, _)| is_text(k, key)));
+            let read = read.map(|(_, value)| value);
+            if read != Some(&want_fields[key]) {
+                return wrong(key);
+            }
+        }
+    }
 
     Ok(out)
+}
+
+pub(crate) fn same_value(a: &rivet_yaml::Value, b: &rivet_yaml::Value) -> bool {
+    // `.nan` is not equal to itself.
+    a == b || rivet_yaml::to_string(a).ok() == rivet_yaml::to_string(b).ok()
+}
+
+/// Whether a YAML key or id is what the user names `text`. An id `100` reads as
+/// a number.
+fn is_text(value: &rivet_yaml::Value, text: &str) -> bool {
+    match value.as_str() {
+        Some(value) => value == text,
+        None => rivet_yaml::from_str::<rivet_yaml::Value>(text).is_ok_and(|v| v == *value),
+    }
+}
+
+fn is_number(text: &str) -> bool {
+    rivet_yaml::from_str::<rivet_yaml::Value>(text).is_ok_and(|v| v.is_number())
+}
+
+/// `text` as YAML. The result of one edit is the start of the next one, so the
+/// last text is kept.
+fn read_shared(text: &str) -> Result<std::rc::Rc<rivet_yaml::Value>, String> {
+    type Last = Option<(String, std::rc::Rc<rivet_yaml::Value>)>;
+    thread_local! {
+        static LAST: std::cell::RefCell<Last> = const { std::cell::RefCell::new(None) };
+    }
+    let known = LAST.with_borrow(|last| {
+        let last = last.as_ref().filter(|(known, _)| known == text);
+        last.map(|(_, value)| value.clone())
+    });
+    if let Some(value) = known {
+        return Ok(value);
+    }
+    let value = rivet_yaml::from_str::<rivet_yaml::Value>(text).map_err(|e| e.to_string())?;
+    let value = std::rc::Rc::new(value);
+    LAST.set(Some((text.to_string(), value.clone())));
+    Ok(value)
+}
+
+/// The list entries that are the artifacts `ids`. An entry of `artifacts:` is
+/// one; in other lists, one that names an artifact may be a mention of it, so
+/// it has to be the only one. The error is an id for which that does not hold.
+fn entries_of<'a>(
+    value: &'a rivet_yaml::Value,
+    ids: &[&str],
+) -> Result<Vec<&'a rivet_yaml::Mapping>, String> {
+    use rivet_yaml::{Mapping, Value};
+    struct Search<'a, 'i> {
+        texts: std::collections::HashMap<&'i str, usize>,
+        others: Vec<(Value, usize)>,
+        /// For each id the entries of `artifacts:`, and those of other lists.
+        found: Vec<[Vec<&'a Mapping>; 2]>,
+    }
+    impl<'a> Search<'a, '_> {
+        fn list(&mut self, items: &'a [Value], direct: bool) {
+            for item in items {
+                let id = item.as_mapping().and_then(|map| map.get("id"));
+                let at = id.and_then(|id| match id.as_str() {
+                    Some(text) => self.texts.get(text).copied(),
+                    None => self.others.iter().find(|(v, _)| v == id).map(|(_, i)| *i),
+                });
+                let found = at.and_then(|at| self.found.get_mut(at));
+                if let (Some([artifacts, others]), Some(map)) = (found, item.as_mapping()) {
+                    match direct {
+                        true => artifacts.push(map),
+                        false => others.push(map),
+                    }
+                }
+                self.walk(item);
+            }
+        }
+        fn walk(&mut self, value: &'a Value) {
+            match value {
+                Value::Sequence(items) => self.list(items, false),
+                Value::Mapping(map) => map.iter().for_each(|(_, v)| self.walk(v)),
+                _ => {}
+            }
+        }
+    }
+    let numbered = || ids.iter().enumerate().map(|(i, id)| (*id, i));
+    let mut search = Search {
+        texts: numbered().collect(),
+        others: numbered()
+            .filter_map(|(id, i)| Some((rivet_yaml::from_str::<Value>(id).ok()?, i)))
+            .filter(|(value, _)| value.as_str().is_none())
+            .collect(),
+        found: vec![Default::default(); ids.len()],
+    };
+    match value {
+        Value::Mapping(map) => {
+            for (key, value) in map {
+                match value.as_sequence() {
+                    Some(items) if key.as_str() == Some("artifacts") => search.list(items, true),
+                    _ => search.walk(value),
+                }
+            }
+        }
+        // The lines of one artifact, see `check_lines`.
+        Value::Sequence(items) => search.list(items, true),
+        _ => {}
+    }
+    let found = search.found.into_iter().zip(ids);
+    found
+        .map(
+            |([artifacts, others], id)| match (&artifacts[..], &others[..]) {
+                ([one], _) | ([], [one]) => Ok(*one),
+                ([], []) => Err(format!("'{id}' would not be read back")),
+                _ => Err(twice(id)),
+            },
+        )
+        .collect()
+}
+
+fn twice(id: &str) -> String {
+    format!("the id '{id}' stands twice in it, and one of them may be a mention")
+}
+
+type BeforeAfter = (rivet_yaml::Mapping, rivet_yaml::Mapping);
+
+/// Check that `new` reads as `old` does except for `keys` of the artifacts
+/// `ids`, and return each of these artifacts as it was and as it is. With no
+/// keys, the artifacts themselves must be gone.
+///
+/// The editor works on lines. A layout it does not know can make a line of one
+/// artifact part of another, and the file may still parse.
+pub fn check_edit(
+    old: &str,
+    new: &str,
+    ids: &[&str],
+    keys: &[&str],
+) -> Result<Vec<BeforeAfter>, Error> {
+    check_text(old, new, ids, keys, true).map_err(|why| {
+        let id = ids.first().unwrap_or(&"");
+        Error::Validation(format!(
+            "cannot change '{id}' here, the file is unchanged: {why}. Change it by hand"
+        ))
+    })
+}
+
+/// [`check_edit`] for one artifact.
+fn check_one(old: &str, new: &str, id: &str, keys: &[&str]) -> Result<BeforeAfter, Error> {
+    let checked = check_edit(old, new, &[id], keys)?;
+    Ok(checked.into_iter().next().unwrap_or_default())
+}
+
+fn check_text(
+    old: &str,
+    new: &str,
+    ids: &[&str],
+    keys: &[&str],
+    is_file: bool,
+) -> Result<Vec<BeforeAfter>, String> {
+    let before = match (read_shared(old), ids) {
+        (Ok(value), _) => value,
+        // The reader of sections accepts more than YAML does.
+        (Err(_), [id]) if is_file => return check_lines(old, new, id, keys),
+        (Err(e), _) => return Err(format!("the file does not read as YAML: {e}")),
+    };
+    let after = read_shared(new).map_err(|e| format!("the result does not read as YAML: {e}"))?;
+    let was = match (entries_of(&before, ids), ids) {
+        (Ok(entries), _) => entries,
+        // As numbers, 1.1 and 1.10 are one. The lines tell them apart.
+        (Err(_), [id]) if is_file && is_number(id) => {
+            read_shared(new).map_err(|e| format!("the result does not read as YAML: {e}"))?;
+            return check_lines(old, new, id, keys);
+        }
+        (Err(e), _) => return Err(e),
+    };
+    let is = match keys.is_empty() {
+        true => Vec::new(),
+        false => entries_of(&after, ids)?,
+    };
+    let numbered = |entries: &[&rivet_yaml::Mapping]| {
+        let entries = entries.iter().enumerate();
+        entries
+            .map(|(i, map)| (std::ptr::from_ref(*map), i))
+            .collect()
+    };
+    let but = Except {
+        was: numbered(&was),
+        is: numbered(&is),
+        keys,
+    };
+    if !but.same(&before, &after) {
+        return Err("something else in it would change too".into());
+    }
+    let is = is
+        .into_iter()
+        .cloned()
+        .chain(std::iter::repeat_with(Default::default));
+    Ok(was.into_iter().cloned().zip(is).collect())
+}
+
+/// Compares two texts except for `keys` of some entries, which are numbered.
+struct Except<'a> {
+    was: std::collections::HashMap<*const rivet_yaml::Mapping, usize>,
+    is: std::collections::HashMap<*const rivet_yaml::Mapping, usize>,
+    keys: &'a [&'a str],
+}
+
+impl Except<'_> {
+    fn same(&self, a: &rivet_yaml::Value, b: &rivet_yaml::Value) -> bool {
+        use rivet_yaml::Value;
+        match (a, b) {
+            (Value::Mapping(a), Value::Mapping(b)) => {
+                let (was, is) = (
+                    self.was.get(&std::ptr::from_ref(a)),
+                    self.is.get(&std::ptr::from_ref(b)),
+                );
+                let counts = |key: &Value| {
+                    was.is_none() || !key.as_str().is_some_and(|key| self.keys.contains(&key))
+                };
+                let entries = |m: &rivet_yaml::Mapping| m.keys().filter(|k| counts(k)).count();
+                was == is
+                    && entries(a) == entries(b)
+                    && a.iter()
+                        .filter(|(key, _)| counts(key))
+                        .all(|(key, a)| b.get(key).is_some_and(|b| self.same(a, b)))
+            }
+            (Value::Sequence(a), b) => {
+                let gone = |v: &&Value| {
+                    let map = v.as_mapping().map(std::ptr::from_ref);
+                    self.keys.is_empty() && map.is_some_and(|map| self.was.contains_key(&map))
+                };
+                let left: Vec<_> = a.iter().filter(|v| !gone(v)).collect();
+                match b {
+                    Value::Sequence(b) => {
+                        left.len() == b.len() && left.iter().zip(b).all(|(a, b)| self.same(a, b))
+                    }
+                    // `artifacts:` without an entry is null.
+                    Value::Null => left.is_empty() && !a.is_empty(),
+                    _ => false,
+                }
+            }
+            _ => same_value(a, b),
+        }
+    }
+}
+
+/// The check for a file that is not YAML as a whole: no line outside the
+/// artifact changes, and its own lines pass [`check_text`].
+fn check_lines(old: &str, new: &str, id: &str, keys: &[&str]) -> Result<Vec<BeforeAfter>, String> {
+    let (was, is) = (YamlEditor::parse(old), YamlEditor::parse(new));
+    if was.is_ambiguous(id) {
+        return Err(twice(id));
+    }
+    let (start, end) = was
+        .find_artifact_block(id)
+        .ok_or_else(|| format!("'{id}' is not in it"))?;
+    let (above, rest) = was.lines.split_at(start);
+    let (block, below) = rest.split_at(end.saturating_sub(start));
+    let changed = is.lines.strip_prefix(above);
+    let changed = changed.and_then(|lines| lines.strip_suffix(below));
+    let changed = changed.ok_or("something else in it would change too")?;
+    if keys.is_empty() {
+        return match changed.iter().all(|line| line.trim().is_empty()) {
+            true => Ok(vec![Default::default()]),
+            false => Err("a part of it would stay".into()),
+        };
+    }
+    let dash = block.first().map_or(0, |line| column_of(line));
+    let text = |lines: &[String]| -> String {
+        let lines = lines.iter().map(|line| {
+            let cut = column_of(line).min(dash);
+            format!("{}\n", line.get(cut..).unwrap_or_default())
+        });
+        lines.collect()
+    };
+    check_text(&text(block), &text(changed), &[id], keys, false)
+}
+
+/// What `rivet stamp` writes, see [`YamlEditor::merge_provenance`].
+pub struct Stamp<'a> {
+    pub created_by: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub session_id: Option<&'a str>,
+    pub timestamp: Option<&'a str>,
+    pub reviewed_by: Option<&'a str>,
+}
+
+/// Stamp the artifacts `ids` in YAML text. Returns the new text, the ids that
+/// are stamped, and the others with the reason. An entry in a layout that the
+/// editor does not know does not cost the other ones their stamp.
+pub fn stamp_yaml(
+    content: &str,
+    ids: &[&str],
+    stamp: &Stamp,
+) -> (String, Vec<String>, Vec<(String, String)>) {
+    let merge = |editor: &mut YamlEditor, id: &str| {
+        editor.merge_provenance(
+            id,
+            stamp.created_by,
+            stamp.model,
+            stamp.session_id,
+            stamp.timestamp,
+            stamp.reviewed_by,
+        )
+    };
+    let check = |old: &str, new: &str, ids: &[&str]| -> Result<(), String> {
+        let checked = check_edit(old, new, ids, &["provenance"]).map_err(|e| e.to_string())?;
+        match checked.iter().all(|(was, is)| stamp.is_kept(was, is)) {
+            true => Ok(()),
+            false => Err("the file is unchanged: its provenance would lose something".into()),
+        }
+    };
+    // All at once, as the check reads the whole file. If one of them cannot be
+    // stamped, each half on its own.
+    let mut good = content.to_string();
+    let (mut stamped, mut skipped) = (Vec::new(), Vec::new());
+    let mut todo = vec![ids];
+    while let Some(ids) = todo.pop() {
+        let mut editor = YamlEditor::parse(&good);
+        let mut done = Vec::new();
+        let mut why = None;
+        for id in ids {
+            match merge(&mut editor, id) {
+                Ok(()) => done.push(*id),
+                Err(e) => why = Some(e),
+            }
+        }
+        let out = editor.to_string();
+        if why.is_none() && !ids.is_empty() {
+            why = check(&good, &out, &done).err();
+        }
+        match (why, ids) {
+            (None, _) => {
+                good = if ids.is_empty() { good } else { out };
+                stamped.extend(ids.iter().map(|id| id.to_string()));
+            }
+            (Some(why), [id]) => skipped.push((id.to_string(), why)),
+            (Some(_), _) => {
+                let (first, second) = ids.split_at(ids.len().div_ceil(2));
+                todo.extend([second, first]);
+            }
+        }
+    }
+    (good, stamped, skipped)
+}
+
+impl Stamp<'_> {
+    /// Whether the provenance of an artifact has all it had, but for what this
+    /// stamp sets.
+    fn is_kept(&self, was: &rivet_yaml::Mapping, is: &rivet_yaml::Mapping) -> bool {
+        use rivet_yaml::Value;
+        let entries = |a: &rivet_yaml::Mapping| {
+            let entries = a.get("provenance").and_then(|p| p.as_mapping());
+            entries.cloned().unwrap_or_default()
+        };
+        let (was, is) = (entries(was), entries(is));
+        let given = [
+            self.created_by,
+            self.model,
+            self.session_id,
+            None,
+            self.reviewed_by,
+        ];
+        let given = |key: &str| {
+            let at = PROVENANCE_KEYS.iter().position(|k| *k == key);
+            at.and_then(|at| given.get(at).copied().flatten())
+        };
+        let kept = was.iter().all(|(key, was)| {
+            let is = is.get(key);
+            let given = key.as_str().and_then(given);
+            // A `4.10` may be quoted now.
+            let same = |is: &Value| {
+                let text = is.as_str().filter(|_| was.as_str().is_none());
+                same_value(was, is) || text.is_some_and(|text| is_text(was, text))
+            };
+            given.is_some() || *was == Value::Null || is.is_some_and(same)
+        });
+        let set = PROVENANCE_KEYS.iter().all(|key| {
+            given(key).is_none_or(|text| is.get(*key).and_then(|v| v.as_str()) == Some(text))
+        });
+        kept && set
+    }
 }
 
 /// Add a link entry to an artifact in its YAML file using the safe editor.
@@ -1280,13 +2181,26 @@ pub fn add_link_to_file(source_id: &str, link: &Link, file_path: &Path) -> Resul
 /// batch can compute every file before committing any of it (REQ-367).
 ///
 /// # Errors
-/// Returns [`Error::Validation`] if the source artifact is not in `content`.
+/// Returns [`Error::Validation`] if the source artifact is not in `content`,
+/// or if the new text would not read as the old one plus this link.
 pub fn add_link_yaml(content: &str, source_id: &str, link: &Link) -> Result<String, Error> {
     let mut editor = YamlEditor::parse(content);
     editor
         .add_link(source_id, &link.link_type, &link.target)
         .map_err(Error::Validation)?;
-    Ok(editor.to_string())
+    let out = editor.to_string();
+    let (before, after) = check_one(content, &out, source_id, &["links"])
+        .map_err(|e| Error::Validation(format!("{e}. Write `links:` as one entry per line")))?;
+    let mut read = links_of(&after);
+    // The new entry stands last.
+    let added = read.pop().is_some_and(|last| is_link(&last, link));
+    if !added || read != links_of(&before) {
+        return Err(Error::Validation(format!(
+            "could not add the link to '{source_id}', the file is unchanged: its other links \
+             would change"
+        )));
+    }
+    Ok(out)
 }
 
 /// Remove a link from an artifact in its YAML file using the safe editor.
@@ -1303,11 +2217,49 @@ pub fn remove_link_from_file(
     editor
         .remove_link(source_id, link_type, target_id)
         .map_err(Error::Validation)?;
+    let out = editor.to_string();
+    let (before, after) = check_one(&content, &out, source_id, &["links"])?;
+    let link = Link {
+        link_type: link_type.into(),
+        target: target_id.into(),
+        external: None,
+    };
+    let mut want = links_of(&before);
+    if let Some(at) = want.iter().position(|l| is_link(l, &link)) {
+        want.remove(at);
+    }
+    if links_of(&after) != want {
+        return Err(Error::Validation(format!(
+            "could not remove the link from '{source_id}', the file is unchanged: another link \
+             would change. Remove it by hand"
+        )));
+    }
 
-    std::fs::write(file_path, editor.to_string())
+    std::fs::write(file_path, out)
         .map_err(|e| Error::Io(format!("{}: {}", file_path.display(), e)))?;
 
     Ok(())
+}
+
+fn links_of(artifact: &rivet_yaml::Mapping) -> Vec<rivet_yaml::Value> {
+    let links = artifact.get("links").and_then(|l| l.as_sequence());
+    links.cloned().unwrap_or_default()
+}
+
+fn is_link(entry: &rivet_yaml::Value, link: &Link) -> bool {
+    is_text(&entry["type"], &link.link_type) && is_text(&entry["target"], &link.target)
+}
+
+/// Remove an artifact from YAML text, returning the new text.
+///
+/// # Errors
+/// Returns [`Error::Validation`] if the artifact is not in `content`, or if
+/// anything else in it would change.
+pub fn remove_artifact_yaml(content: &str, id: &str) -> Result<String, Error> {
+    let mut editor = YamlEditor::parse(content);
+    editor.remove_artifact(id).map_err(Error::Validation)?;
+    let out = editor.to_string();
+    check_edit(content, &out, &[id], &[]).map(|_| out)
 }
 
 /// Remove an artifact from its YAML file using the safe editor.
@@ -1315,12 +2267,9 @@ pub fn remove_artifact_from_file(artifact_id: &str, file_path: &Path) -> Result<
     let content = std::fs::read_to_string(file_path)
         .map_err(|e| Error::Io(format!("{}: {}", file_path.display(), e)))?;
 
-    let mut editor = YamlEditor::parse(&content);
-    editor
-        .remove_artifact(artifact_id)
-        .map_err(Error::Validation)?;
+    let out = remove_artifact_yaml(&content, artifact_id)?;
 
-    std::fs::write(file_path, editor.to_string())
+    std::fs::write(file_path, out)
         .map_err(|e| Error::Io(format!("{}: {}", file_path.display(), e)))?;
 
     Ok(())
@@ -1329,6 +2278,97 @@ pub fn remove_artifact_from_file(artifact_id: &str, file_path: &Path) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // rivet: verifies REQ-004
+    #[test]
+    fn a_key_is_set_in_braces_and_nothing_else_moves() {
+        for (line, key, want) in [
+            ("{a: 1.10}  # why", "b", Some("{a: 1.10, b: v}  # why")),
+            ("{ a: 1 }", "b", Some("{ a: 1, b: v }")),
+            ("{a: 1,}", "b", Some("{a: 1, b: v}")),
+            ("{}", "b", Some("{b: v}")),
+            ("{ a : 1 , b: 2 }", "a", Some("{ a: v , b: 2 }")),
+            ("{\"a\": 1, b: [x, y]}", "a", Some("{a: v, b: [x, y]}")),
+            ("{b: {a: 1}, c: 2}", "a", Some("{b: {a: 1}, c: 2, a: v}")),
+            ("{b: [1, 2], a: 3}", "b", Some("{b: v, a: 3}")),
+            ("{b: 'it''s, }', a: 3}", "a", Some("{b: 'it''s, }', a: v}")),
+            ("{b: it's, a: 3}", "a", Some("{b: it's, a: v}")),
+            (
+                "{b: \"\\\", }\", a: 3}",
+                "a",
+                Some("{b: \"\\\", }\", a: v}"),
+            ),
+            ("{a: 1,", "b", None),
+            ("{a: '1", "b", None),
+        ] {
+            let got = set_in_flow_map(line, key, "v");
+            assert_eq!(got.as_deref(), want, "{line} {key}");
+        }
+    }
+
+    // rivet: verifies REQ-004
+    #[test]
+    fn the_entries_of_a_file_are_cut_with_their_comments() {
+        let text = "# head\n---\nartifacts:  # all\n\n# one\n- id: A\n  text: |\n    x\n\n    # text\n    - id: Z\n  list:\n  - id: B\n    # of the list\n\n# two\n- id: C\nother: 1\n";
+        let split = split_artifacts(text).unwrap();
+        assert_eq!(
+            split.entries,
+            [
+                "# one\n- id: A\n  text: |\n    x\n\n    # text\n    - id: Z\n  list:\n  - id: B\n    # of the list\n",
+                "# two\n- id: C\n",
+            ]
+        );
+        assert_eq!(split.left, [1, 3, 18]);
+        let parts: Vec<&str> = split.entries.iter().map(String::as_str).collect();
+        let joined = join_artifacts(&parts);
+        let read = |text: &str| rivet_yaml::from_str::<rivet_yaml::Value>(text).unwrap();
+        assert_eq!(read(&joined).get("artifacts"), read(text).get("artifacts"));
+        assert!(split_artifacts("artifacts: [{id: A}]\n").is_none());
+        assert!(split_artifacts("losses:\n- id: A\n").is_none());
+        assert!(split_artifacts("artifacts:\n").is_none());
+    }
+
+    // rivet: verifies REQ-004
+    #[test]
+    fn a_source_hash_is_written_where_the_key_stands() {
+        let head = "artifacts:\n  - id: A-10\n    fields:\n      cited-source: {uri: x}\n  - id: A-1\n    fields:\n";
+        for (source, want) in [
+            (
+                "      cited-source:\n        uri: y\n        sha256: 0  # QA\n",
+                "      cited-source:\n        uri: y\n        sha256: abc  # QA\n        last-checked: now\n",
+            ),
+            (
+                "      a: 1.10\n      cited-source: {uri: y}  # c\n      b: 2\n",
+                "      a: 1.10\n      cited-source: {uri: y, sha256: abc, last-checked: now}  # c\n      b: 2\n",
+            ),
+            (
+                "      cited-source:\n          uri: y\n          \"sha256\": 0\n\n      # b\n      b: 2\n",
+                "      cited-source:\n          uri: y\n          sha256: abc\n          last-checked: now\n\n      # b\n      b: 2\n",
+            ),
+        ] {
+            let got = set_cited_source_yaml(&format!("{head}{source}"), "A-1", "abc", "now");
+            assert_eq!(got.unwrap(), format!("{head}{want}"));
+        }
+        for source in [
+            "      b: 2\n",
+            "      cited-source:\n",
+            "      cited-source: {uri: y,\n        kind: file}\n",
+        ] {
+            let text = format!("{head}{source}");
+            assert!(
+                set_cited_source_yaml(&text, "A-1", "abc", "now").is_err(),
+                "{source}"
+            );
+        }
+        assert!(set_cited_source_yaml(head, "A", "abc", "now").is_err());
+        // A digest of digits only stays a text.
+        let text = format!("{head}      cited-source:\n        uri: y\n");
+        let out = set_cited_source_yaml(&text, "A-1", "123", "2026-12-24").unwrap();
+        assert!(
+            out.contains("sha256: \"123\"") || out.contains("sha256: '123'"),
+            "{out}"
+        );
+    }
 
     const SAMPLE_YAML: &str = "\
 artifacts:
@@ -1370,7 +2410,9 @@ artifacts:
     #[test]
     fn test_roundtrip_preserves_content() {
         let editor = YamlEditor::parse(SAMPLE_YAML);
-        assert_eq!(editor.to_string(), format!("{SAMPLE_YAML}\n"));
+        assert_eq!(editor.to_string(), SAMPLE_YAML);
+        let ended = format!("{SAMPLE_YAML}\n");
+        assert_eq!(YamlEditor::parse(&ended).to_string(), ended);
     }
 
     // rivet: verifies REQ-034
@@ -1612,6 +2654,46 @@ artifacts:
             "{}",
             editor.to_string()
         );
+    }
+
+    /// #809: an entry at another column than the others' made the file
+    /// unreadable, and with it every artifact in it.
+    // rivet: partially-verifies REQ-296
+    #[test]
+    fn add_link_keeps_the_column_of_the_existing_links() {
+        let link = Link {
+            link_type: "refines".into(),
+            target: "REQ-3".into(),
+            external: None,
+        };
+        let read = |src: &str| {
+            let out = add_link_yaml(src, "REQ-1", &link).unwrap();
+            let v: rivet_yaml::Value = rivet_yaml::from_str(&out).unwrap();
+            assert_eq!(v["artifacts"].as_sequence().unwrap().len(), 2, "{out}");
+            assert_eq!(v["artifacts"][1]["id"].as_str(), Some("REQ-2"));
+            v["artifacts"][0].clone()
+        };
+        for pad in ["", "  ", "    "] {
+            let a = read(&format!(
+                "artifacts:\n- id: REQ-1\n  links:\n  {pad}- type: traces-to\n    {pad}target: REQ-2\n  \
+                 tags: [x]\n\n- id: REQ-2\n"
+            ));
+            let targets: Vec<_> = a["links"]
+                .as_sequence()
+                .unwrap()
+                .iter()
+                .map(|l| l["target"].as_str().unwrap())
+                .collect();
+            assert_eq!(targets, ["REQ-2", "REQ-3"]);
+            assert_eq!(a["tags"][0].as_str(), Some("x"));
+        }
+        let a = read("artifacts:\n- id: REQ-1\n  links: []\n  title: t\n- id: REQ-2\n");
+        assert_eq!(a["links"][0]["type"].as_str(), Some("refines"));
+        assert_eq!(a["title"].as_str(), Some("t"));
+        // A flow list with entries cannot be extended: refused, not broken.
+        let flow = "artifacts:\n- id: REQ-1\n  links: [{type: a, target: REQ-2}]\n- id: REQ-2\n";
+        let e = add_link_yaml(flow, "REQ-1", &link).unwrap_err().to_string();
+        assert!(e.contains("the file is unchanged"), "{e}");
     }
 
     // rivet: verifies REQ-034
@@ -2910,6 +3992,337 @@ artifacts:
         );
     }
 
+    /// Each of these changed another part of the file, or left it unreadable,
+    /// and the command reported success.
+    // rivet: verifies REQ-007, CC-L-14
+    #[test]
+    fn an_edit_changes_only_what_it_was_asked_to() {
+        use rivet_yaml::Value;
+        let schema = crate::schema::Schema::merge(&[]);
+        let read = |text: &str| -> Value { rivet_yaml::from_str(text).expect("reads") };
+        let file = |body: &str| {
+            format!(
+                "artifacts:\n  - id: A-1\n    title: one\n{body}\n  # About two.\n  - id: A-2\n    \
+                 title: two\n    status: draft\n"
+            )
+        };
+        let modify = |text: &str, id: &str, params: crate::mutate::ModifyParams| {
+            let mut store = crate::store::Store::new();
+            let v = read(text);
+            for a in v["artifacts"].as_sequence().unwrap() {
+                let tags = a["tags"].as_sequence().into_iter().flatten();
+                store.upsert(crate::model::Artifact {
+                    id: a["id"].as_str().unwrap().into(),
+                    tags: tags.map(|t| t.as_str().unwrap().into()).collect(),
+                    ..Default::default()
+                });
+            }
+            modify_artifact_yaml(text, id, &params, &store, &schema)
+        };
+        // The last tag goes, and the field above stays.
+        for tags in [
+            "tags:\n      - x",
+            "tags:\n    - x",
+            "tags: [x]",
+            "tags:\n  # why\n      - x",
+            "tags: [\n      x]",
+        ] {
+            let text = file(&format!("    status: draft\n    {tags}\n    note: n\n"));
+            let params = crate::mutate::ModifyParams {
+                remove_tags: vec!["x".into()],
+                ..Default::default()
+            };
+            let out = read(&modify(&text, "A-1", params).unwrap());
+            let mut want = read(&text);
+            let one = &mut want["artifacts"][0];
+            one.as_mapping_mut().unwrap().remove("tags");
+            assert_eq!(out, want, "{tags}");
+        }
+        // A comment at any column is inside the entry, one before the next
+        // entry belongs to that.
+        for body in [
+            "    status: draft\n#   release: v2\n    note: n\n",
+            "    text: |\n      a\n\n        - id: A-2\n          title: example\n      b\n",
+            "    fields:\n      text: >-\n        x\n          - id: A-2\n        y\n    note: n\n",
+        ] {
+            let text = file(body);
+            let out = match remove_artifact_yaml(&text, "A-1") {
+                Ok(out) => out,
+                Err(e) => panic!("{body}: {e}"),
+            };
+            assert!(
+                out.starts_with("artifacts:\n") && out.contains("  # About two.\n  - id: A-2\n"),
+                "{out}"
+            );
+            assert_eq!(read(&out)["artifacts"][0], read(&text)["artifacts"][1]);
+            let params = crate::mutate::ModifyParams {
+                set_status: Some("approved".into()),
+                ..Default::default()
+            };
+            let mut want = read(&text);
+            want["artifacts"][1]["status"] = "approved".into();
+            assert_eq!(read(&modify(&text, "A-2", params).unwrap()), want, "{body}");
+            let out = read(&remove_artifact_yaml(&text, "A-2").unwrap());
+            assert_eq!(out["artifacts"][0], read(&text)["artifacts"][0]);
+        }
+        // What the editor cannot do is refused.
+        let shared =
+            "artifacts:\n  - id: A-1\n    fields: &f\n      a: x\n  - id: A-2\n    fields: *f\n";
+        assert!(remove_artifact_yaml(shared, "A-1").is_err());
+        for (text, key) in [(shared, "a"), (file("").as_str(), "a #b"), (shared, "b")] {
+            let params = crate::mutate::ModifyParams {
+                set_fields: vec![(key.into(), "1".into())],
+                ..Default::default()
+            };
+            let e = modify(text, "A-1", params).unwrap_err().to_string();
+            assert!(e.contains("A-1"), "{key}: {e}");
+        }
+        // The check itself: another artifact, and a field that was not named.
+        let text = file("    status: draft\n");
+        for other in [("title: two", "title: 2"), ("title: one", "title: 1")] {
+            let new = text.replace(other.0, other.1);
+            assert!(check_edit(&text, &new, &["A-1"], &["status"]).is_err());
+        }
+        assert!(check_edit(&text, &text, &["A-1"], &[]).is_err());
+        assert!(check_edit(&text, &text, &["A-3"], &["status"]).is_err());
+    }
+
+    /// An artifact is the entry that is nested least: others may mention it. An
+    /// id may be a number, and a file that only the reader of sections accepts
+    /// can be edited too.
+    // rivet: verifies REQ-007, CC-L-14
+    #[test]
+    fn an_edit_finds_the_artifact_and_not_a_mention_of_it() {
+        let schema = crate::schema::Schema::merge(&[]);
+        let params = crate::mutate::ModifyParams {
+            set_status: Some("approved".into()),
+            ..Default::default()
+        };
+        let real = |id: &str| format!("  - id: {id}\n    title: two\n    status: draft\n");
+        let mentions = [
+            "    fields:\n      steps:\n        - id: ID\n          status: draft\n",
+            "    fields:\n      steps: [{id: ID, status: draft}]\n",
+            "    ref:\n      id: ID\n      status: draft\n",
+            "    note: n\n",
+            "    note: Timing: too late\n",
+        ];
+        for id in ["A-2", "100", "1.10"] {
+            for mention in mentions {
+                let one = format!("  - id: A-1\n    title: one\n{}", mention.replace("ID", id));
+                let other = "  - id: A-3\n    title: three\n";
+                let real = real(id);
+                for (above, below) in [
+                    (format!("{one}{other}"), String::new()),
+                    (one.clone(), other.to_string()),
+                    (String::new(), format!("{one}{other}")),
+                ] {
+                    let text = format!("artifacts:\n{above}{real}{below}");
+                    let mut store = crate::store::Store::new();
+                    store.upsert(crate::model::Artifact {
+                        id: id.into(),
+                        ..Default::default()
+                    });
+                    let approved = real.replace("draft", "approved");
+                    let out = modify_artifact_yaml(&text, id, &params, &store, &schema)
+                        .unwrap_or_else(|e| panic!("{e}\n{text}"));
+                    assert_eq!(out, format!("artifacts:\n{above}{approved}{below}"));
+                    let out =
+                        remove_artifact_yaml(&text, id).unwrap_or_else(|e| panic!("{e}\n{text}"));
+                    assert_eq!(out, format!("artifacts:\n{above}{below}"));
+                }
+            }
+        }
+        let link = Link {
+            link_type: "refines".into(),
+            target: "100".into(),
+            external: None,
+        };
+        let text = format!("artifacts:\n{}", real("7"));
+        let out = add_link_yaml(&text, "7", &link).unwrap();
+        assert!(out.ends_with("target: 100\n"), "{out}");
+        // In other lists than `artifacts:` an entry may be a mention, at any
+        // depth, and then nothing is changed.
+        let ca = "controllers:\n  - id: C-1\n    control-actions:\n      - id: CA-2\n        action: go\n";
+        let mentions = [
+            "review-log:\n  - id: CA-2\n    note: seen\n",
+            "  - id: C-2\n    feedback:\n      - id: CA-2\n        note: seen\n",
+            "x:\n  - y: {z: [{id: CA-2}]}\n",
+        ];
+        for tail in ["", "z:\n  - note: Timing: too late\n"] {
+            let stamp = |text: &str| {
+                let stamp = Stamp {
+                    created_by: Some("human"),
+                    model: None,
+                    session_id: None,
+                    timestamp: None,
+                    reviewed_by: None,
+                };
+                stamp_yaml(text, &["CA-2"], &stamp)
+            };
+            let alone = format!("{ca}{tail}");
+            assert_eq!(stamp(&alone).1, ["CA-2"]);
+            let left = remove_artifact_yaml(&alone, "CA-2").unwrap();
+            assert!(!left.contains("CA-2"), "{left}");
+            for mention in &mentions[..if tail.is_empty() { 3 } else { 2 }] {
+                let text = format!("{ca}{mention}{tail}");
+                assert!(remove_artifact_yaml(&text, "CA-2").is_err(), "{text}");
+                let (out, done, skipped) = stamp(&text);
+                assert_eq!((out, done.len(), skipped.len()), (text, 0, 1));
+            }
+        }
+        // As numbers these ids are one.
+        let text = format!("artifacts:\n{}{}", real("1.1"), real("1.10"));
+        let out = remove_artifact_yaml(&text, "1.1").unwrap();
+        assert_eq!(out, format!("artifacts:\n{}", real("1.10")));
+        // Which of two entries is meant cannot be told.
+        let twice = format!("artifacts:\n{0}{0}", real("A-2"));
+        let e = remove_artifact_yaml(&twice, "A-2").unwrap_err().to_string();
+        assert!(e.contains("twice"), "{e}");
+        // Outside YAML too, the check sees a change next to the artifact.
+        let text = format!("artifacts:\n{}  - id: A-1\n    note: a: b\n", real("A-2"));
+        for (from, to) in [("a: b", "a: c"), ("two", "2")] {
+            let new = text.replace(from, to);
+            assert!(check_edit(&text, &new, &["A-2"], &["status"]).is_err());
+        }
+    }
+
+    /// `stamp` keeps who made an artifact in every layout of the block, and
+    /// quotes what it writes.
+    // rivet: verifies REQ-007
+    #[test]
+    fn a_stamp_keeps_the_provenance_that_is_there() {
+        for (block, extra) in [
+            (
+                "provenance:\n      created-by: human\n      model: 5\n      timestamp: 2026-01-02T03:04:05Z",
+                false,
+            ),
+            (
+                "provenance:\n        created-by: human\n        model: 5\n        timestamp: 2026-01-02T03:04:05Z\n        x:\n          y: 1",
+                true,
+            ),
+            (
+                "provenance: {created-by: human, model: 5, timestamp: '2026-01-02T03:04:05Z', x: {y: 1}}",
+                true,
+            ),
+            (
+                "provenance: {created-by: human, model: 5,\n      timestamp: \"2026-01-02T03:04:05Z\"}",
+                false,
+            ),
+            (
+                "provenance:\n  # who\n      created-by: >-\n        human\n      model: 5\n      timestamp: 2026-01-02T03:04:05Z\n      x: {y: 1}",
+                true,
+            ),
+        ] {
+            for reviewer in ["QA: Bob", "Doe, Jane", "Bob #2", "bob"] {
+                let text = format!(
+                    "artifacts:\n  - id: A-1\n    title: one\n    {block}\n    status: draft\n\n  - id: A-2\n    title: two\n"
+                );
+                let mut editor = YamlEditor::parse(&text);
+                editor
+                    .merge_provenance("A-1", None, None, None, Some("now"), Some(reviewer))
+                    .unwrap_or_else(|e| panic!("{block}: {e}"));
+                let out = editor.to_string();
+                check_edit(&text, &out, &["A-1"], &["provenance"])
+                    .unwrap_or_else(|e| panic!("{e}\n{out}"));
+                let v: rivet_yaml::Value = rivet_yaml::from_str(&out).unwrap();
+                let p = &v["artifacts"][0]["provenance"];
+                assert_eq!(p["created-by"].as_str(), Some("human"), "{out}");
+                assert_eq!(p["timestamp"].as_str(), Some("2026-01-02T03:04:05Z"));
+                assert_eq!(p["reviewed-by"].as_str(), Some(reviewer), "{out}");
+                assert!(is_text(&p["model"], "5"), "{out}");
+                assert_eq!(p["x"]["y"].as_i64(), extra.then_some(1), "{out}");
+            }
+        }
+        // What the stamp does not set stays as it is written.
+        let text = "artifacts:\n  - id: A-1\n    provenance:\n      model: 4.10 # keep\n      \
+                    session-id: 1e5\n      federation:\n        org: |\n          a\n\n          b\n";
+        let stamp = Stamp {
+            created_by: None,
+            model: None,
+            session_id: None,
+            timestamp: None,
+            reviewed_by: Some("bob"),
+        };
+        let (out, done, _) = stamp_yaml(text, &["A-1"], &stamp);
+        assert_eq!(done, ["A-1"]);
+        let left = out.replacen("      created-by: ai-assisted\n", "", 1);
+        assert_eq!(left.replacen("      reviewed-by: bob\n", "", 1), text);
+        let flow = "artifacts:\n  - id: A-1\n    provenance: {created-by: ai, model: 4.10}\n";
+        let (out, ..) = stamp_yaml(flow, &["A-1"], &stamp);
+        assert!(out.contains("model: \"4.10\"\n"), "{out}");
+        let hex = flow.replace("4.10", "a, federation: {anchor: 0x1F}");
+        assert_eq!(stamp_yaml(&hex, &["A-1"], &stamp).0, hex);
+        let num = flow.replace("4.10", "a, federation: {anchor: 31}");
+        assert!(
+            stamp_yaml(&num, &["A-1"], &stamp)
+                .0
+                .contains("anchor: 31\n")
+        );
+        // An anchor and comments stay, also next to a value that is the same.
+        let noted = "artifacts:\n  - id: A-1\n  # odd\n    provenance: &p # who\n      # me\n      \
+                     created-by: human # sure\n    status: draft\n";
+        let human = Stamp {
+            created_by: Some("human"),
+            ..stamp
+        };
+        let (out, ..) = stamp_yaml(noted, &["A-1"], &human);
+        assert_eq!(out.replacen("      reviewed-by: bob\n", "", 1), noted);
+        // One entry that cannot be stamped does not cost the other its stamp.
+        let two = "artifacts:\n  - id: A-1\n    provenance: {x: 1.10}\n  - id: A-2\n    title: t\n";
+        let (out, done, skipped) = stamp_yaml(two, &["A-1", "A-2", "A-3"], &stamp);
+        assert_eq!((done, skipped.len()), (vec!["A-2".to_string()], 2));
+        assert!(out.starts_with(two), "{out}");
+        // A list is not a name.
+        let text = "artifacts:\n  - id: A-1\n    provenance: {created-by: [a]}\n";
+        let mut editor = YamlEditor::parse(text);
+        let e = editor.merge_provenance("A-1", None, None, None, None, None);
+        assert!(e.unwrap_err().contains("created-by"));
+    }
+
+    /// A tag with a comma became two, also one that the command did not name.
+    // rivet: verifies REQ-007
+    #[test]
+    fn changing_tags_keeps_the_text_of_each_tag() {
+        let tags = ["a,b", "[c", "d]", "{e", "f}", "g: h", "i", "-1", "j k"];
+        let quoted = tags.map(yaml_double_quote);
+        for list in [
+            format!(" [{}]", quoted.join(", ")),
+            quoted.iter().map(|t| format!("\n      - {t}")).collect(),
+            format!(" [{},\n      {}]", quoted[0], quoted[1..].join(",\n      ")),
+        ] {
+            let content = format!(
+                "artifacts:\n  - id: REQ-001\n    type: requirement\n    title: T\n    \
+                 tags:{list}\n    status: draft\n"
+            );
+            let read = |text: &str| -> Vec<String> {
+                let v: rivet_yaml::Value = rivet_yaml::from_str(text).expect("parses");
+                assert_eq!(v["artifacts"][0]["status"].as_str(), Some("draft"));
+                let tags = v["artifacts"][0]["tags"].as_sequence().unwrap();
+                tags.iter().map(|t| t.as_str().unwrap().into()).collect()
+            };
+            assert_eq!(read(&content), tags);
+            let mut store = crate::store::Store::new();
+            store.upsert(crate::model::Artifact {
+                id: "REQ-001".into(),
+                artifact_type: "requirement".into(),
+                title: "T".into(),
+                tags: read(&content),
+                ..Default::default()
+            });
+            let params = crate::mutate::ModifyParams {
+                add_tags: vec!["x,y".into()],
+                remove_tags: vec!["i".into()],
+                ..Default::default()
+            };
+            let schema = crate::schema::Schema::merge(&[]);
+            let out = modify_artifact_yaml(&content, "REQ-001", &params, &store, &schema)
+                .unwrap_or_else(|e| panic!("{list}: {e}"));
+            let mut want: Vec<&str> = tags.into_iter().filter(|t| *t != "i").collect();
+            want.push("x,y");
+            assert_eq!(read(&out), want, "{out}");
+        }
+    }
+
     /// The reporter's second ask ("modify should re-parse the file it wrote
     /// and fail loudly"): a synthesized corruption of the exact #979 shape
     /// (orphaned continuation lines carrying `key:` after a plain scalar
@@ -2960,7 +4373,7 @@ artifacts:
         .expect_err("the parse gate must refuse invalid YAML instead of returning it");
         let msg = format!("{err}");
         assert!(
-            msg.contains("post-write parse check"),
+            msg.contains("does not read as YAML"),
             "the refusal must name the parse gate so the failure mode is legible: got `{msg}`"
         );
         assert!(

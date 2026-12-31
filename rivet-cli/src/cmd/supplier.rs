@@ -297,11 +297,12 @@ pub(crate) fn cmd_supplier_pull(
         })
         .unwrap_or("unknown-contract");
 
-    let cache_root = project_root
-        .join(".rivet")
-        .join("supplier-cache")
+    rivet_core::own_files::check_name(anchor_id)?;
+    let cache = std::path::Path::new(".rivet/supplier-cache")
         .join(sanitize_path_component(org))
         .join(sanitize_path_component(contract));
+    rivet_core::own_files::check_inside(&project_root, &cache)?;
+    let cache_root = project_root.join(&cache);
     std::fs::create_dir_all(&cache_root)
         .with_context(|| format!("creating supplier cache dir: {}", cache_root.display()))?;
 
@@ -319,6 +320,9 @@ pub(crate) fn cmd_supplier_pull(
     };
     let payload_path = cache_root.join(&payload_name);
     let manifest_path = cache_root.join(format!("{anchor_id}.manifest.yaml"));
+    for name in [&payload_name, &format!("{anchor_id}.manifest.yaml")] {
+        rivet_core::own_files::check_inside(&project_root, &cache.join(name))?;
+    }
 
     // ── REQ-068: drift detection ─────────────────────────────────────
     // `pull` is the authorisation point for supplier bytes. Establish
@@ -434,6 +438,7 @@ pub(crate) fn cmd_supplier_pull(
                  re-stamp after --accept-drift"
             )
         })?;
+        rivet_core::own_files::check_file(&project_root, &target)?;
         anchor_restamped =
             cs::update_cited_source_in_file(&target, anchor_id, &source_hash, &fetched_at)
                 .with_context(|| {

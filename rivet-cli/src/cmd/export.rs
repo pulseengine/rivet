@@ -1,6 +1,7 @@
 //! `rivet export` — HTML, Zola, Gherkin and other export formats.
 
 use anyhow::{Context, Result};
+use rivet_core::own_files;
 
 use crate::{
     Cli, ProjectContext, apply_baseline_scope, apply_variant_overlay, resolve_variant_arg,
@@ -214,6 +215,18 @@ fn cmd_export_zola(
     let artifacts_dir = content_dir.join("artifacts");
     let data_dir = site_dir.join("data").join(prefix);
 
+    for sub in [
+        format!("content/{prefix}"),
+        format!("data/{prefix}"),
+        "templates/shortcodes".to_string(),
+    ] {
+        own_files::check_inside(&site_dir, std::path::Path::new(&sub))?;
+    }
+    for name in ["taxonomy_list.html", "taxonomy_single.html"] {
+        let sub = std::path::Path::new("templates").join(name);
+        own_files::check_inside(&site_dir, &sub)?;
+    }
+
     // REQ-049: --clean removes stale pages before writing.
     if clean {
         if content_dir.exists() {
@@ -227,10 +240,8 @@ fn cmd_export_zola(
         }
     }
 
-    std::fs::create_dir_all(&artifacts_dir)
-        .with_context(|| format!("creating {}", artifacts_dir.display()))?;
-    std::fs::create_dir_all(&data_dir)
-        .with_context(|| format!("creating {}", data_dir.display()))?;
+    own_files::make_folder(&site_dir, &artifacts_dir)?;
+    own_files::make_folder(&site_dir, &data_dir)?;
 
     // ── Section index ───────────────────────────────────────────────
     let section_index = format!(
@@ -245,7 +256,7 @@ page_template = \"page.html\"
 Artifacts from the **{prefix}** project, exported by [rivet](https://github.com/pulseengine/rivet).
 "
     );
-    std::fs::write(content_dir.join("_index.md"), &section_index)?;
+    own_files::write(&site_dir, &content_dir.join("_index.md"), &section_index)?;
 
     let artifacts_index = format!(
         "\
@@ -258,7 +269,11 @@ sort_by = \"title\"
 ",
         count = artifacts.len()
     );
-    std::fs::write(artifacts_dir.join("_index.md"), &artifacts_index)?;
+    own_files::write(
+        &site_dir,
+        &artifacts_dir.join("_index.md"),
+        &artifacts_index,
+    )?;
 
     // ── Individual artifact pages ───────────────────────────────────
     // Use provenance timestamp from first artifact that has one, or fallback.
@@ -383,8 +398,9 @@ links_count = {links_count}
             },
         );
 
+        own_files::check_name(&slug)?;
         let page_path = artifacts_dir.join(format!("{slug}.md"));
-        std::fs::write(&page_path, &page)?;
+        own_files::write(&site_dir, &page_path, &page)?;
         artifact_count += 1;
     }
     println!(
@@ -414,8 +430,9 @@ links_count = {links_count}
         "count": artifacts_json.len(),
         "artifacts": artifacts_json,
     });
-    std::fs::write(
-        data_dir.join("artifacts.json"),
+    own_files::write(
+        &site_dir,
+        &data_dir.join("artifacts.json"),
         serde_json::to_string_pretty(&data_output)?,
     )?;
 
@@ -433,8 +450,9 @@ links_count = {links_count}
         "by_type": type_counts,
         "by_status": status_counts,
     });
-    std::fs::write(
-        data_dir.join("stats.json"),
+    own_files::write(
+        &site_dir,
+        &data_dir.join("stats.json"),
         serde_json::to_string_pretty(&stats_output)?,
     )?;
     // REQ-049: embed validation result so consumers can verify export freshness.
@@ -459,8 +477,9 @@ links_count = {links_count}
         "artifact_count": artifacts.len(),
         "exported_at": export_date,
     });
-    std::fs::write(
-        data_dir.join("validation.json"),
+    own_files::write(
+        &site_dir,
+        &data_dir.join("validation.json"),
         serde_json::to_string_pretty(&validation_output)?,
     )?;
     println!("  wrote data files to {}", data_dir.display());
@@ -468,7 +487,7 @@ links_count = {links_count}
     // ── Shortcodes (optional) ───────────────────────────────────────
     if shortcodes {
         let shortcodes_dir = site_dir.join("templates").join("shortcodes");
-        std::fs::create_dir_all(&shortcodes_dir)?;
+        own_files::make_folder(&site_dir, &shortcodes_dir)?;
 
         // rivet_artifact shortcode.
         let artifact_shortcode = r#"{# rivet_artifact: embed an artifact card by ID.
@@ -492,8 +511,9 @@ links_count = {links_count}
 <span style="color:red;">Unknown artifact: {{ id }}</span>
 {% endif %}
 "#;
-        std::fs::write(
-            shortcodes_dir.join("rivet_artifact.html"),
+        own_files::write(
+            &site_dir,
+            &shortcodes_dir.join("rivet_artifact.html"),
             artifact_shortcode,
         )?;
 
@@ -514,14 +534,18 @@ links_count = {links_count}
   {% endfor %}
 </div>
 "#;
-        std::fs::write(shortcodes_dir.join("rivet_stats.html"), stats_shortcode)?;
+        own_files::write(
+            &site_dir,
+            &shortcodes_dir.join("rivet_stats.html"),
+            stats_shortcode,
+        )?;
         println!("  wrote shortcodes to {}", shortcodes_dir.display());
     }
 
     // ── Documents ────────────────────────────────────────────────────
     if !doc_store.is_empty() {
         let docs_dir = content_dir.join("docs");
-        std::fs::create_dir_all(&docs_dir)?;
+        own_files::make_folder(&site_dir, &docs_dir)?;
 
         let docs_index = format!(
             "\
@@ -534,7 +558,7 @@ sort_by = \"title\"
 ",
             count = doc_store.len()
         );
-        std::fs::write(docs_dir.join("_index.md"), &docs_index)?;
+        own_files::write(&site_dir, &docs_dir.join("_index.md"), &docs_index)?;
 
         let mut doc_count = 0;
         for doc in doc_store.iter() {
@@ -594,7 +618,8 @@ status = \"{status}\"
                 body = body,
             );
 
-            std::fs::write(docs_dir.join(format!("{slug}.md")), &page)?;
+            own_files::check_name(&slug)?;
+            own_files::write(&site_dir, &docs_dir.join(format!("{slug}.md")), &page)?;
             doc_count += 1;
         }
         println!(
@@ -620,8 +645,8 @@ status = \"{status}\"
     for (name, content) in &fallback_templates {
         let path = templates_dir.join(name);
         if !path.exists() {
-            std::fs::create_dir_all(&templates_dir)?;
-            std::fs::write(&path, content)?;
+            own_files::make_folder(&site_dir, &templates_dir)?;
+            own_files::write(&site_dir, &path, content)?;
         }
     }
 
@@ -637,6 +662,20 @@ status = \"{status}\"
     println!("    name = \"tags\"");
 
     Ok(true)
+}
+
+/// The folder that an export writes to. A folder that the user names may be
+/// anywhere. Each file is checked against it right before it is written.
+fn output_folder<'a>(
+    output: Option<&'a std::path::Path>,
+    default: &'static str,
+) -> Result<&'a std::path::Path> {
+    let folder = std::path::Path::new(default);
+    if output.is_none() {
+        own_files::check_inside(std::path::Path::new("."), folder)?;
+    }
+    let folder = output.unwrap_or(folder);
+    Ok(folder)
 }
 
 /// Export artifacts with acceptance-criteria fields to Gherkin .feature files.
@@ -655,7 +694,7 @@ fn cmd_export_gherkin(
     };
     let store = apply_variant_overlay(store, variant);
 
-    let out_dir = output.unwrap_or(std::path::Path::new("features"));
+    let out_dir = output_folder(output, "features")?;
     std::fs::create_dir_all(out_dir).with_context(|| format!("creating {}", out_dir.display()))?;
 
     let mut file_count = 0;
@@ -756,8 +795,9 @@ fn cmd_export_gherkin(
 
         // Write to file
         let filename = format!("{}.feature", art.id.to_lowercase().replace('-', "_"));
+        own_files::check_name(&filename)?;
         let path = out_dir.join(&filename);
-        std::fs::write(&path, &feature).with_context(|| format!("writing {}", path.display()))?;
+        own_files::write(out_dir, &path, &feature)?;
         file_count += 1;
     }
 
@@ -954,7 +994,7 @@ fn write_export_config_js(
         .unwrap_or_else(|| "dev".to_string());
     let js = rivet_core::export::generate_config_js(homepage, &label, &versions, project_name);
     let path = out_dir.join("config.js");
-    std::fs::write(&path, js).with_context(|| format!("writing {}", path.display()))
+    Ok(own_files::write(out_dir, &path, js)?)
 }
 
 /// This generates one standalone `.html` file per view, using the same
@@ -1036,7 +1076,7 @@ fn cmd_export_html(
             &state.doc_store,
             unmodelled,
         );
-        let out_dir = output.unwrap_or(std::path::Path::new("dist"));
+        let out_dir = output_folder(output, "dist")?;
         std::fs::create_dir_all(out_dir)
             .with_context(|| format!("creating {}", out_dir.display()))?;
         write_export_config_js(
@@ -1048,8 +1088,7 @@ fn cmd_export_html(
             versions_json,
         )?;
         let out_file = out_dir.join("index.html");
-        std::fs::write(&out_file, &html)
-            .with_context(|| format!("writing {}", out_file.display()))?;
+        own_files::write(out_dir, &out_file, &html)?;
         println!(
             "Exported single-page HTML ({} bytes) to {}",
             html.len(),
@@ -1239,7 +1278,7 @@ document.addEventListener('DOMContentLoaded',function(){{
         )
     };
 
-    let out_dir = output.unwrap_or(std::path::Path::new("dist"));
+    let out_dir = output_folder(output, "dist")?;
     std::fs::create_dir_all(out_dir).with_context(|| format!("creating {}", out_dir.display()))?;
     write_export_config_js(
         out_dir,
@@ -1257,17 +1296,10 @@ document.addEventListener('DOMContentLoaded',function(){{
     // (4000 pages * 3MB inline -> 4000 pages of ~50KB markup + one
     // 3MB shared asset).
     let assets_dir = out_dir.join("_assets");
-    std::fs::create_dir_all(&assets_dir)
-        .with_context(|| format!("creating {}", assets_dir.display()))?;
-    std::fs::write(
-        assets_dir.join("styles.css"),
-        format!("{}{}", styles::FONTS_CSS, styles::CSS),
-    )
-    .with_context(|| format!("writing {}", assets_dir.join("styles.css").display()))?;
-    std::fs::write(assets_dir.join("mermaid.min.js"), MERMAID_JS)
-        .with_context(|| format!("writing {}", assets_dir.join("mermaid.min.js").display()))?;
-    std::fs::write(assets_dir.join("svg-viewer.js"), SVG_VIEWER_JS)
-        .with_context(|| format!("writing {}", assets_dir.join("svg-viewer.js").display()))?;
+    let css = format!("{}{}", styles::FONTS_CSS, styles::CSS);
+    own_files::write(out_dir, &assets_dir.join("styles.css"), css)?;
+    own_files::write(out_dir, &assets_dir.join("mermaid.min.js"), MERMAID_JS)?;
+    own_files::write(out_dir, &assets_dir.join("svg-viewer.js"), SVG_VIEWER_JS)?;
 
     let mut page_count = 0usize;
 
@@ -1276,6 +1308,7 @@ document.addEventListener('DOMContentLoaded',function(){{
     // `page` is the route string passed to render_page().
     let write_page =
         |rel_path: &str, page: &str, title: &str, out_dir: &std::path::Path| -> Result<()> {
+            own_files::check_name(rel_path)?;
             let result = render::render_page(&ctx, page, &params);
             // REQ-105: rewrite the rendered content's absolute serve-route
             // links + /docs-asset image srcs to working relative paths
@@ -1286,12 +1319,7 @@ document.addEventListener('DOMContentLoaded',function(){{
                 rewrite_static_links(&result.html, &prefix, &mut docs_assets.borrow_mut());
             let html = wrap_page(title, &content, rel_path);
             let dest = out_dir.join(rel_path);
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)
-                    .with_context(|| format!("creating directory {}", parent.display()))?;
-            }
-            std::fs::write(&dest, &html).with_context(|| format!("writing {}", dest.display()))?;
-            Ok(())
+            Ok(own_files::write(out_dir, &dest, &html)?)
         };
 
     // ── Top-level pages ──────────────────────────────────────────────
@@ -1427,8 +1455,7 @@ document.addEventListener('DOMContentLoaded',function(){{
     let wanted: Vec<String> = docs_assets.borrow().iter().cloned().collect();
     if !wanted.is_empty() {
         let docs_out = assets_dir.join("docs");
-        std::fs::create_dir_all(&docs_out)
-            .with_context(|| format!("creating {}", docs_out.display()))?;
+        own_files::make_folder(out_dir, &docs_out)?;
         // Canonical export-assets root: every copy destination must stay
         // inside it (defence-in-depth against traversal from untrusted
         // cross-repo content, on top of is_safe_doc_asset_path).
@@ -1455,10 +1482,7 @@ document.addEventListener('DOMContentLoaded',function(){{
             match src {
                 Some(src) => {
                     let dest = docs_out.join(rel);
-                    if let Some(parent) = dest.parent() {
-                        std::fs::create_dir_all(parent)
-                            .with_context(|| format!("creating {}", parent.display()))?;
-                    }
+                    own_files::make_way(out_dir, &dest)?;
                     // Verify the resolved destination is still inside docs_out.
                     let dest_ok = dest
                         .parent()

@@ -201,6 +201,10 @@ artifacts:
       category: functional
       baseline: v0.11.0-track
     links:
+      - type: constraint-satisfies
+        target: SC-25
+      - type: constraint-satisfies
+        target: CC-C-29
       - type: derives-from
         target: FEAT-135
     provenance:

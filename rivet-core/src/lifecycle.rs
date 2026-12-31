@@ -36,7 +36,7 @@
     clippy::print_stderr
 )]
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::links::LinkGraph;
 use crate::model::{Artifact, TRACED_STATUSES};
@@ -65,18 +65,21 @@ pub fn check_lifecycle_completeness(
     schema: &Schema,
     graph: &LinkGraph,
 ) -> Vec<LifecycleGap> {
-    // Build expected downstream types from the schema's traceability rules.
-    // A rule with source_type X and required_backlink from_types [Y, Z] means
-    // X expects backlinks from types Y or Z.
-    let mut expected_backlink_types: BTreeMap<String, HashSet<String>> = BTreeMap::new();
+    // Each rule names the types that can satisfy it: any one of its
+    // `from-types`, or of an alternate backlink's, is enough (#1441).
+    let mut expected_backlink_types: BTreeMap<String, Vec<BTreeSet<&str>>> = BTreeMap::new();
     for rule in &schema.traceability_rules {
-        if rule.required_backlink.is_some() {
-            for from_type in &rule.from_types {
-                expected_backlink_types
-                    .entry(rule.source_type.clone())
-                    .or_default()
-                    .insert(from_type.clone());
-            }
+        if rule.required_backlink.is_some() && !rule.from_types.is_empty() {
+            let accepted = rule
+                .from_types
+                .iter()
+                .chain(rule.alternate_backlinks.iter().flat_map(|a| &a.from_types))
+                .map(String::as_str)
+                .collect();
+            expected_backlink_types
+                .entry(rule.source_type.clone())
+                .or_default()
+                .push(accepted);
         }
     }
 
@@ -104,8 +107,8 @@ pub fn check_lifecycle_completeness(
 
         // Only check artifact types that have traceability rules expecting backlinks
         let expected = match expected_backlink_types.get(&artifact.artifact_type) {
-            Some(types) if !types.is_empty() => types,
-            _ => continue,
+            Some(rules) => rules,
+            None => continue,
         };
 
         // Only check artifacts with "done"-like status
@@ -118,7 +121,7 @@ pub fn check_lifecycle_completeness(
         }
 
         // Collect types that link TO this artifact (backlinks from the graph)
-        let backlink_types: HashSet<&str> = graph
+        let backlink_types: BTreeSet<&str> = graph
             .backlinks_to(&artifact.id)
             .iter()
             .filter_map(|bl| artifact_type_map.get(bl.source.as_str()).copied())
@@ -126,27 +129,26 @@ pub fn check_lifecycle_completeness(
 
         // Also check what this artifact links TO (forward links)
         // e.g., FEAT-001 --implements--> DD-031 means design-decision is covered
-        let forward_types: HashSet<&str> = artifact
+        let forward_types: BTreeSet<&str> = artifact
             .links
             .iter()
             .filter_map(|l| artifact_type_map.get(l.target.as_str()).copied())
             .collect();
 
         // Combine both directions
-        let mut covered_types: HashSet<&str> = backlink_types;
+        let mut covered_types: BTreeSet<&str> = backlink_types;
         covered_types.extend(forward_types);
 
-        // Find missing expected types. The `expected` set is a HashSet so
-        // its iteration order is not stable across runs; sort here so both
-        // `--format text` (which joins with ", ") and `--format json`
-        // (which re-emits the list verbatim) are byte-stable — a
-        // prerequisite for diffing two validate reports (#746).
-        let mut missing: Vec<String> = expected
+        // The types of every rule that none of them covers. A `BTreeSet`
+        // keeps `--format text` and `--format json` byte-stable, which
+        // diffing two validate reports needs (#746).
+        let missing: BTreeSet<&str> = expected
             .iter()
-            .filter(|t| !covered_types.contains(t.as_str()))
-            .cloned()
+            .filter(|accepted| accepted.is_disjoint(&covered_types))
+            .flatten()
+            .copied()
             .collect();
-        missing.sort();
+        let missing: Vec<String> = missing.into_iter().map(String::from).collect();
 
         if !missing.is_empty() {
             gaps.push(LifecycleGap {
@@ -295,24 +297,24 @@ mod tests {
     // issue body).
     #[test]
     fn lifecycle_gap_missing_is_sorted_alphabetically() {
-        let schema = make_schema_with_rules(vec![TraceabilityRule {
-            name: "req-needs-two".into(),
-            description: "requirements need both".into(),
+        let rule = |name: &str, from: &[&str]| TraceabilityRule {
+            name: name.into(),
+            description: name.into(),
             source_type: "requirement".into(),
             required_link: None,
             required_backlink: Some("satisfies".into()),
             target_types: vec![],
-            from_types: vec![
-                // Deliberately out of order so a naive `.collect()` from a
-                // HashSet would land unsorted for at least some hasher seeds.
-                "feature".into(),
-                "design-decision".into(),
-                "test".into(),
-            ],
+            from_types: from.iter().map(|t| (*t).into()).collect(),
             severity: Severity::Warning,
             alternate_backlinks: vec![],
             exempt_when_field: None,
-        }]);
+        };
+        let schema = make_schema_with_rules(vec![
+            rule("needs-a-feature", &["feature"]),
+            // Out of order, and across rules.
+            rule("needs-a-test", &["test"]),
+            rule("needs-a-decision", &["design-decision"]),
+        ]);
         // Provide ONE covered type so the `covered_types.is_empty()`
         // "no downstream artifacts found" short-circuit doesn't fire and
         // we exercise the real `missing` list ordering.
@@ -330,6 +332,43 @@ mod tests {
             req_gap.missing,
             vec!["design-decision".to_string(), "test".to_string()],
             "missing must be sorted alphabetically for byte-stable reports"
+        );
+    }
+
+    /// #1441: every from-type of every rule was demanded, so a requirement
+    /// that `validate` found satisfied by a feature still "missed" a decision.
+    // rivet: verifies REQ-004
+    #[test]
+    fn one_accepted_type_satisfies_a_rule() {
+        let schema = make_schema_with_rules(vec![TraceabilityRule {
+            name: "requirement-coverage".into(),
+            description: "a feature or a decision".into(),
+            source_type: "requirement".into(),
+            required_link: None,
+            required_backlink: Some("satisfies".into()),
+            target_types: vec![],
+            from_types: vec!["design-decision".into(), "feature".into()],
+            severity: Severity::Warning,
+            alternate_backlinks: vec![crate::schema::AlternateBacklink {
+                link_type: "implements".into(),
+                from_types: vec!["component".into()],
+            }],
+            exempt_when_field: None,
+        }]);
+        let gaps_for = |from: &str| {
+            let artifacts = vec![
+                make_artifact("REQ-001", "requirement", Some("implemented"), vec![]),
+                make_artifact("X-001", from, None, vec![("satisfies", "REQ-001")]),
+            ];
+            let graph = build_graph(&artifacts, &schema);
+            check_lifecycle_completeness(&artifacts, &schema, &graph)
+        };
+        for from in ["feature", "design-decision", "component"] {
+            assert!(gaps_for(from).is_empty(), "{from}");
+        }
+        assert_eq!(
+            gaps_for("test")[0].missing,
+            ["component", "design-decision", "feature"]
         );
     }
 
